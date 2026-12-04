@@ -1,0 +1,22 @@
+[Unit]
+Description=Tokmo internal HTTP Shim (isolated canary)
+After=network.target
+
+[Service]
+Type=simple
+User=shim
+Group=shim
+WorkingDirectory=/opt/shim-canary
+EnvironmentFile=/etc/shim/shim-canary.env
+Environment=SHIM_HOME=/opt/shim-canary/current
+ExecStart=/opt/shim-canary/current/scripts/start-shim
+Restart=always
+RestartSec=2s
+KillMode=control-group
+TimeoutStopSec=90s
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

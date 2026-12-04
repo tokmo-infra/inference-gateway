@@ -1,0 +1,9 @@
+{
+  "default_route": "http://127.0.0.1:8000",
+  "model_routes": {},
+  "model_alias": {},
+  "model_overrides": {},
+  "canonical_responses_models": [],
+  "router_contract": {},
+  "reject_external_media": false
+}

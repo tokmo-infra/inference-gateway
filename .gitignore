@@ -1,0 +1,13 @@
+._*
+.DS_Store
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+*.egg-info/
+build/
+dist/
+wheelhouse/
+*.env
+*.pem
+*.key

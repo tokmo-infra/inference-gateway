@@ -1,6 +1,6 @@
 """Archived public controls reaching real backends, not model-output assertions.
 
-Frozen 2026-12-04 public policies differ from the latest official defaults.
+DeepSeek retains its frozen policy; K31 follows the new official-first policy.
 See docs/backend-parity-audit-20261204.md for provenance and remaining gates.
 """
 import asyncio
@@ -99,7 +99,7 @@ def test_messages_thinking_and_effort_reach_engine(dynamo_http, tmp_path, monkey
     (None, "low", "high"), ("none", "low", "low"), ("minimal", "low", "low"),
     ("low", "low", "low"), ("medium", "high", "high"), ("high", "high", "high"),
     ("xhigh", "max", "high"), ("max", "max", "high"), ("invalid", "max", "high")))
-def test_kimi_archived_effort_aliases(router_http, tmp_path, monkeypatch, path, effort,
+def test_kimi_official_effort_values(router_http, tmp_path, monkeypatch, path, effort,
                                     chat_expected, response_expected):
     kimi_configure(tmp_path, monkeypatch, router_http)
     body = kimi_payload(path)
@@ -110,16 +110,21 @@ def test_kimi_archived_effort_aliases(router_http, tmp_path, monkeypatch, path, 
 
     async def run():
         async with TestClient(TestServer(server.create_app())) as client:
+            before = len(router_http.calls)
             reply = await client.post("/v1/" + path, json=body)
+            if effort not in ("low", "high", "max"):
+                assert reply.status == 400, await reply.text()
+                await reply.read()
+                assert len(router_http.calls) == before
+                return
             assert reply.status == 200, await reply.text()
             await reply.read()
             wire = router_http.calls[-1][3]
-            assert (wire["reasoning"]["effort"] if path == "responses" else wire["reasoning_effort"]) == (
-                response_expected if path == "responses" else chat_expected)
+            assert (wire["reasoning"]["effort"] if path == "responses" else wire["reasoning_effort"]) == effort
     asyncio.run(run())
 
 
-def test_kimi_responses_archived_defaults_and_history_rejection(router_http, tmp_path, monkeypatch):
+def test_kimi_responses_official_defaults_and_history_rejection(router_http, tmp_path, monkeypatch):
     kimi_configure(tmp_path, monkeypatch, router_http)
     body = kimi_payload("responses")
     body.pop("store")
@@ -131,12 +136,17 @@ def test_kimi_responses_archived_defaults_and_history_rejection(router_http, tmp
                 if stream is None:
                     body["stream"] = None
                 reply = await client.post("/v1/responses", json=body)
+                if stream is None:
+                    assert reply.status == 400, await reply.text()
+                    assert (await reply.json())["error"]["param"] == "stream"
+                    body.pop("stream")
+                    continue
                 assert reply.status == 200, await reply.text()
                 await reply.read()
                 wire = router_http.calls[-1][3]
                 assert wire["store"] is False
                 assert wire["stream"] is False
-                assert wire["reasoning"]["effort"] == "high"
+                assert wire["reasoning"]["effort"] == "max"
             before = len(router_http.calls)
             reply = await client.post("/v1/responses", json={**body, "previous_response_id": "resp_old"})
             assert reply.status == 400, await reply.text()
@@ -155,8 +165,8 @@ def test_default_deadline_preserves_existing_long_generation(router_http, tmp_pa
     @asynccontextmanager
     async def capture_timeout(budget):
         seen.append(budget)
-        async with original(budget):
-            yield
+        async with original(budget) as deadline:
+            yield deadline
     monkeypatch.setattr(shim_contract, "timeout", capture_timeout)
 
     async def run():
@@ -165,7 +175,7 @@ def test_default_deadline_preserves_existing_long_generation(router_http, tmp_pa
             assert reply.status == 200, await reply.text()
             await reply.read()
     asyncio.run(run())
-    assert seen == [None]  # The legacy public Shim imposed no overall request deadline.
+    assert seen == [None, 900.0]  # No total deadline; official first-response inactivity budget.
 
 
 @pytest.mark.parametrize('extra', (
@@ -197,18 +207,20 @@ def test_messages_invalid_generation_controls_reject_before_dispatch(dynamo_http
     asyncio.run(run())
 
 
-def test_kimi_chat_omitted_effort_and_disabled_compat(router_http, tmp_path, monkeypatch):
+def test_kimi_chat_omitted_effort_and_disabled_rejection(router_http, tmp_path, monkeypatch):
     kimi_configure(tmp_path, monkeypatch, router_http)
 
     async def run():
         async with TestClient(TestServer(server.create_app())) as client:
             for extra in ({}, {'thinking': {'type': 'disabled'}, 'reasoning_effort': 'high'}):
                 reply = await client.post('/v1/chat/completions', json={**kimi_payload('chat/completions'), **extra})
+                if extra:
+                    assert reply.status == 400, await reply.text()
+                    await reply.read()
+                    continue
                 assert reply.status == 200, await reply.text()
                 await reply.read()
                 wire = router_http.calls[-1][3]
-                assert 'reasoning_effort' not in wire
+                assert wire['reasoning_effort'] == 'max'
                 assert 'thinking' not in wire
-                if extra:
-                    assert wire['chat_template_kwargs']['enable_thinking'] is False
     asyncio.run(run())

@@ -4,18 +4,18 @@
 
 | 目标 | 联调固定提交 | Shim 负责 | 后端负责 |
 |---|---|---|---|
-| Router `develop/shim-backend-contract` | `1054492d5a27e7df3e93e67d1cbc8c190cc89714` | 模型别名、DS 采样兼容、Kimi 固定参数、Responses 请求形状、媒体 Worker、公开错误与流终态检查 | P/D、KV、原生渲染/处理器、生成、实际 usage、取消；尚未迁移的历史按原 owner 保留 |
+| Router `develop/shim-backend-contract` | `b14e8e922ee5c573a5f3309bf637008377030dd0` | 模型别名、DS 采样兼容、Kimi 固定参数、Responses 请求形状、媒体 Worker、公开错误与流终态检查 | P/D、KV、原生渲染/处理器、生成、实际 usage、取消；尚未迁移的历史按原 owner 保留 |
 | Dynamo `develop/shim-backend-contract` | `a9c2e2270f67363117a3ab1ac42b77e1cd881752` | 上述适配、可信命名空间、历史展开、公开 JSON/SSE 用量投影 | 原生三协议 frontend、sidecar、vLLM 渲染/处理器、停止条件、真实 usage、P/D 和 KV |
 
 ## 配置与可信上下文
 
-[本机示例](../configs/backend-bindings.loopback.json) 只含 loopback 地址。highspeed→pro 是该联调配置的显式别名，不代表两个独立模型或不同 SLA。生产映射由 prod-config 确认后配置，不能靠 `default_route` 猜测。
+[本机示例](../configs/backend-bindings.loopback.json) 只含 loopback 地址。示例没有隐式 highspeed→pro 别名；测试在隔离 fixture 中显式配置该别名。生产映射由 prod-config 确认后配置，不能靠 `default_route` 猜测。
 
 - `backend_bindings` 按后端注册模型名配置 `target`、`namespace`、`profile`、`version`、`endpoints` 和 owner。每个 binding 必须有非空的显式 `model_routes`。模型列表包含已配置路由及其别名；新配置中未知模型返回 404，避免误入默认模型。
 - 本实现以进程环境 `SHIM_BINDING_TENANT` 表示**入口已隔离的固定租户**，`SHIM_BINDING_KEY_FILE` 指向 32–4096 字节密钥文件。多租户公开入口的认证上下文注入尚未接入；不能把整个共享入口标成一个租户。公网 TLS、鉴权、客户限流仍由现有入口负责。
-- 客户 `Authorization`、`x-api-key`、租户/请求/会话与 Dynamo 内部头不会原样送入新后端。需要上游认证时，用 binding 的 `upstream_api_key_env` 指定服务凭证环境变量。客户 `nvext`、`cache_salt` 不能覆盖受信策略。Dynamo 收到 HMAC 命名空间；Router 收到受信 `cache_salt`。
+- 客户 `Authorization`、`x-api-key`、租户/请求/会话与 Dynamo 内部头不会原样送入新后端。需要上游认证时，用 binding 的 `upstream_api_key_env` 指定服务凭证环境变量。客户 `nvext`、`cache_salt` 不能覆盖受信策略。Dynamo 收到 HMAC 命名空间；Router 收到受信 `cache_salt`，客户显式 salt 作为租户内子分区参与 HMAC，不能覆盖租户范围。
 - 目前 HTTP 接入不从客户头构造逻辑会话键；不宣称会话亲和已验收。backend owner 的 Router 历史要求固定 Router/原有鉴权作用域；跨租户或跨池历史迁移另行接入。
-- `timeout_seconds` 缺省或 null 时不增加整体请求期限，与现役 Shim 一致；需要期限时显式配置正数秒，覆盖媒体处理和后端调用。连接超时仍为 10 秒。客户端断开取消转发任务并关闭上游；取消和超时均不在生成开始后重试。
+- `timeout_seconds` 缺省或 null 时不增加整体请求期限，与现役 Shim 一致；需要期限时显式配置正数秒，覆盖媒体处理和后端调用。K31 按官方增加 900 秒首响应/上游读取超时；持续有数据的 SSE 不按总时长截断。连接超时仍为 10 秒。客户端断开取消转发任务并关闭上游；取消和超时均不在生成开始后重试。
 
 ## Dynamo 公开协议投影
 
@@ -48,15 +48,15 @@ Dynamo 选择 `responses_history=shim`。内部请求只含展开后的完整输
 
 请求顺序为 **客户 → Shim（协议与媒体边界检查）→ Shim 媒体 Worker（校验、转码/压缩）→ Shim → Router/Dynamo → 引擎**。Worker 是 Shim 侧独立进程，不占 HTTP 主进程执行 FFmpeg。模型原生 processor 仍由后端按同一模型版本完成解码、模型规定的抽帧/张量化、视觉 token 和实际输入计量；这不授权 Router 再做一遍入口转码。通用格式兼容与边界规则只由 Shim 维护。
 
-Router 新实例须实际设置 `VLLM_ROUTER_K31_MEDIA_WORKERS=0`、`VLLM_ROUTER_DS41_IMAGE_WORKERS=0`，然后在 binding 配 `router_media_disabled=true`。这是进程级条件，不能应用到仍负责转码的旧线上实例。保留合规原生素材字节；转换后清除对应旧 UUID，避免两层处理。
+Router 新分支已经移除媒体进程池、转换调用和镜像依赖，旧 Worker 环境变量不再生效。binding 的 `router_media_disabled=true` 是交接能力确认，防止误接仍负责转码的旧 Router；不是新 Router 的兼容开关。保留合规原生素材字节；转换后清除对应旧 UUID，避免两层处理。
 
 Dynamo 三协议内联图片已做实际 HTTP 联调。当前 Worker 不下载 URL；DeepSeek 的三协议视频均未开放，不能仅靠 `dynamo_chat_video` 绕过模型媒体能力检查。该开关只是 Dynamo Chat 的协议门控，不是 DS 视频能力开关。Kimi 目前只开放 Chat 视频；Responses / Messages 视频明确拒绝。GLM 的参考抽帧 artifact 不属于本轮后端 HTTP 协议，尚无已验收的张量/KV 等价接收端。
 
 两条 binding 均在已知 Responses 图片槽位将 `image_url: {url: ...}` 规整为字符串，缺省 detail 为 auto。Kimi Chat 的 MP4 原字节透传、MOV 经 Worker 转 MP4 后送达 Router 已有完整 HTTP 回归；这不证明模型理解视频或视频 KV 等价。
 
-## compat-v1 参数边界
+## K31 官方优先与 DS 独立策略
 
-Kimi Chat 保留未传 effort 的状态；显式 none/minimal/null 归 low，medium 归 high，xhigh 归 max，非法档位归 max。Responses 缺省/空 reasoning 的 effort 为 high，none/minimal 归 low，max/xhigh 归 high；缺省或 null stream 归 false。这是 2026-12-04 公开 Shim 的冻结兼容行为，不是最新官方默认策略。Chat thinking.disabled 保留现役关闭参数的翻译，但 Kimi 模型本身是否接受关闭须按其能力验收。只有带有效名称的 named tool choice 才降级为 required。
+K31 使用 `official-first-v1`：显式固定采样值须合法，effort 为 low/high/max、默认 max；不支持关闭思考和指定工具降级。工具选择按三协议分别校验。请求体 100 MB，原生图片保持原字节，非原生图片转 PNG 时不按本轮图片总量缩放。公开规范未规定的媒体内部资源限制沿用线上值。完整来源、变更和各层职责见 [K31 对齐规则](k31-alignment-20261204.md)。旧入口的自动修正属于旧 compat 策略。
 
 DeepSeek Messages 的 output_config.format JSON Schema 扩展、effort 和 thinking 在 Dynamo 中进入实际共享生成参数；enabled 的 budget_tokens 要求至少 1024 且小于 max_tokens。当前官方 DeepSeek 忽略 budget、Messages 仅支持 output_config.effort 等差异没有在本轮静默替换。详见 [二次复核](backend-parity-audit-20261204.md)。
 

@@ -28,7 +28,8 @@ ENDPOINTS = frozenset(('chat/completions', 'responses', 'messages'))
 
 def config(target, model='deepseek-v4.1-flash-1017', **kwargs):
     dynamo = target == 'dynamo-contract'
-    binding = BackendBinding(target, 'dynamo' if dynamo else 'legacy', model, 'compat-v1', '1', model)
+    binding = BackendBinding(target, 'dynamo' if dynamo else 'legacy', model,
+        'official-first-v1' if model == 'kimi-k3.1-pro' else 'compat-v1', '1', model)
     return BackendPolicy(BindingConfig(binding, dynamo, dynamo, b'h' * 32), target, ENDPOINTS, **kwargs)
 
 
@@ -88,7 +89,7 @@ def test_media_gates_do_not_route_into_an_unsupported_backend_path():
 @asynccontextmanager
 async def worker(tmp):
     sock = str(tmp / 'm.sock')
-    child = await asyncio.create_subprocess_exec(sys.executable, '-B', '-m', 'shim_media.media_service',
+    child = await asyncio.create_subprocess_exec(os.environ.get('SHIM_TEST_MEDIA_PYTHON', sys.executable), '-B', '-m', 'shim_media.media_service',
         '--socket', sock, '--spool', str(tmp / 'spool'), '--image-workers', '1', '--video-workers', '1',
         stderr=asyncio.subprocess.PIPE, env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'})
     try:
@@ -118,7 +119,7 @@ def test_worker_compatibility_rewrites_once_preserves_native_bytes_and_enforces_
                     image = io.BytesIO()
                     Image.new('RGB', (80, 80), 'blue').save(image, 'BMP')
                     inline = 'data:image/bmp;base64,' + base64.b64encode(image.getvalue()).decode()
-                    body = {'stream': True, 'temperature': 0, 'messages': [{'role': 'user', 'content': [
+                    body = {'stream': True, 'temperature': 1.0, 'messages': [{'role': 'user', 'content': [
                         {'type': 'image_url', 'image_url': {'url': inline, 'uuid': 'original'}}]}]}
                     original = copy.deepcopy(body)
                     request = await prepare_backend_request(body, 'chat/completions', params, IDENTITY, [], media)

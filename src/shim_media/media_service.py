@@ -22,7 +22,8 @@ try:
 except ImportError:  # Python 3.10 uses the aiohttp runtime dependency.
     from async_timeout import timeout
 from .media_formats import (ANIM_TYPES, IMAGE_PROFILES, IMAGE_TYPES, VIDEO_INPUT, VIDEO_PROFILES,
-                           VIDEO_TYPES, job_digest, upload_digest)
+                           VIDEO_TYPES, job_digest, upload_digest, KIMI_PROFILE,
+                           KIMI_INPUT, KIMI_PROCESS_SECONDS)
 from .video_preprocess import PROFILE as GLM_FRAMES, MAX_INPUT_BYTES as GLM_FRAME_INPUT
 
 MIB = 1 << 20
@@ -99,14 +100,14 @@ class Service:
             if job.finished and now - job.finished >= TTL and not job.readers:
                 self.forget(job)
 
-    def make_room(self):
-        if self.reserved + self.reservation <= self.max_spool and len(self.jobs) < 2048:
+    def make_room(self, reservation):
+        if self.reserved + reservation <= self.max_spool and len(self.jobs) < 2048:
             return
         finished = sorted((j for j in self.jobs.values() if j.finished and not j.readers),
                           key=lambda j: j.finished)
         for job in finished:
             self.forget(job)
-            if self.reserved + self.reservation <= self.max_spool and len(self.jobs) < 2048:
+            if self.reserved + reservation <= self.max_spool and len(self.jobs) < 2048:
                 break
 
     async def start(self, app):
@@ -174,7 +175,8 @@ class Service:
             proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE,
                                                         stderr=asyncio.subprocess.DEVNULL,
                                                         start_new_session=True)
-            out, _ = await asyncio.wait_for(proc.communicate(), self.timeout)
+            seconds = KIMI_PROCESS_SECONDS if job.profile == KIMI_PROFILE else self.timeout
+            out, _ = await asyncio.wait_for(proc.communicate(), seconds)
             result = json.loads(out) if proc.returncode == 0 else {}
             if result.get('mime') and (path/'out').is_file():
                 job.changed = bool(result.get('changed'))
@@ -214,20 +216,26 @@ class Service:
             return error('invalid_media_scope', 400)
         if request.headers.get('Content-Encoding', 'identity') != 'identity':
             return error('unsupported_media_encoding', 400)
-        input_limit = GLM_FRAME_INPUT if reference else self.max_input
+        kimi = profile == KIMI_PROFILE
+        input_limit = KIMI_INPUT if kimi else GLM_FRAME_INPUT if reference else self.max_input
+        reservation = max(self.reservation, 2*input_limit + 2*KIMI_INPUT) if kimi else self.reservation
+        busy_status = 429 if kimi else 503
+        # Production K31 admitted three requests per worker and waited for an
+        # active slot without the generic Worker's 0.2/0.5-second queue expiry.
+        admission_limit = self.args.workers * 3 if kimi else self.args.workers + self.args.queue
         if request.content_length is not None and not 0 < request.content_length <= input_limit:
             return error('media_too_large', 413)
         expected = request.headers.get('X-Media-Key')
         if expected is not None and not re.fullmatch(r'[a-f0-9]{64}',expected):
             return error('invalid_media_digest',400)
         self.reap()
-        self.make_room()
-        if (self.uploading + self.running + len(self.queue) >= self.args.workers + self.args.queue
-                or self.reserved + self.reservation > self.max_spool or len(self.jobs) >= 2048):
+        self.make_room(reservation)
+        if (self.uploading + self.running + len(self.queue) >= admission_limit
+                or self.reserved + reservation > self.max_spool or len(self.jobs) >= 2048):
             self.counters['busy'] += 1
-            return error('media_queue_full', 503)
+            return error('media_queue_full', busy_status)
         self.uploading += 1
-        self.reserved += self.reservation
+        self.reserved += reservation
         path = None
         owned = False
         digest = job_digest(self.args.kind, profile, scope, mime)
@@ -239,7 +247,7 @@ class Service:
             with (path/'src').open('wb') as f:
                 # One deadline for the upload, without a new asyncio task and
                 # timer for each 64 KiB chunk. Codec inputs and keys are unchanged.
-                async with timeout(READ_TIMEOUT):
+                async with timeout(KIMI_PROCESS_SECONDS if kimi else READ_TIMEOUT):
                     async for chunk in request.content.iter_chunked(65536):
                         size += len(chunk)
                         self.counters['upload_bytes'] += len(chunk)
@@ -260,23 +268,25 @@ class Service:
                 if not hmac.compare_digest(wire_digest.hexdigest(),expected):
                     return error('invalid_media_digest', 400)
             old = self.jobs.get(key)
-            if old is not None and old.status not in (502, 503, 504):
+            if old is not None and old.status not in (429, 502, 503, 504):
                 self.index(old,expected)
                 self.counters['reused'] += 1
                 return web.json_response({'id': key}, status=202)
             if old is not None:
                 self.forget(old)
-            if self.running + len(self.queue) >= self.args.workers + self.args.queue:
+            if self.running + len(self.queue) >= admission_limit:
                 self.counters['busy'] += 1
-                return error('media_queue_full', 503)
+                return error('media_queue_full', busy_status)
             now = time.monotonic()
-            job = Job(key, mime, path, now+self.wait, self.reservation, now, profile, scope)
+            job = Job(key, mime, path, float('inf') if kimi else now+self.wait,
+                      reservation, now, profile, scope)
             self.jobs[key] = job
             self.index(job,expected)
             owned = True
             self.queue.append(job)
             self.available.set()
-            asyncio.get_running_loop().call_later(self.wait, self.expire, job)
+            if not kimi:
+                asyncio.get_running_loop().call_later(self.wait, self.expire, job)
             self.max_queued = max(self.max_queued, max(0, self.running+len(self.queue)-self.args.workers))
             self.counters['accepted'] += 1
             return web.json_response({'id': key}, status=202)
@@ -288,15 +298,15 @@ class Service:
             self.uploading -= 1
             if not owned:
                 if path is not None:
-                    self.release(path, self.reservation)
+                    self.release(path, reservation)
                 else:
-                    self.reserved -= self.reservation
+                    self.reserved -= reservation
 
     async def lookup(self, request):
         # Key lookup is restricted to the same trusted Shim context. In-flight
         # jobs can be joined; a cached transient error can be retried by POST.
         job = self.lookup_jobs.get(request.match_info['key'])
-        if (job is None or job.status in (502,503,504)
+        if (job is None or job.status in (429,502,503,504)
                 or job.finished and time.monotonic()-job.finished >= TTL
                 or not hmac.compare_digest(job.scope.encode(), request.headers.get('X-Media-Scope','').encode())
                 or job.profile != request.headers.get('X-Media-Profile')
@@ -319,7 +329,7 @@ class Service:
         try:
             if not job.finished and request.query.get('wait') == '1':
                 with suppress(asyncio.TimeoutError):
-                    async with timeout(self.wait + self.timeout + .3):
+                    async with timeout(None if job.profile == KIMI_PROFILE else self.wait + self.timeout + .3):
                         await job.done.wait()
             return await self.send_result(request, job)
         finally:

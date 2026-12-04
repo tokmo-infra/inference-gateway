@@ -33,7 +33,7 @@ def test_shim_to_router_loopback(monkeypatch):
     harness = cls()
 
     async def prepared():
-        kimi = {'stream': False, 'temperature': 0, 'max_tokens': 32, 'messages': [
+        kimi = {'stream': False, 'temperature': 1.0, 'max_tokens': 32, 'messages': [
             {'role': 'user', 'content': [{'type': 'image_url', 'image_url': {'url': inline}}]}]}
         ds = {'stream': False, 'input': [{'role': 'assistant', 'content': [
             {'type': 'output_text', 'text': 'OK', 'annotations': []}]}, {'role': 'user', 'content': 'next'}],

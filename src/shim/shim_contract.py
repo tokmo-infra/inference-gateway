@@ -8,6 +8,7 @@ import asyncio
 from copy import deepcopy
 import json
 import os
+import time
 from pathlib import Path
 
 from aiohttp import ClientSession, ClientTimeout, web
@@ -19,6 +20,7 @@ from .shim_history import LocalResponseHistory
 from .shim_media_adapter import ShimMediaError
 from .shim_projection import BackendProtocolError, NativeSSEGuard, SSEProjection, project_response
 from .shim_protocol import ProtocolError
+from . import kimi_policy
 
 try:
     from asyncio import timeout
@@ -53,12 +55,42 @@ class ContractGateway:
 
     async def handle(self, request, body, model, rules, request_id):
         from . import shim as legacy
+        started, status = time.monotonic(), 502
+        observation = {"body": body, "upstream": "-", "rewrites": ["backend-contract"]}
+        try:
+            response = await self._handle(request, body, model, rules, request_id, observation)
+            status = response.status
+            if not response.prepared:
+                response.headers["X-Request-ID"] = request_id
+            return response
+        except asyncio.CancelledError:
+            status = 499
+            raise
+        finally:
+            # Keep the deployed exporter format, including inbytes at the end.
+            value = observation["body"]
+            token_limit = value.get("max_tokens") or value.get("max_completion_tokens") or value.get("max_output_tokens") or "-"
+            clean = lambda value: legacy._hval(str(value)).replace("\n", " ").replace("\r", " ")
+            legacy.log(f"{request.method} {request.path} model={clean(model)} -> {observation['upstream']} "
+                       f"ua={clean((request.headers.get('User-Agent', '').split() or ['-'])[0])} status={status} "
+                       f"dur={time.monotonic()-started:.1f}s rw={','.join(observation['rewrites']) or '-'} "
+                       f"src={request.remote or '-'} xff={clean(request.headers.get('X-Forwarded-For', '-') or '-')} "
+                       f"stream={int(bool(value.get('stream')))} max_tokens={clean(token_limit)} "
+                       f"inbytes={len(await request.read())}")
+
+    async def _handle(self, request, body, model, rules, request_id, observation):
+        from . import shim as legacy
         endpoint = request.path.removeprefix("/v1/")
         config = rules["backend_bindings"][model]
         resp = None
         upstream = ""
-        rewrites = ["backend-contract"]
+        rewrites = observation["rewrites"]
         try:
+            if model == kimi_policy.MODEL and len(await request.read()) > kimi_policy.MAX_BODY_BYTES:
+                error = ProtocolError(None, "Request body exceeds the 100 MB limit.")
+                error.status = 413
+                error.error["error"]["code"] = "request_too_large"
+                raise error
             if not self.tenant or self.key is None:
                 raise ValueError("contract binding requires trusted ingress tenant and key")
             if not isinstance(config, dict):
@@ -105,18 +137,31 @@ class ContractGateway:
             budget = config.get("timeout_seconds")
             if budget is not None and (type(budget) not in (int, float) or not 0 < budget <= 86400):
                 raise ValueError("invalid binding deadline")
-            async with timeout(budget):
+            # Bound the silent preparation/first-header phase as well as reads
+            # from the backend. Disable this timer once headers arrive; the
+            # per-read timeout below then permits arbitrarily long active SSE.
+            async with timeout(budget), timeout(kimi_policy.IDLE_TIMEOUT if model == kimi_policy.MODEL else None) as first_response:
                 prepared = await prepare_backend_request(body, endpoint, policy, identity, [],
                     request.app[legacy.MEDIA], authorized_history_expanded=policy.responses_history == "shim")
                 body = prepared.body
+                observation["body"] = body
+                rewrites.extend(prepared.policy_rewrites)
+                rewrites.extend(prepared.media_rewrites)
                 history_input = deepcopy(body)
                 if target == "router-contract":
-                    body["cache_salt"] = _opaque_id(self.key, "cache-namespace", self.tenant, selected.namespace)
+                    salt = body.get("cache_salt")
+                    if salt is not None and (not isinstance(salt, str) or not salt):
+                        raise ProtocolError("cache_salt", "Expected a nonempty string.")
+                    scope_parts = (self.tenant, selected.namespace)
+                    if salt is not None:
+                        scope_parts += ("client-salt", salt)
+                    body["cache_salt"] = _opaque_id(self.key, "cache-namespace", *scope_parts)
                 restore = None
                 if endpoint == "responses" and config.get("responses_tools_compat", True):
                     body, restore, tool_rewrites = prepare_tools(body)
                     rewrites.extend(tool_rewrites)
                 upstream = legacy.route_for(model, rules, prepared.bound.session_id or "")
+                observation["upstream"] = upstream
                 nominated = {x.strip().lower() for line in request.headers.getall("Connection", []) for x in line.split(",")}
                 denied = legacy.HOP | nominated | {"authorization", "x-api-key", "accept-encoding"}
                 fwd = {k: v for k, v in request.headers.items() if k.lower() not in denied
@@ -139,11 +184,18 @@ class ContractGateway:
                     if store:
                         self.history.remember(scope, history_input, response)
 
-                async with ClientSession(timeout=ClientTimeout(total=None, sock_connect=10)) as session:
-                    async with session.post(upstream + request.path, json=body, headers=fwd, allow_redirects=False) as up:
+                read_timeout = kimi_policy.IDLE_TIMEOUT if model == kimi_policy.MODEL else None
+                async with ClientSession(timeout=ClientTimeout(total=None, sock_connect=10,
+                                                               sock_read=read_timeout)) as session:
+                    async with session.post(upstream + request.rel_url.raw_path_qs, json=body, headers=fwd, allow_redirects=False) as up:
+                        if hasattr(first_response, 'reschedule'):
+                            first_response.reschedule(None)
+                        else:  # async-timeout on Python 3.10
+                            first_response.reject()
                         headers = {k: v for k, v in up.headers.items()
                                    if k.lower() not in legacy.HOP | {"server", "content-encoding"}}
                         headers.update(legacy._shim_headers(request, rewrites, upstream))
+                        headers["X-Request-ID"] = request_id
                         if not 200 <= up.status < 300:
                             raw = await up.content.read(legacy._ERR_READ_MAX)
                             status, value, _ = legacy._neutral_error(up.status, raw, request.path)
@@ -221,7 +273,8 @@ class ContractGateway:
                                     detail["message"], detail.get("param"))
             return web.json_response(value, status=getattr(error, "status", 400))
         except ShimMediaError as error:
-            value = legacy._err_obj(request.path, "invalid_request_error", error.code,
+            typ = "rate_limit_error" if error.status == 429 else "server_error" if error.status >= 500 else "invalid_request_error"
+            value = legacy._err_obj(request.path, typ, error.code,
                                     error.code.replace("_", " "), error.location)
             return web.json_response(value, status=error.status)
         except Exception as error:

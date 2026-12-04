@@ -15,7 +15,7 @@ def configure(tmp_path, monkeypatch, router, **overrides):
     rules = tmp_path / "rules.json"
     rules.write_text(json.dumps({"model_alias": {"kimi-k3.1-pro-highspeed": KIMI},
         "model_routes": {KIMI: router.url}, "backend_bindings": {KIMI: {
-            "target": "router-contract", "namespace": "k31-test", "profile": "compat-v1",
+            "target": "router-contract", "namespace": "k31-test", "profile": "official-first-v1",
             "version": "1", "endpoints": [*PATHS, "messages/count_tokens"],
             "router_media_disabled": True, **overrides}}}))
     key = tmp_path / "scope.key"
@@ -27,7 +27,7 @@ def configure(tmp_path, monkeypatch, router, **overrides):
 
 
 def payload(path, stream=False):
-    body = {"model": "KIMI-K3.1-PRO-HIGHSPEED", "stream": stream, "temperature": .2, "top_p": .1}
+    body = {"model": "KIMI-K3.1-PRO-HIGHSPEED", "stream": stream, "temperature": 1.0, "top_p": .95}
     if path == "responses":
         body.update(input="ping", max_output_tokens=16, store=False)
     else:
@@ -37,16 +37,16 @@ def payload(path, stream=False):
 
 @pytest.mark.parametrize("path", PATHS)
 @pytest.mark.parametrize("stream", (False, True))
-def test_kimi_three_protocols_fixed_parameters_and_usage(router_http, tmp_path, monkeypatch, path, stream):
+def test_kimi_three_protocols_official_parameters_and_usage(router_http, tmp_path, monkeypatch, path, stream):
     configure(tmp_path, monkeypatch, router_http)
 
     async def run():
         async with TestClient(TestServer(server.create_app(), handler_cancellation=True)) as client:
             body = payload(path, stream)
             if path != "messages":
-                body.update(frequency_penalty=1, presence_penalty=-1)
+                body.update(frequency_penalty=0, presence_penalty=0)
             if path == "chat/completions":
-                body["n"] = 2
+                body["n"] = 1
                 if stream:
                     body["stream_options"] = {"include_usage": True}
             start = len(router_http.calls)
@@ -109,11 +109,17 @@ def test_tools_and_history_preserve_ids_schema_and_arguments(router_http, tmp_pa
                         "function": {"name": "lookup", "arguments": '{"temperature":0.123}'}}]},
                     {"role": "tool", "tool_call_id": "call_中文", "content": "RESULT-672"},
                     {"role": "system", "content": "Keep the unique result."}]
+            before = len(router_http.calls)
             reply = await client.post("/v1/" + path, json=body)
+            if choice == "named" or path == "responses" and choice != "auto":
+                assert reply.status == 400, await reply.text()
+                assert (await reply.json())["error"]["param"] == "tool_choice"
+                assert len(router_http.calls) == before
+                return
             assert reply.status == 200, await reply.text()
             await reply.read()
             wire = router_http.calls[-1][3]
-            assert wire["tool_choice"] == ("required" if choice == "named" else choice)
+            assert wire["tool_choice"] == choice
             tool = wire["tools"][0]
             assert (tool if path == "responses" else tool["function"])["parameters"] == schema
             history = wire["input" if path == "responses" else "messages"]

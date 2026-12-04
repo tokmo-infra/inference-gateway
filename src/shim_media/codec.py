@@ -12,7 +12,7 @@ import warnings
 from PIL import Image, ImageOps
 import pillow_heif
 from .media_formats import (ANIM_TYPES, IMAGE_LIMIT, IMAGE_PROFILES, IMAGE_TYPES, NATIVE_IMAGES,
-                           VIDEO_PROFILES, VIDEO_TYPES)
+                           VIDEO_PROFILES, VIDEO_TYPES, KIMI_PROFILE, KIMI_PIXELS, KIMI_INPUT)
 from .video_preprocess import PROFILE as GLM_FRAMES, MIME as GLM_FRAMES_MIME, VideoError, preprocess_video
 
 MIB = 1024 * 1024
@@ -28,12 +28,12 @@ class MediaError(Exception):
     pass
 
 
-def image_open(path, formats):
+def image_open(path, formats, max_pixels=IMAGE_PIXELS):
     im = Image.open(path, formats=sorted(formats))
     if im.format not in formats:
         im.close()
         raise MediaError('invalid_media')
-    if im.width * im.height > IMAGE_PIXELS:
+    if im.width * im.height > max_pixels:
         im.close()
         raise MediaError('media_too_large')
     return im
@@ -82,33 +82,34 @@ def ds_size(w, h):
 def still(mime, src, dst, profile='default'):
     if mime not in IMAGE_TYPES:
         raise MediaError('unsupported_media_type')
-    with image_open(src, {IMAGE_TYPES[mime]}) as im:
+    with image_open(src, {IMAGE_TYPES[mime]}, KIMI_PIXELS if profile == KIMI_PROFILE else IMAGE_PIXELS) as im:
         if getattr(im, 'is_animated', False) or getattr(im, 'n_frames', 1) > 1:
             raise MediaError('media_is_animated' if mime in ANIM_TYPES else 'unsupported_animation')
+        if profile == KIMI_PROFILE and mime in NATIVE_IMAGES:
+            # Match production: structural validation, no full RGB decode or
+            # resize in the gateway. The engine owns the model pixel budget.
+            im.verify()
+            os.link(src, dst)
+            return mime, False
         # Decode once to reject corrupt bytes even for the MIME-only alias.
         im.load()
         orientation = im.getexif().get(274, 1)
         w,h = im.size[::-1] if orientation in (5,6,7,8) else im.size
-        if profile == 'kimi-live-v1':
-            if mime in NATIVE_IMAGES:
-                os.link(src, dst)
-                return mime, False
-            profile = 'kimi'  # Use the conversion budget only for non-native formats.
         target = (fit(w,h,lambda x,y: cells(x,y)<=4096) if profile=='kimi' else
                   ds_size(w,h) if profile=='deepseek' else (w,h))
-        limit = IMAGE_LIMIT if profile != 'default' else IMAGE_OUT
+        limit = KIMI_INPUT if profile == KIMI_PROFILE else IMAGE_LIMIT if profile != 'default' else IMAGE_OUT
         native = NATIVE_IMAGES | {'image/gif'} if profile=='deepseek' else NATIVE_IMAGES
         if mime in native and target == (w,h) and src.stat().st_size <= limit:
             os.link(src, dst)
             return mime, False
         if orientation != 1:
             ImageOps.exif_transpose(im, in_place=True)
-        if profile == 'default' or (profile=='glm-image-v1' and mime not in NATIVE_IMAGES):
+        if profile in ('default', KIMI_PROFILE) or (profile=='glm-image-v1' and mime not in NATIVE_IMAGES):
             pic = im if im.mode in {'P', 'L', 'LA', 'RGB', 'RGBA'} else im.convert('RGBA')
             kwargs = {'icc_profile': im.info['icc_profile']} if im.info.get('icc_profile') else {}
             pic.save(dst, 'PNG', compress_level=1, **kwargs)
             if dst.stat().st_size <= limit:return 'image/png', True
-            if profile == 'default':raise MediaError('media_too_large')
+            if profile in ('default', KIMI_PROFILE):raise MediaError('media_too_large')
         alpha = im.has_transparency_data
         out_jpeg = not alpha and (profile=='deepseek' or mime=='image/jpeg' or
                                   profile=='glm-image-v1' and mime!='image/png')
@@ -134,20 +135,20 @@ def still(mime, src, dst, profile='default'):
         raise MediaError('media_too_large')
 
 
-def animation(mime, src, scratch):
+def animation(mime, src, scratch, profile='default'):
     scratch.mkdir(mode=0o700)
     total_ms, total_bytes = 0, 0
     lines = ['ffconcat version 1.0']
-    with image_open(src, {ANIM_TYPES[mime]}) as im:
+    with image_open(src, {ANIM_TYPES[mime]}, KIMI_PIXELS if profile == KIMI_PROFILE else IMAGE_PIXELS) as im:
         count = getattr(im, 'n_frames', 1)
-        if not 1 < count <= ANIM_MAX_FRAMES:
+        if count <= 1 or profile != KIMI_PROFILE and count > ANIM_MAX_FRAMES:
             raise MediaError('unsupported_animation' if count <= 1 else 'media_too_large')
         for index in range(count):
             im.seek(index)
             frame = im.convert('RGBA')
             delay = max(1, int(im.info.get('duration', 100)))
             total_ms += delay
-            if total_ms > ANIM_MAX_SECONDS * 1000:
+            if profile != KIMI_PROFILE and total_ms > ANIM_MAX_SECONDS * 1000:
                 raise MediaError('media_too_large')
             frame.thumbnail((1920, 1080), Image.Resampling.LANCZOS)
             # MP4/H.264 does not have alpha: composite against a fixed white background.
@@ -157,7 +158,7 @@ def animation(mime, src, scratch):
             path = scratch / name
             rgb.save(path, 'PNG', compress_level=1)
             total_bytes += path.stat().st_size
-            if total_bytes > ANIM_SCRATCH:
+            if total_bytes > (KIMI_INPUT if profile == KIMI_PROFILE else ANIM_SCRATCH):
                 raise MediaError('media_too_large')
             lines.extend(('file ' + name, 'option framerate 1000', 'duration %.3f' % (delay / 1000)))
         # ffconcat needs a following frame for the final duration.
@@ -198,12 +199,25 @@ def probe(ffmpeg, source):
 
 
 def moving(mime, src, dst, scratch, ffmpeg, profile='default'):
+    if profile == KIMI_PROFILE and mime in VIDEO_TYPES:
+        from .kimi_video import normalize_video, MediaPolicyError, VIDEO_TOKENS
+        raw = src.read_bytes()
+        try:
+            normalized, out_mime, _ = normalize_video(raw, VIDEO_TOKENS, native=mime == 'video/mp4',
+                demuxer=mpeg_demuxer(src) if VIDEO_TYPES[mime] == 'mpeg' else VIDEO_TYPES[mime], spool=dst.parent)
+        except MediaPolicyError as exc:
+            raise MediaError('invalid_or_oversized_video') from exc
+        if normalized is raw:
+            os.link(src, dst)
+            return out_mime, False
+        dst.write_bytes(normalized)
+        return out_mime, True
     glm = profile == 'glm-video-v1'
     max_bytes = 32*MIB if glm else VIDEO_OUT
     scale = "scale=w='if(gte(iw,ih),min(1920,iw),min(1080,iw))':h='if(gte(iw,ih),min(1080,ih),min(1920,ih))':force_original_aspect_ratio=decrease:force_divisible_by=2"
     original_seconds=None
     if mime in ANIM_TYPES:
-        listing, duration = animation(mime, src, scratch)
+        listing, duration = animation(mime, src, scratch, profile)
         # Use only the concat manifest and filenames generated by this process.
         source = ['-f', 'concat', '-safe', '0', '-i', str(listing)]
         # Materialize the hold intervals before trimming the sentinel. In VFR MP4,
@@ -269,6 +283,13 @@ def moving(mime, src, dst, scratch, ffmpeg, profile='default'):
                     if not output or not output[3] or round(output[3]*output[2])>96:
                         continue
                     if original_seconds and abs(output[3]-original_seconds)>max(.11,1/output[2]):continue
+                if profile == KIMI_PROFILE:
+                    from .kimi_video import normalize_video, MediaPolicyError, VIDEO_TOKENS
+                    try:
+                        normalized, _, _ = normalize_video(dst.read_bytes(), VIDEO_TOKENS, spool=dst.parent)
+                    except MediaPolicyError as exc:
+                        raise MediaError('invalid_or_oversized_video') from exc
+                    dst.write_bytes(normalized)
                 return 'video/mp4',True
     raise MediaError('invalid_or_oversized_video')
 
@@ -283,7 +304,7 @@ def main():
     parser.add_argument('--profile',choices=sorted(IMAGE_PROFILES | VIDEO_PROFILES | {GLM_FRAMES}),default='default')
     a = parser.parse_args()
     pillow_heif.register_heif_opener(thumbnails=False, decode_threads=1)
-    Image.MAX_IMAGE_PIXELS = IMAGE_PIXELS
+    Image.MAX_IMAGE_PIXELS = KIMI_PIXELS if a.profile == KIMI_PROFILE else IMAGE_PIXELS
     warnings.simplefilter('error', Image.DecompressionBombWarning)
     try:
         if a.kind == 'video' and a.profile == GLM_FRAMES:

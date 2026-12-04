@@ -1,0 +1,110 @@
+"""K31 public policy: published Kimi API first, production fallback second.
+
+Sources and deliberate changes are recorded in docs/k31-alignment-20261204.md.
+This module owns public validation, never model rendering or token accounting.
+"""
+from .shim_protocol import ProtocolError
+
+MODEL = 'kimi-k3.1-pro'
+# The vendor says 100M without a byte definition. Use decimal MB explicitly.
+MAX_BODY_BYTES = 100_000_000
+IDLE_TIMEOUT = 900.0
+EFFORTS = ('low', 'high', 'max')
+IMAGE_DETAILS = ('auto', 'low', 'high', 'original')
+
+
+def apply(body, endpoint, stream_usage):
+    rewrites = []
+    if 'stream' in body and type(body['stream']) is not bool:
+        raise ProtocolError('stream', 'Expected a boolean.')
+    fixed = {'temperature': 1.0, 'top_p': .95}
+    if endpoint in ('chat/completions', 'responses'):
+        fixed.update(frequency_penalty=0, presence_penalty=0)
+    if endpoint == 'chat/completions':
+        fixed['n'] = 1
+    for key, value in fixed.items():
+        if key in body and (type(body[key]) not in (int, float) or body[key] != value):
+            raise ProtocolError(key, f'This model requires {key}={value}; omit the field to use its default.')
+    if 'thinking' in body:
+        raise ProtocolError('thinking', 'This model always reasons; use reasoning effort low, high or max.')
+    kwargs = body.get('chat_template_kwargs')
+    template_effort = None
+    if isinstance(kwargs, dict):
+        for key in ('thinking', 'enable_thinking'):
+            if key in kwargs and kwargs[key] is not True:
+                raise ProtocolError('chat_template_kwargs.' + key, 'This model requires reasoning to remain enabled.')
+        # Retain the deployed template spelling as an ingress extension, but
+        # resolve it once here. An engine-only override must not bypass the
+        # public enum or disagree with the effective public control.
+        for key in ('reasoning_effort', 'thinking_effort'):
+            if key not in kwargs:
+                continue
+            if kwargs[key] not in EFFORTS:
+                raise ProtocolError('chat_template_kwargs.' + key, 'Expected low, high or max.')
+            if template_effort is not None and kwargs[key] != template_effort:
+                raise ProtocolError('chat_template_kwargs.' + key, 'Conflicting reasoning effort controls.')
+            template_effort = kwargs[key]
+
+    if endpoint == 'chat/completions':
+        # No Chat developer rule is published. Preserve the deployed role
+        # adapter; the model encoder accepts system, including dynamic tools.
+        for message in body.get('messages') or []:
+            if isinstance(message, dict) and message.get('role') == 'developer':
+                message['role'] = 'system'
+                rewrites.append('developer->system')
+        parent, key = body, 'reasoning_effort'
+    else:
+        name = 'reasoning' if endpoint == 'responses' else 'output_config'
+        parent = body.get(name, {})
+        if not isinstance(parent, dict):
+            raise ProtocolError(name, 'Expected an object.')
+        key = 'effort'
+        body[name] = parent
+    effort = parent.get(key, template_effort or 'max')
+    if not isinstance(effort, str) or effort not in EFFORTS:
+        raise ProtocolError('reasoning_effort' if endpoint == 'chat/completions' else name + '.effort',
+                            'Expected low, high or max.')
+    if template_effort is not None and effort != template_effort:
+        raise ProtocolError('chat_template_kwargs', 'Conflicting public and template reasoning effort controls.')
+    # Explicit default prevents an older engine/SDK from selecting a different
+    # effort. Actual prompt construction stays in the engine.
+    if key not in parent:
+        parent[key] = effort
+        rewrites.append('effort:template->public' if template_effort is not None else 'effort:default->max')
+    if isinstance(kwargs, dict):
+        for key in ('thinking', 'enable_thinking', 'reasoning_effort', 'thinking_effort'):
+            kwargs.pop(key, None)
+        if not kwargs:
+            body.pop('chat_template_kwargs', None)
+
+    if 'tool_choice' in body:
+        choice = body['tool_choice']
+        if endpoint == 'messages':
+            valid = (isinstance(choice, dict) and choice.get('type') in ('auto', 'any', 'none')
+                     and 'name' not in choice)
+        else:
+            valid = isinstance(choice, str) and choice in (
+                ('auto',) if endpoint == 'responses' else ('auto', 'none', 'required'))
+        if not valid:
+            raise ProtocolError('tool_choice', 'This tool choice is not supported by this model and endpoint.')
+    if endpoint == 'responses':
+        body.setdefault('stream', False)
+    if endpoint == 'chat/completions' and body.get('stream') is True and stream_usage is not None:
+        opts = body.get('stream_options')
+        if opts is None and 'stream_options' not in body:
+            body['stream_options'] = {'include_usage': stream_usage}
+        elif isinstance(opts, dict) and 'include_usage' not in opts:
+            opts['include_usage'] = stream_usage
+    return rewrites
+
+
+def image_detail(part, path):
+    # The object spelling is an existing ingress compatibility extension. Its
+    # nested detail was not forwarded in production; only top-level detail has
+    # a published meaning. Do not inspect arbitrary nested tool arguments.
+    value = part.get('image_url')
+    if isinstance(value, dict) and isinstance(value.get('url'), str):
+        part['image_url'] = value['url']
+    if 'detail' in part and part['detail'] not in IMAGE_DETAILS:
+        raise ProtocolError(path + '.detail', 'Expected auto, low, high or original.')
+    part.setdefault('detail', 'auto')

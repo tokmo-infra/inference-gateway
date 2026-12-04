@@ -4,17 +4,20 @@ Call before existing Shim tool validation. The caller still owns auth, history,
 deadline, transport and the public response envelope.
 """
 
+import asyncio
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import Literal
 
 from .shim_binding import BindingConfig, BoundRequest, _opaque_id, bind_request
 from .shim_diagnostics import diagnose_bad_request
+from . import kimi_policy
 from .shim_media_adapter import IMAGE_OR_VIDEO, ShimMediaError, media_parts
 from .shim_protocol import ProtocolError, adapt_ds_sampling, adapt_responses
+from shim_media.media_formats import KIMI_PROCESS_SECONDS
 
 
-ROUTER_REVISION = '1054492d5a27e7df3e93e67d1cbc8c190cc89714'
+ROUTER_REVISION = 'b14e8e922ee5c573a5f3309bf637008377030dd0'
 DYNAMO_REVISION = 'a9c2e2270f67363117a3ab1ac42b77e1cd881752'
 _GENERATE = frozenset(('chat/completions', 'responses', 'messages'))
 _COUNTS = frozenset(('messages/count_tokens',))
@@ -44,6 +47,9 @@ class BackendPolicy:
         dynamo = self.target == 'dynamo-contract'
         if self.target not in ('legacy', 'router-contract', 'dynamo-contract'):
             raise ValueError('unknown backend target')
+        if (self.target != 'legacy' and self.binding.binding.model_id == kimi_policy.MODEL
+                and self.binding.binding.profile != 'official-first-v1'):
+            raise ValueError('K31 contract bindings require the official-first-v1 profile')
         if (self.binding.binding.backend == 'dynamo') != dynamo:
             raise ValueError('backend target and binding do not match')
         if not self.endpoints or not self.endpoints <= (_GENERATE | (frozenset() if dynamo else _COUNTS)):
@@ -69,6 +75,7 @@ class PreparedRequest:
     bound: BoundRequest
     endpoint: str
     media_rewrites: tuple[str, ...]
+    policy_rewrites: tuple[str, ...] = ()
 
 
 def early_responses(body, endpoint, target):
@@ -76,54 +83,6 @@ def early_responses(body, endpoint, target):
     if endpoint == 'responses' and (target != 'legacy' or body.get('model') == 'kimi-k3.1-pro'):
         return adapt_responses(body)
     return body
-
-
-def _adapt_kimi(body, endpoint, stream_usage):
-    # compat-v1 freezes the public 2026-12-04 Shim policy, including its
-    # endpoint-specific effort aliases. Do not move this into shared routing.
-    effort_map = {'none': 'low', 'minimal': 'low', 'low': 'low', 'medium': 'high',
-                  'high': 'high', 'xhigh': 'max', 'max': 'max'}
-    if endpoint == 'chat/completions':
-        thinking = body.get('thinking')
-        if isinstance(thinking, dict):
-            kwargs = body.get('chat_template_kwargs', {})
-            if thinking.get('type') != 'disabled' or isinstance(kwargs, dict):
-                body.pop('thinking')
-                if thinking.get('type') == 'disabled':
-                    body['chat_template_kwargs'] = {**kwargs, 'enable_thinking': False}
-                    body.pop('reasoning_effort', None)
-        if 'reasoning_effort' in body:
-            body['reasoning_effort'] = effort_map.get(str(body['reasoning_effort']).lower(), 'max')
-    elif endpoint == 'responses':
-        if body.get('stream') is None:
-            body['stream'] = False
-        reasoning = body.get('reasoning')
-        if reasoning is None:
-            reasoning = {}
-        if isinstance(reasoning, dict):
-            effort = reasoning.get('effort')
-            mapped = 'high' if effort is None else effort_map.get(str(effort).lower(), 'max')
-            body['reasoning'] = {**reasoning, 'effort': 'high' if mapped == 'max' else mapped}
-    fixed = {'temperature': 1.0, 'top_p': .95}
-    if endpoint in ('chat/completions', 'responses'):
-        fixed.update(frequency_penalty=0, presence_penalty=0)
-    if endpoint == 'chat/completions':
-        fixed['n'] = 1
-    for key, value in fixed.items():
-        if key in body:
-            body[key] = value
-    if endpoint in ('chat/completions', 'responses'):
-        choice = body.get('tool_choice')
-        name = (choice.get('function', choice) if isinstance(choice, dict) else None)
-        if (isinstance(choice, dict) and choice.get('type') == 'function'
-                and isinstance(name, dict) and name.get('name')):
-            body['tool_choice'] = 'required'
-    if endpoint == 'chat/completions' and body.get('stream') is True and stream_usage is not None:
-        opts = body.get('stream_options')
-        if opts is None and 'stream_options' not in body:
-            body['stream_options'] = {'include_usage': stream_usage}
-        elif isinstance(opts, dict) and 'include_usage' not in opts:
-            opts['include_usage'] = stream_usage
 
 
 def _adapt_dynamo_media_wire(body, endpoint, chat_video):
@@ -149,8 +108,11 @@ def _adapt_dynamo_media_wire(body, endpoint, chat_video):
 
 def _adapt_responses_media_wire(body):
     # Visit only protocol media slots, never nested schemas or tool arguments.
-    for _, part, _ in media_parts(body, 'responses'):
+    for path, part, _ in media_parts(body, 'responses'):
         if part['type'] == 'input_image':
+            if body.get('model') == kimi_policy.MODEL:
+                kimi_policy.image_detail(part, path)
+                continue
             value = part.get('image_url')
             if isinstance(value, dict) and isinstance(value.get('url'), str):
                 part['image_url'] = value['url']
@@ -181,9 +143,10 @@ async def prepare_backend_request(body, endpoint, policy, identity, client_heade
     outbound = early_responses(outbound, endpoint, policy.target)
     if endpoint == 'responses' and (policy.target != 'legacy' or bound.binding.model_id == 'kimi-k3.1-pro'):
         _adapt_responses_media_wire(outbound)
+    policy_rewrites = []
     if endpoint in _GENERATE:
-        if bound.binding.model_id == 'kimi-k3.1-pro':
-            _adapt_kimi(outbound, endpoint, policy.kimi_default_stream_usage)
+        if bound.binding.model_id == kimi_policy.MODEL and policy.target != 'legacy':
+            policy_rewrites = kimi_policy.apply(outbound, endpoint, policy.kimi_default_stream_usage)
         elif policy.target != 'legacy':
             outbound = adapt_ds_sampling(outbound, '/v1/' + endpoint)
 
@@ -227,12 +190,17 @@ async def prepare_backend_request(body, endpoint, policy, identity, client_heade
     if policy.media_owner == 'worker':
         scope = _opaque_id(policy.binding.hmac_key, 'media-worker', identity.tenant_id,
                            bound.binding.namespace)[3:]
-    rewrites = await media.transform(outbound, api=endpoint, owner=policy.media_owner, scope=scope)
+    try:
+        rewrites = await asyncio.wait_for(
+            media.transform(outbound, api=endpoint, owner=policy.media_owner, scope=scope),
+            KIMI_PROCESS_SECONDS if bound.binding.model_id == kimi_policy.MODEL else None)
+    except asyncio.TimeoutError as exc:
+        raise ShimMediaError('media_conversion_timeout', 504) from exc
     if dynamo and rewrites:
         # A Kimi animation can become a video during conversion. Recheck the
         # effective wire before dispatch, including that newly created part.
         _adapt_dynamo_media_wire(outbound, endpoint, policy.dynamo_chat_video)
-    return PreparedRequest(outbound, bound, endpoint, tuple(rewrites))
+    return PreparedRequest(outbound, bound, endpoint, tuple(rewrites), tuple(policy_rewrites))
 
 
 def add_upstream_400_metadata(public_error, status, upstream_body, prepared):

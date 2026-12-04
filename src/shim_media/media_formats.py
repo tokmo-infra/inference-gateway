@@ -1,7 +1,7 @@
 """Inline media contract shared by the shim and its independent workers."""
 import hashlib
 
-POLICY = 'shim-media-v4'
+POLICY = 'shim-media-v5'
 
 
 def job_digest(kind, profile, scope, mime):
@@ -15,7 +15,7 @@ def upload_digest(kind, profile, scope, mime):
 
 # The worker decides if native bytes are already within the selected profile.
 IMAGE_PROFILES = frozenset({'default', 'kimi', 'kimi-live-v1', 'deepseek', 'glm-image-v1'})
-VIDEO_PROFILES = frozenset({'default', 'glm-video-v1'})
+VIDEO_PROFILES = frozenset({'default', 'kimi-live-v1', 'glm-video-v1'})
 GLM_VIDEO = frozenset({'video/mp4','video/mov','video/x-matroska','video/webm'})
 VIDEO_INPUT = 150 * 2**20
 IMAGE_LIMIT = 4 * 2**20
@@ -40,3 +40,11 @@ ALIASES = {
     'video/flv': 'video/x-flv', 'video/x-ms-wmv': 'video/wmv',
     'video/mkv': 'video/x-matroska',
 }
+
+# No published vendor limits exist for these codec operations. These values
+# come from the verified production K31 Router, now executed only in Worker.
+KIMI_PROFILE = 'kimi-live-v1'
+KIMI_INPUT = 256 * 2**20
+KIMI_PIXELS = 178_956_970
+KIMI_PROCESS_SECONDS = 210.0
+KIMI_FFMPEG_SECONDS = 90.0

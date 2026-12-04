@@ -7,7 +7,8 @@ import re
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, UnixConnector
 from shim_media.media_formats import (ALIASES, GLM_VIDEO, IMAGE_TYPES, NATIVE_IMAGES,
-                           VIDEO_INPUT, VIDEO_TYPES, upload_digest)
+                           VIDEO_INPUT, VIDEO_TYPES, upload_digest, KIMI_PROFILE,
+                           KIMI_INPUT, KIMI_PROCESS_SECONDS)
 
 MODEL_NAMES = frozenset({'kimi-k3.1-pro', 'deepseek-v4.1-flash', 'deepseek-v4.1-flash-1017',
                          'deepseek-4.1-flash', 'glm-5.3-flash'})
@@ -97,19 +98,26 @@ class MediaAdapter:
         accepted = {'video/mp4'} if kind == 'video' else NATIVE_IMAGES
         if profile == 'deepseek':
             accepted = accepted | {'image/gif'}
-        limit = 40 * 2**20 if kind == 'image' else VIDEO_INPUT
+        kimi = profile == KIMI_PROFILE
+        limit = KIMI_INPUT if kimi else 40 * 2**20 if kind == 'image' else VIDEO_INPUT
         if len(url) - offset > ((limit+2)//3)*4:
             raise ShimMediaError('media_too_large', 413, location)
         try:
-            await asyncio.wait_for(self.tokens.acquire(), .2)
+            if kimi and self.tokens.locked():
+                raise ShimMediaError('media_queue_full', 429, location)
+            await asyncio.wait_for(self.tokens.acquire(), KIMI_PROCESS_SECONDS if kimi else .2)
         except asyncio.TimeoutError as exc:
-            raise ShimMediaError('media_queue_full', 503, location) from exc
+            raise ShimMediaError('media_queue_full', 429 if kimi else 503, location) from exc
         try:
             c = self.session
             headers = {'Content-Type':mime,'X-Media-Scope':scope,'X-Media-Profile':profile}
             base = 'http://media/' + kind + '/v1/'
             query = '?skip_unchanged=1&wait=1'
-            response_timeout = ClientTimeout(total=4 if kind == 'image' else 21)
+            # K31's admission wait has no independent short expiry. Bound each
+            # processing job in Worker; the configured ingress deadline still
+            # cancels this await. Do not cap a valid queued job at 4/21 seconds.
+            response_timeout = ClientTimeout(total=None if kimi else 4 if kind == 'image' else 21,
+                                             sock_read=900 if kimi else None)
             if self.reuse_upload and len(url) - offset >= LOOKUP_MIN:
                 key = await asyncio.to_thread(inline_key, kind, profile, scope, mime, url, offset, limit)
                 lookup_headers = {**headers, 'X-Media-Type':mime}
@@ -118,7 +126,8 @@ class MediaAdapter:
                     if res.status != 404:
                         return await self.read_result(res, url, offset, location, bare, accepted)
                 headers['X-Media-Key'] = key  # Worker verifies against uploaded bytes.
-            async with c.post(base+'jobs', headers=headers, data=stream_inline(url, offset)) as res:
+            async with c.post(base+'jobs', headers=headers, data=stream_inline(url, offset),
+                              timeout=ClientTimeout(total=KIMI_PROCESS_SECONDS) if kimi else c.timeout) as res:
                 body = await res.json()
                 if res.status != 202:
                     raise ShimMediaError(body.get('error','media_worker_failed'), res.status, location)
@@ -184,7 +193,7 @@ class MediaAdapter:
             raise ShimMediaError('media_worker_unavailable', 503)
         kimi, glm = model == 'kimi-k3.1-pro', model == 'glm-5.3-flash'
         image_profile = 'kimi-live-v1' if kimi else 'glm-image-v1' if glm else 'deepseek'
-        video_profile = 'glm-video-v1' if glm else 'default'
+        video_profile = KIMI_PROFILE if kimi else 'glm-video-v1' if glm else 'default'
         video_supported = glm or (kimi and api == 'chat/completions')
         video_types = (GLM_VIDEO if glm else VIDEO_TYPES.keys() - {'video/x-matroska'})
         candidates, rewrites = [], []

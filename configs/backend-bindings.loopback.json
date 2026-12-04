@@ -1,7 +1,6 @@
 {
   "model_alias": {
-    "deepseek-4.1-flash": "deepseek-v4.1-flash-1017",
-    "kimi-k3.1-pro-highspeed": "kimi-k3.1-pro"
+    "deepseek-4.1-flash": "deepseek-v4.1-flash-1017"
   },
   "model_routes": {
     "deepseek-v4.1-flash-1017": "http://127.0.0.1:18000",
@@ -22,8 +21,8 @@
     "kimi-k3.1-pro": {
       "target": "router-contract",
       "namespace": "kimi31-loopback",
-      "profile": "compat-v1",
-      "version": "1",
+      "profile": "official-first-v1",
+      "version": "20261204",
       "endpoints": ["chat/completions", "responses", "messages", "messages/count_tokens"],
       "responses_history": "stateless",
       "media_owner": "worker",

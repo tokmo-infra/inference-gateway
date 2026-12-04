@@ -1,6 +1,8 @@
 """Media worker -> actual Shim/backend HTTP, with synthetic inference engines."""
 import asyncio
 import base64
+import copy
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -64,7 +66,7 @@ def test_inline_images_worker_and_native_wire(request, tmp_path, monkeypatch, ba
     monkeypatch.setenv("SHIM_MEDIA_SINGLE_TENANT", "isolated-test-tenant")
     monkeypatch.setenv("SHIM_MEDIA_SCOPE_KEY_FILE", str(tmp_path / "scope.key"))
     image = io.BytesIO()
-    Image.new("RGB", (32, 32), "blue").save(image, fmt)
+    Image.new("RGB", (4000, 3001) if not dynamo and fmt == 'PNG' else (32, 32), "blue").save(image, fmt)
     mime = "image/" + fmt.lower()
     encoded = base64.b64encode(image.getvalue()).decode()
     url = f"data:{mime};base64,{encoded}"
@@ -80,7 +82,9 @@ def test_inline_images_worker_and_native_wire(request, tmp_path, monkeypatch, ba
                     elif path == "responses":
                         part = {"type": "input_image", "image_url": {"url": url} if url_shape == "object" else url}
                     else:
-                        part = {"type": "image_url", "image_url": {"url": url}}
+                        # Shim owns Kimi's string shorthand; the shared Router
+                        # must receive the canonical object without adapting it.
+                        part = {"type": "image_url", "image_url": {"url": url} if dynamo else url}
                     key = "input" if path == "responses" else "messages"
                     body[key] = [{"role": "user", "content": [part]}]
                     reply = await client.post("/v1/" + path, json=body)
@@ -113,7 +117,7 @@ def test_kimi_video_worker_http_and_native_bytes(router_http, tmp_path, monkeypa
     monkeypatch.setenv('SHIM_MEDIA_FFMPEG', ffmpeg)
     source = tmp_path / ('fixture.' + container)
     subprocess.run([ffmpeg, '-nostdin', '-hide_banner', '-loglevel', 'error', '-f', 'lavfi',
-        '-i', 'color=c=blue:s=96x96:r=4', '-t', '1', '-c:v', 'libx264', '-threads', '1',
+        '-i', 'color=c=blue:s=64x64:r=8', '-t', '16' if container == 'mp4' else '1', '-c:v', 'libx264', '-threads', '1',
         '-f', container, str(source)], check=True, timeout=10)
     raw = source.read_bytes()
     url = 'data:video/' + ('mp4' if container == 'mp4' else 'quicktime') + ';base64,' + base64.b64encode(raw).decode()
@@ -138,4 +142,122 @@ def test_kimi_video_worker_http_and_native_bytes(router_http, tmp_path, monkeypa
                     assert decoded[4:8] == b'ftyp'
                     if container == 'mp4':
                         assert decoded == raw
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('path', PATHS)
+def test_append_screenshots_keeps_history_identical_after_worker_restart(router_http, tmp_path, monkeypatch, path):
+    kimi_configure(tmp_path, monkeypatch, router_http, media_owner='worker')
+    monkeypatch.setenv('SHIM_MEDIA_ENABLE', '1')
+    monkeypatch.setenv('SHIM_MEDIA_SINGLE_TENANT', 'isolated-test-tenant')
+    monkeypatch.setenv('SHIM_MEDIA_SCOPE_KEY_FILE', str(tmp_path / 'scope.key'))
+    parts, originals = [], []
+    for i in range(8):
+        fmt = 'BMP' if i % 3 == 2 else 'PNG'
+        size = (4000, 3001) if i == 0 else (1800, 1800)
+        picture = io.BytesIO()
+        with Image.new('RGB', size, (20 * i, 40, 180)) as im:
+            im.save(picture, fmt)
+        raw = picture.getvalue()
+        mime, encoded = 'image/' + fmt.lower(), base64.b64encode(raw).decode()
+        if path == 'messages':
+            part = {'type': 'image', 'source': {'type': 'base64', 'media_type': mime, 'data': encoded}}
+        elif path == 'responses':
+            part = {'type': 'input_image', 'image_url': f'data:{mime};base64,{encoded}', 'detail': 'high'}
+        else:
+            part = {'type': 'image_url', 'image_url': {'url': f'data:{mime};base64,{encoded}', 'detail': 'high'}}
+        part['uuid'] = f'screenshot-{i}'
+        parts.append(part)
+        originals.append((fmt, size, hashlib.sha256(raw).hexdigest()))
+
+    def media_nodes(body):
+        return body['input' if path == 'responses' else 'messages'][0]['content']
+
+    async def run():
+        expected = None
+        salt = None
+        # Two entirely fresh worker services/spools emulate a cache miss on
+        # another gateway replica. Correctness must not depend on TTL/cache hits.
+        for _ in range(2):
+            with tempfile.TemporaryDirectory(dir='/tmp') as temp:
+                async with worker(Path(temp)) as sock:
+                    monkeypatch.setenv('SHIM_MEDIA_SOCKET', sock)
+                    async with TestClient(TestServer(server.create_app())) as client:
+                        for count in (6, 7, 8):
+                            body = kimi_payload(path)
+                            key = 'input' if path == 'responses' else 'messages'
+                            body[key] = [{'role': 'user', 'content': copy.deepcopy(parts[:count])}]
+                            before = copy.deepcopy(body)
+                            reply = await client.post('/v1/' + path, json=body)
+                            assert reply.status == 200, await reply.text()
+                            await reply.read()
+                            wire = router_http.calls[-1][3]
+                            current = media_nodes(wire)
+                            assert body == before
+                            if expected is not None:
+                                assert current[:min(len(expected), count)] == expected[:count]
+                            if salt is not None:
+                                assert wire['cache_salt'] == salt
+                            expected, salt = copy.deepcopy(current), wire['cache_salt']
+                            for i, part in enumerate(current):
+                                encoded = (part['source']['data'] if path == 'messages' else
+                                    (part['image_url']['url'] if path == 'chat/completions' else part['image_url']).split(',', 1)[1])
+                                decoded = base64.b64decode(encoded)
+                                fmt, size, digest = originals[i]
+                                with Image.open(io.BytesIO(decoded)) as im:
+                                    assert im.size == size
+                                if fmt == 'PNG':
+                                    assert hashlib.sha256(decoded).hexdigest() == digest
+                                    assert part['uuid'] == f'screenshot-{i}'
+                                else:
+                                    assert 'uuid' not in part  # the engine hashes the converted bytes
+                        body[key].append({'role': 'user', 'content': 'Only append text; keep all earlier screenshots.'})
+                        reply = await client.post('/v1/' + path, json=body)
+                        assert reply.status == 200, await reply.text()
+                        await reply.read()
+                        assert media_nodes(router_http.calls[-1][3]) == expected
+                        assert router_http.calls[-1][3]['cache_salt'] == salt
+                        # Aggregate admission failure must not trigger a second,
+                        # smaller encoding of the already accepted history.
+                        body['metadata'] = {'fixture_error': 'media'}
+                        reply = await client.post('/v1/' + path, json=body)
+                        assert reply.status == 413, await reply.text()
+                        await reply.read()
+                        assert media_nodes(router_http.calls[-1][3]) == expected
+    asyncio.run(run())
+
+
+def test_kimi_animation_over_96_input_frames_keeps_complete_timeline(router_http, tmp_path, monkeypatch):
+    from shim_media.codec import probe
+    kimi_configure(tmp_path, monkeypatch, router_http, media_owner='worker')
+    monkeypatch.setenv('SHIM_MEDIA_ENABLE', '1')
+    monkeypatch.setenv('SHIM_MEDIA_ENABLE_VIDEO', '1')
+    monkeypatch.setenv('SHIM_MEDIA_SINGLE_TENANT', 'isolated-test-tenant')
+    monkeypatch.setenv('SHIM_MEDIA_SCOPE_KEY_FILE', str(tmp_path / 'scope.key'))
+    monkeypatch.setenv('SHIM_MEDIA_FFMPEG', get_ffmpeg_exe())
+    frames = [Image.new('RGB', (64, 64), (i, 40, 180)) for i in range(128)]
+    source = io.BytesIO()
+    frames[0].save(source, 'GIF', save_all=True, append_images=frames[1:], duration=120, loop=0)
+    for frame in frames:
+        frame.close()
+    url = 'data:image/gif;base64,' + base64.b64encode(source.getvalue()).decode()
+
+    async def run():
+        with tempfile.TemporaryDirectory(dir='/tmp') as temp:
+            async with worker(Path(temp)) as sock:
+                monkeypatch.setenv('SHIM_MEDIA_SOCKET', sock)
+                async with TestClient(TestServer(server.create_app())) as client:
+                    body = kimi_payload('chat/completions')
+                    body['messages'] = [{'role': 'user', 'content': [
+                        {'type': 'image_url', 'image_url': {'url': url}}]}]
+                    reply = await client.post('/v1/chat/completions', json=body)
+                    assert reply.status == 200, await reply.text()
+                    await reply.read()
+                    part = router_http.calls[-1][3]['messages'][0]['content'][0]
+                    assert part['type'] == 'video_url'
+                    raw = base64.b64decode(part['video_url']['url'].split(',', 1)[1])
+                    normalized = tmp_path / 'animation.mp4'
+                    normalized.write_bytes(raw)
+                    metadata = probe(get_ffmpeg_exe(), ['-f', 'mov', '-i', str(normalized)])
+                    assert metadata is not None and abs(metadata[3] - 128 * .12) < .1
     asyncio.run(run())

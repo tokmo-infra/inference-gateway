@@ -24,6 +24,7 @@ from test_router_http import KIMI, payload as kimi_payload
 def mixed_models(dynamo_http, router_http, tmp_path, monkeypatch):
     sample = Path(__file__).resolve().parents[1] / 'configs/backend-bindings.loopback.json'
     rules = json.loads(sample.read_text())
+    rules['model_alias']["kimi-k3.1-pro-highspeed"] = KIMI  # explicit test-only alias
     rules['model_routes'] = {DS: dynamo_http['url'], KIMI: router_http.url}
     config = tmp_path / 'rules.json'
     config.write_text(json.dumps(rules))
@@ -76,13 +77,16 @@ def test_mixed_aliases_dispatch_controls_and_cache_scope(mixed_models, path, str
             for model in (DS, KIMI, DS):
                 body = (ds_payload if model == DS else kimi_payload)(path, stream)
                 body['model'] = body['model'].upper()  # Both aliases are case-insensitive.
-                body.update(temperature=.2, top_p=.1, cache_salt='untrusted')
+                body.update(temperature=.2 if model == DS else 1., top_p=.1 if model == DS else .95, cache_salt='untrusted')
                 if path == 'messages':
-                    body['thinking'] = {'type': 'disabled'}
+                    if model == DS:
+                        body['thinking'] = {'type': 'disabled'}
+                    else:
+                        body['output_config'] = {'effort': 'low'}
                 elif path == 'responses':
-                    body['reasoning'] = {'effort': 'none'}
+                    body['reasoning'] = {'effort': 'none' if model == DS else 'low'}
                 else:
-                    body['reasoning_effort'] = 'none'
+                    body['reasoning_effort'] = 'none' if model == DS else 'low'
                 before = calls(mixed_models)
                 reply = await client.post('/v1/' + path, json=body, headers={
                     'X-Tenant-ID': 'untrusted', 'X-Dynamo-Session-ID': 'untrusted'})

@@ -1,0 +1,53 @@
+# 两台 CPU 节点部署指南
+
+两台现役节点均由 systemd 管理：内网 HTTP 服务为 llm-shim.service（shim:shim、/opt/shim、90 秒停机超时、65536 文件描述符），公网 TLS 为独立的 llm-shim-tls.service。这个发布包替换前者；TLS、账本和生产流量入口保持原部署。下方命令在隔离环境或获得发布批准后执行，提交本仓库不会触发部署。实际地址、权重、版本、监听范围和切流在 prod-config 管理。
+
+| 用途 | systemd unit | 工作目录 | 规则和配置 |
+|---|---|---|---|
+| 内网 Shim | llm-shim.service | /opt/shim | /opt/shim/shim_rules.json、/etc/shim/shim.env |
+| 并行验收 | llm-shim-canary.service | /opt/shim-canary | /opt/shim-canary/shim_rules.json、/etc/shim/shim-canary.env |
+| 独立媒体 Worker（可选） | shim-media.service | /opt/shim-media | /etc/shim-media/shim-media.env；/run/shim-media/jobs.sock |
+| 现役公网 TLS | llm-shim-tls.service | /opt/shim-tls | 沿用现有部署 |
+
+源码入口是 src/shim/shim.py，同目录保留 responses_tools.py 和 apply_patch_grammar.py。安装 wheel 后由 llm-shim 命令启动。三个新模板的启动脚本都在版本目录内，current 是可独立切换的软链。
+
+## 安装与并行验证
+
+1. 按 [构建指南](build.md) 准备目标系统的 wheelhouse，核对哈希。先装到独立候选目录；REV 换成发布提交：
+
+       release=/opt/shim-canary/releases/REV
+       python3 -m venv "$release/venv"
+       "$release/venv/bin/python" -m pip install --no-index --find-links /path/to/wheelhouse 'tokmo-inference-gateway==0.1.0'
+       install -Dm755 scripts/start-shim "$release/scripts/start-shim"
+       ln -s "$release" /opt/shim-canary/current
+
+   媒体 Worker 如需启用，另在 /opt/shim-media/releases/REV 安装同一 wheel 的 [media] 扩展和 scripts/start-shim-media，并准备自己的 current。生产 Shim 另在 /opt/shim/releases/REV 安装，不覆盖现役 /opt/shim/shim.py、shim_rules.json 和 venv。服务用户不可写入版本目录；首次安装后更新 current 请用同文件系统的临时软链和原子 rename。
+
+2. 参照 configs/shim.env.example 准备 /etc/shim/shim-canary.env，将 SHIM_RULES_PATH 指向 /opt/shim-canary/shim_rules.json，SHIM_HOST=127.0.0.1、SHIM_PORT=18080（以核对后的空闲端口为准）。先从现役规则复制一份，再审查模型映射、GLM 档位、Responses 工具和历史路由。热更新规则用同目录临时文件原子替换，生产规则和凭据由发布系统下发。
+
+3. 只安装 deploy/systemd/llm-shim-canary.service，执行 systemctl daemon-reload 后启动候选。不要并行安装同名生产 unit：
+
+       curl --fail --silent http://127.0.0.1:18080/shim_health
+       journalctl -u llm-shim-canary.service -n 50 --no-pager
+
+   再检查 Chat / Responses / Messages JSON 与 SSE、错误字段、取消、usage、授权、历史续写和同一会话的路由。健康接口含路由摘要，需由内网访问控制保护。保留现役 llm-shim.service 的服务名后，原日志采集无需换 unit，仍要验收日志和指标。
+
+## 逐台灰度与回滚
+
+- 两台都先安装同一固定提交，老进程保持可用。先让一台候选接少量流量，另一台留在旧 Shim。历史有状态的 binding 固定到原 owner。观察成功率、400/5xx、首包和整段时间、流中断与取消、命中率和用量；媒体另看队列和进程资源。检查正常后才切下一台。
+- 如需复用现有监听端口，先从上游摘掉该节点并等待在途流排空，再备份原 unit、已生效的 drop-in 和启动环境，安装 llm-shim.service 模板及 /etc/shim/shim.env，保留实际监听与规则值，执行 daemon-reload 后再按生产发布程序切换；不能同时在同一地址端口启动两套服务。有独立候选监听和流量映射时可直接切回旧监听。回滚优先恢复上一份流量配置；若已替换同名 unit，恢复原 unit、配置和 drop-in 后执行 daemon-reload 并重启；使用版本化 unit 时也可恢复先前的 current。不要重放已开始流式返回的请求。保留独立 Worker 排空在途任务，无需随 Shim 重启。
+
+## Worker 和分支开关
+
+默认普通请求沿用现役规则，内网旧 Router 保有媒体所有权。对单独验证过的新 Router，在 router_contract 中按实际上游 URL 启用；先确认该实例同时关闭 VLLM_ROUTER_K31_MEDIA_WORKERS 和 VLLM_ROUTER_DS41_IMAGE_WORKERS，再设 media_owner 为 worker 且 router_media_disabled 为 true。严禁把旧 Router 写成 Worker owner。公网媒体 URL 不下载；按发布配置拒绝外链。
+
+在已由入口隔离的单租户候选，配置 SHIM_MEDIA_ENABLE=1 以及 SHIM_MEDIA_SINGLE_TENANT 和 SHIM_MEDIA_SCOPE_KEY_FILE。后者是服务用户可读的私有随机密钥文件（至少 32 字节），两台如需相同的 scope 需使用同一发布密钥。单租户监听不能直接用于共享客户入口；共享租户标识接入可信认证之前，保持 Worker 默认关闭。视频另外设 SHIM_MEDIA_ENABLE_VIDEO=1。可在本机通过 Unix socket 检查：
+
+    curl --fail --unix-socket /run/shim-media/jobs.sock http://localhost/image/health
+    curl --fail --unix-socket /run/shim-media/jobs.sock http://localhost/video/health
+
+模板预算为图片 16 / 视频 4 并发，队列 8 / 2；24 逻辑 CPU 的时间上限，内存软限 3 GiB、硬限 5 GiB，两个队列临时盘配额 4 / 8 GiB，预留相应可用磁盘和余量。启动前核对机器及 cgroup 限额。GLM 抽帧参考产物保持关闭；Dynamo adapter 已入仓，未接现役入口：需可信会话、历史和 SSE 用量投影后再接线。详见 [后端契约](backend-contract.md)。
+
+## Responses 对话历史
+
+历史总开关默认关闭。按[会话存储部署指南](response-history.md)为每台准备 96 GiB，接好可信租户和两台间的加密通信，再开启服务。启用后默认覆盖所有支持 Responses 的模型；隔离灰度可临时配置模型名单。生产与候选用不同目录、密钥和节点标识，不共用数据库，也不要在只部署一台或只启用一台时放出跨节点历史。

@@ -1,0 +1,42 @@
+"""Inline media contract shared by the shim and its independent workers."""
+import hashlib
+
+POLICY = 'shim-media-v4'
+
+
+def job_digest(kind, profile, scope, mime):
+    return hashlib.sha256(f'{POLICY}:{kind}:{profile}:{scope}:{mime}\0'.encode())
+
+
+def upload_digest(kind, profile, scope, mime):
+    h = job_digest(kind, profile, scope, mime)
+    h.update(b'inline-base64-v1\0')
+    return h
+
+# The worker decides if native bytes are already within the selected profile.
+IMAGE_PROFILES = frozenset({'default', 'kimi', 'kimi-live-v1', 'deepseek', 'glm-image-v1'})
+VIDEO_PROFILES = frozenset({'default', 'glm-video-v1'})
+GLM_VIDEO = frozenset({'video/mp4','video/mov','video/x-matroska','video/webm'})
+VIDEO_INPUT = 150 * 2**20
+IMAGE_LIMIT = 4 * 2**20
+NATIVE_IMAGES = frozenset({'image/jpeg', 'image/png', 'image/webp'})
+NATIVE_VIDEOS = frozenset({'video/mp4'})
+ANIM_TYPES = {'image/gif': 'GIF', 'image/webp': 'WEBP'}
+IMAGE_TYPES = {
+    'image/jpeg': 'JPEG', 'image/png': 'PNG', 'image/webp': 'WEBP',
+    'image/gif': 'GIF', 'image/bmp': 'BMP',
+    'image/heic': 'HEIF', 'image/heif': 'HEIF',
+}
+VIDEO_TYPES = {
+    'video/mp4': 'mov', 'video/mpeg': 'mpeg', 'video/mpg': 'mpeg',
+    'video/mov': 'mov', 'video/avi': 'avi', 'video/x-flv': 'flv',
+    'video/webm': 'matroska', 'video/wmv': 'asf', 'video/3gpp': 'mov',
+    'video/x-matroska': 'matroska',
+}
+ALIASES = {
+    'image/jpg': 'image/jpeg', 'image/pjpeg': 'image/jpeg',
+    'image/x-png': 'image/png', 'image/x-ms-bmp': 'image/bmp',
+    'video/quicktime': 'video/mov', 'video/x-msvideo': 'video/avi',
+    'video/flv': 'video/x-flv', 'video/x-ms-wmv': 'video/wmv',
+    'video/mkv': 'video/x-matroska',
+}

@@ -157,6 +157,21 @@ async def prepare_backend_request(body, endpoint, policy, identity, client_heade
         outbound.pop('cache_salt', None)
         if policy.measured_usage:
             outbound['nvext'] = {'require_measured_usage': True}
+        # Native Dynamo Responses exposes generated reasoning only when its
+        # summary selector is present (the emitted wire is reasoning_text).
+        # DeepSeek's public default includes that text without a selector.
+        # This model policy belongs here, not in the shared Dynamo converter.
+        if endpoint == 'responses' and bound.binding.model_id in (
+                'deepseek-v4.1-flash-1017', 'deepseek-v4.1-flash', 'deepseek-4.1-flash'):
+            if outbound.get('input') is None and isinstance(outbound.get('instructions'), str) and outbound['instructions']:
+                # The public protocol allows instructions alone; Dynamo's
+                # native request type still requires an input collection.
+                outbound['input'] = []
+            reasoning = outbound.get('reasoning')
+            if reasoning is None:
+                outbound['reasoning'] = {'summary': 'auto'}
+            elif isinstance(reasoning, dict) and reasoning.get('effort') != 'none' and reasoning.get('summary') is None:
+                reasoning['summary'] = 'auto'
         _adapt_dynamo_media_wire(outbound, endpoint, policy.dynamo_chat_video)
 
     scope = None

@@ -1,37 +1,59 @@
-# Shim / Worker：两条后端分支的接入候选
+# Shim / Worker 与 Router、Dynamo 的 HTTP 对接
 
-代码为独立模块，等待接入即将提供的新 Shim；无生产改动。公开兼容规则以《Shim 与推理后端接口规范》3.2、3.3 和现役完整链路为基准。两条 HTTP 后端分支固定在以下提交；部署时按模型、接口和功能分别放行。
+`backend_bindings` 已接入 `shim.create_app()` 的实际 HTTP 入口。兼容策略在 Shim 应用一次，再调用原生同协议后端。没有配置新 binding 的显式旧模型路由仍走旧路径；完全未配置 binding 的旧规则行为不变。新 binding 不在错误后切换模型或后端。
 
-| 目标 | 固定提交 | Shim 发送 | 后端仍做 |
+| 目标 | 联调固定提交 | Shim 负责 | 后端负责 |
 |---|---|---|---|
-| Router develop/shim-backend-contract | 1054492d5a27e7df3e93e67d1cbc8c190cc89714 | 原生 Chat / Responses / Messages JSON；DS 有效采样、Kimi 固定值、Responses 扁平工具和明确 item 类型；可配 Kimi Chat 流 usage | P/D、usage、执行错误、现有历史和媒体。专用新 binding 中关掉 Router 的转换，才开 Worker。 |
-| Dynamo develop/shim-backend-contract | 171d1c8685d2f847e2ca8a5c497917affc9e20c3 | 原生三协议、可信 X-Tenant-ID / X-Dynamo-Session-ID；历史已展开时 Responses store=false；可按 binding 固定 nvext.require_measured_usage=true | frontend / sidecar / vLLM 渲染、原生 processor、停止、真实 usage 与 KV。Messages 入口和 nvext 需启用；affinity 仍看后端配置。 |
-| 已上线旧 Router | 已部署配置 | 原有形状和历史 owner；不传 Dynamo 内部头 | 原来的媒体转码和策略，未迁移项保留。 |
+| Router `develop/shim-backend-contract` | `1054492d5a27e7df3e93e67d1cbc8c190cc89714` | 模型别名、DS 采样兼容、Kimi 固定参数、Responses 请求形状、可选 Worker、公开错误 | P/D、KV、原生渲染/处理器、生成、实际 usage、取消；尚未迁移的历史按原 owner 保留 |
+| Dynamo `develop/shim-backend-contract` | `171d1c8685d2f847e2ca8a5c497917affc9e20c3` | 上述适配、可信命名空间、历史展开、公开 JSON/SSE 用量投影 | 原生三协议 frontend、sidecar、vLLM 渲染/处理器、停止条件、真实 usage、P/D 和 KV |
 
-## 接入点
+## 配置与可信上下文
 
-1. 从认证层取得可信租户、请求 ID 和可选会话键。从发布配置选择唯一模型、协议、目标版本及 owner。使用现成 HTTP 转发层过滤 hop-by-hop 头，并用服务凭证调用上游；不要转发客户凭证。Dynamo 不转发可能触发原生会话回退的客户头，也不接受客户直接指定 nvext / cache_salt 覆盖内部策略。
-2. 在已有的 prepare_response_tools 之前调用 early_responses，或直接用 prepare_backend_request 输出作为工具校验的输入。模型的固定参数和工具选择由这一处应用；移除接入路径中对应的重复 Shim 规则。被绑定到旧历史的响应 ID 留在原 owner，失败后不换池。Dynamo Responses 只有授权的共享历史层能展开完整输入并负责公开 store 语义后启用；本候选没有实现共享历史服务。
-3. 调用 prepare_backend_request 后，把 body 与 bound.headers 发到选定后端。媒体由 MediaAdapter 经 Unix socket 处理。Worker 按可信租户、模型命名空间、策略版本与输入摘要去重；不下载 URL。保留合规内联素材的原字节，只有实际修改媒体字节才丢弃对应旧 UUID。Router 专用新实例若启用 Worker，先在该实例确认 VLLM_ROUTER_K31_MEDIA_WORKERS=0 / VLLM_ROUTER_DS41_IMAGE_WORKERS=0；这两个开关按进程，不配置在旧线上 Router。
-4. 已有 Shim 在 _neutral_error 内传入上游原始结构获取 param；通用 400 且无可靠字段时保留 param=null 和可信请求 ID。继续沿用公开错误/SSE envelope 和真实终态处理。Dynamo strict accounting 的 Messages 流首帧可能含 usage=null；新 Shim 必须实现并验证首个权威用量帧到达时的公开首帧投影，接入前不要启用这类公开流量。本候选没有接管现有 Shim 的流处理或计费。
+[本机示例](../configs/backend-bindings.loopback.json) 只含 loopback 地址。highspeed→pro 是该联调配置的显式别名，不代表两个独立模型或不同 SLA。生产映射由 prod-config 确认后配置，不能靠 `default_route` 猜测。
 
-## 媒体边界
+- `backend_bindings` 按后端注册模型名配置 `target`、`namespace`、`profile`、`version`、`endpoints` 和 owner。每个 binding 必须有非空的显式 `model_routes`。模型列表包含已配置路由及其别名；新配置中未知模型返回 404，避免误入默认模型。
+- 本实现以进程环境 `SHIM_BINDING_TENANT` 表示**入口已隔离的固定租户**，`SHIM_BINDING_KEY_FILE` 指向 32–4096 字节密钥文件。多租户公开入口的认证上下文注入尚未接入；不能把整个共享入口标成一个租户。公网 TLS、鉴权、客户限流仍由现有入口负责。
+- 客户 `Authorization`、`x-api-key`、租户/请求/会话与 Dynamo 内部头不会原样送入新后端。需要上游认证时，用 binding 的 `upstream_api_key_env` 指定服务凭证环境变量。客户 `nvext`、`cache_salt` 不能覆盖受信策略。Dynamo 收到 HMAC 命名空间；Router 收到受信 `cache_salt`。
+- 目前 HTTP 接入不从客户头构造逻辑会话键；不宣称会话亲和已验收。backend owner 的 Router 历史要求固定 Router/原有鉴权作用域；跨租户或跨池历史迁移另行接入。
+- `timeout_seconds` 默认 300 秒，覆盖媒体处理和后端调用。客户端断开取消转发任务并关闭上游。取消和超时均不在生成开始后重试。
 
-- Worker 从模型预设选择图片和 MP4 输出。通过验证的原生 Kimi 静态图保持字节，不套旧版视觉网格预算；非原生素材才用转换预算。DS 图片与 GLM 图片/视频按各自预设。已有格式测试是候选能力证据，不是两条新分支的真实模型验收；外链、文件服务和外网下载不在此交付。
-- Dynamo 的 Chat 用户项可用原生 video_url，但必须明确启用已验证的模型 binding。当前 Responses 只支持内联图片，不接 input_video；Messages 不接视频。遇到这些视频用明确的字段错误，或在请求入口按已发布功能匹配旧绑定，不在后端失败后自动换池。Dynamo 计数不通过这一候选绑定发布。
-- GLM 专用 CPU 预处理由独立 Worker 的参考 profile 执行，输出 RGB24、精确采样索引和时间戳与输入摘要。它只在隔离 Worker 显式使用 --reference-video 时可通过同一视频队列提交，不是新 HTTP 推理字段，Shim 不会向任何一条后端发送该 artifact。这两版后端没有可消费它并跳过重复抽帧的已验证接口。还需接收端支持，并比对实际帧、处理后的模型张量、prompt IDs、UUID 和 KV 身份。GPU 视觉编码和 KV 始终留引擎。参考 profile 只收满足严格边界的 H.264 CFR MP4；可用容器转换是另一条正常路径。
+## Dynamo 公开协议投影
+
+必须启用后端 Messages 入口和 frontend nvext，并设置 binding 的 `measured_usage=true`。Shim 固定传 `nvext.require_measured_usage=true`。计数来自后端，未知值不补零；已知零保留，输入/输出/缓存读不一致或缺失不能成功结束。
+
+- DeepSeek Chat 在最后一个有 choice 的块带累计 usage，增加 `prompt_cache_hit_tokens` / `prompt_cache_miss_tokens`。`include_usage=true` 时前面的块为 `usage:null`。不会重复累加或再发一份 usage-only 块。其他 Dynamo 模型保持显式选择 usage-only 的通用 Chat 形状。
+- DeepSeek 非空 `reasoning_content` 保留，并提供现役兼容字段 `reasoning`；空/未知字段不伪造为思考内容。DeepSeek Responses 的请求适配显式启用 Dynamo 的思考返回选择，原生后端提供 `reasoning_text` item/event，避免默认丢失思考。关闭思考仍由后端执行。
+- Responses 保留 `response.completed` / `response.incomplete` / 失败语义，移除共享传输追加的 `[DONE]`，协议 `created_at` 为整数。未知 `reasoning_tokens` 不公开为零；不递归改写工具参数或用户内容。
+- Messages 等到首个真实用量后再公开 `message_start`，不会合成输出零。中间内容块的内部用量扩展去掉，`message_delta` 使用真实累计用量；未知缓存写入不补造。工具调用使用返回的公开 ID 回填。
+- 保留正常流式增量；只等待尚缺真实用量的首块或成功末块。事件缓冲与非流式响应各限 64 MiB。缺失终态、非法帧和超时均走公开错误，不制造成功末块。
+- 正文 stop 的思考阶段门控仍由 Dynamo frontend 与 sidecar 执行，需配置 `--answer-stop-sequence '</think>'`；Shim 不吞掉 stop。该参数只适用于实际渲染模板的对应结束标记。
+
+## Responses 历史 owner
+
+Dynamo 选择 `responses_history=shim`。内部请求只含展开后的完整输入和 `store=false`。
+
+- 不配置历史服务时，只接收客户显式 `store=false` 且没有 `previous_response_id` 的请求。默认保存或续接会报配置错误，不能悄悄改成无状态成功。
+- 显式 `history_store=local` 支持本机联调的单进程固定 owner：默认保存、`store=false`、正常/截断完成、分支续接、租户/模型/binding/策略版本隔离。存储上限 4096 条、64 MiB，按容量淘汰；重启丢失，未知 ID 返回 404。`conversation` 和内部 `previous_input_messages` 在此模式明确拒绝。
+- 保存完成后才返回成功终态。公开 `store` / `previous_response_id` 按 Shim 语义回显，JSON 和 SSE 一致。Router 可显式选同一 local owner；默认仍由 Router 承担历史，不能两边同时保存。
+- **这不是两台 Shim 共享历史服务。** 跨实例读写、持久化、故障接管、旧 ID 迁移和认证注入仍是正式部署前的待办。不把本地 LRU 当成 KV Cache，也不在找不到历史时自动换池。
+
+## 媒体 owner
+
+`media_owner=worker` 时启用现有 `SHIM_MEDIA_ENABLE=1`、`SHIM_MEDIA_SOCKET`、`SHIM_MEDIA_SINGLE_TENANT`、`SHIM_MEDIA_SCOPE_KEY_FILE`；这些可信上下文必须与 binding 的入口租户一致。视频另开 `SHIM_MEDIA_ENABLE_VIDEO=1`。FFmpeg 只运行在独立 Worker。
+
+Router 新实例须实际设置 `VLLM_ROUTER_K31_MEDIA_WORKERS=0`、`VLLM_ROUTER_DS41_IMAGE_WORKERS=0`，然后在 binding 配 `router_media_disabled=true`。这是进程级条件，不能应用到仍负责转码的旧线上实例。保留合规原生素材字节；转换后清除对应旧 UUID，避免两层处理。
+
+Dynamo 三协议内联图片已做实际 HTTP 联调。当前 Worker 不下载 URL；Dynamo Responses / Messages 视频明确拒绝，Chat 视频只有经过单独验证的 binding 才可开 `dynamo_chat_video`。本轮没有启用这一开关。GLM 的参考抽帧 artifact 不属于本轮后端 HTTP 协议，尚无已验收的张量/KV 等价接收端。
 
 ## 本地复验
 
-安装 Python 3.10+、aiohttp 3.12+、Pillow 12、pillow-heif 1.x。测试另需 pytest 和 imageio-ffmpeg。正常视频需要 FFmpeg；参考抽帧另需支持 fd: 的 FFmpeg 与 ffprobe。Linux x86_64 依赖按 [构建指南](build.md) 生成离线 wheelhouse。systemd 模板不含参考 profile 开关。
+安装依赖和构建方式见 [构建指南](build.md)。默认 Python 测试不需要 GPU；未提供后端源码/二进制时，后端测试会明确跳过。
 
-    python -B -m pytest -p no:cacheprovider -q
-    VLLM_ROUTER_SOURCE=/path/to/pinned/router VLLM_ROUTER_BINARY=/path/to/vllm-router python -B -m pytest -q tests/test_router_branch.py
+```sh
+python -B -m pytest -q
+DYNAMO_SOURCE=/path/to/dynamo python -B -m pytest -q tests/test_dynamo_http.py
+VLLM_ROUTER_SOURCE=/path/to/router VLLM_ROUTER_BINARY=/path/to/vllm-router python -B -m pytest -q tests/test_router_http.py tests/test_router_branch.py
+# 同时提供上述三个变量后可运行全部测试，包括媒体和历史 owner 联调。
+```
 
-Router loopback 走真实 Router、模拟 P/D。Dynamo 复验先在本目录执行 `python -B tests/dynamo_wire_fixture.py > /tmp/shim-dynamo-wire.json`，再将 tests/dynamo_shim_loopback.rs 放入固定 Dynamo checkout 的 lib/llm/tests/。从 Dynamo checkout 运行：
-
-    SHIM_DYNAMO_WIRE=/tmp/shim-dynamo-wire.json DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS=0 cargo test --locked -p dynamo-llm --no-default-features --test dynamo_shim_loopback
-
-Dynamo loopback 走真实 frontend、脚本引擎。完整真实模型、P/D 缓存和生产 rollout 需单独验证。
-
-本次结果：Python **50 项通过、169 个子用例通过**；2 个需要 Linux 版 FFmpeg/ffprobe 的 GLM 参考抽帧实片用例跳过。新 Router 自带的 9 项 HTTP 回归通过；Shim 实际输出的 Kimi Chat 图片、DeepSeek Responses 工具与历史、GLM Chat MP4 均经真实 Router 到达模拟 P/D。新 Dynamo 自带的 5 项网关 HTTP 测试通过；Shim 生成的 DeepSeek Chat、Responses、Messages 图片请求通过真实 frontend 到达脚本引擎，断言了有效采样、图片 data URI、可信租户缓存隔离值以及 measured usage 开关。会话亲和实际选中相同 worker、真实模型结果和视觉/KV 等价仍待隔离环境验证。
+Dynamo 需要 Rust 工具链、protoc 和该固定版本的 CPU 编译环境。fixture 临时复制 `tests/dynamo_http_server.rs` 为 Dynamo 的 `lib/llm/tests/shim_external_http.rs`，运行真实 `HttpService`，完成后删除；已有同名文件时拒绝覆盖。Router 使用真实二进制、四个 loopback P/D 模拟服务。所有数据为合成数据，端口随机分配。详细结果和生产/官方差异见 [联调记录](backend-integration-20261204.md)。

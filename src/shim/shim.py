@@ -16,6 +16,7 @@ from .routing import route_for as select_route
 from .shim_protocol import ProtocolError, adapt_ds_sampling, adapt_responses as canonical_responses
 from .shim_diagnostics import diagnose_bad_request
 from .shim_media_adapter import MediaAdapter, ShimMediaError
+from .shim_contract import CONTRACT, ContractGateway, resolved_model
 
 DEFAULT_UPSTREAM = os.environ.get("SHIM_UPSTREAM", "http://127.0.0.1:8000")
 PORT = int(os.environ.get("SHIM_PORT", "8080"))
@@ -108,14 +109,19 @@ def _err_param(text):
     return None
 
 _MEDIA_OVER_RE = re.compile(r"decoded media exceeds VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", re.I)
+_MEDIA_BUDGET_RE = re.compile(r"VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES=(\d{1,20})\s*\((\d{1,20}) bytes\)", re.I)
 
 def _err_class(status, text):
     """→ (类别, 下游状态码, OpenAI 风格 type, code, message, param)"""
     # SHIM_MEDIA_OVER_01: 引擎拒超大media(解码后超VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES),
     # router常把引擎400包成500; 属客户端入参过大,归413而非5xx(语义正确且不误报告警)
     if _MEDIA_OVER_RE.search(text):
+        budget = _MEDIA_BUDGET_RE.search(text)
+        detail = (f" Limit: {budget[1]} bytes; accounted at rejection: {budget[2]} bytes."
+                  if budget else "")
         return "too_large", 413, "invalid_request_error", "request_too_large", \
-            "The media in the request exceeds the model size limit. Reduce the image size or use a multimodal model.", None
+            ("The aggregate decoded media exceeds the request memory budget." + detail +
+             " Reduce image dimensions or unnecessary media in conversation history."), None
     if status in (400, 413, 422) and _CTX_RE.search(text):
         return "context", 400, "invalid_request_error", "context_length_exceeded", _CTX_MSG, "messages"
     if status in (400, 422):
@@ -677,6 +683,28 @@ async def handle(request: web.Request):
     rewrites, out_body, model, xhdr = [], raw, None, {}
     request_id = uuid4().hex
     active_rules = rules()
+    if request.method == "GET" and request.path == "/v1/models" and active_rules.get("backend_bindings"):
+        configured = set(active_rules["backend_bindings"]) | set(active_rules.get("model_routes", {}))
+        public = set(configured)
+        public.update(alias for alias, target in (active_rules.get("model_alias") or {}).items() if target in configured)
+        return web.json_response({"object": "list", "data": [
+            {"id": name, "object": "model", "created": 0, "owned_by": "tokmo"} for name in sorted(public)]})
+    # A selected contract has one compatibility owner and an immutable rules
+    # snapshot. Do not run the legacy adapt() path before or after it.
+    if request.method == "POST" and active_rules.get("backend_bindings"):
+        try:
+            candidate = json.loads(raw)
+        except (ValueError, UnicodeError):
+            candidate = None
+        if not isinstance(candidate, dict) or not isinstance(candidate.get("model"), str):
+            return web.json_response(_err_obj(request.path, "invalid_request_error", "invalid_request",
+                "Expected a JSON object with a model name.", "model"), status=400)
+        selected = resolved_model(candidate, active_rules)
+        if isinstance(selected, str) and selected in active_rules["backend_bindings"]:
+            return await request.app[CONTRACT].handle(request, candidate, selected, active_rules, request_id)
+        if selected not in active_rules.get("model_routes", {}):
+            return web.json_response(_err_obj(request.path, "invalid_request_error", "not_found",
+                "The requested model was not found.", "model"), status=404)
     body = None
     response_tools = None
     if request.method == "POST" and request.path.endswith("/chat/completions"):
@@ -990,6 +1018,7 @@ def create_app():
             raise ValueError("scope key file must contain 32–4096 bytes")
         scope = hmac.new(key, b"shim-media/v1\0" + tenant.encode(), hashlib.sha256).hexdigest()
     app[MEDIA], app[MEDIA_SCOPE] = adapter, scope
+    app[CONTRACT] = ContractGateway()
     app.on_startup.append(adapter.start)
     app.on_cleanup.append(adapter.stop)
     app.router.add_get("/shim_health", shim_health)

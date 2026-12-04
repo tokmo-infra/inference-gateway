@@ -185,3 +185,30 @@ def test_kimi_chat_stream_usage_visibility(router_http, tmp_path, monkeypatch, o
                 assert usages[0]["choices"] == []
             assert router_http.calls[-1][3]["stream_options"]["include_usage"] is (option is True)
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('path', PATHS)
+@pytest.mark.parametrize('failure', ('eof', 'invalid_terminal'))
+def test_router_missing_or_invalid_stream_terminal_fails_and_recovers(router_http, tmp_path, monkeypatch, path, failure):
+    configure(tmp_path, monkeypatch, router_http)
+
+    async def run():
+        async with TestClient(TestServer(server.create_app())) as client:
+            body = payload(path, True)
+            body['metadata'] = {'fixture_stream': failure}
+            reply = await client.post('/v1/' + path, json=body)
+            raw = await reply.text()
+            assert reply.status == 200  # Headers were already sent before upstream EOF.
+            values = events(raw)
+            assert any(v.get('error') or v.get('type') == 'error' for v in values), raw
+            assert 'response.completed' not in raw and 'message_stop' not in raw
+            assert '[DONE]' not in raw
+            if path != 'messages' and failure == 'eof':
+                assert '中文' in raw  # Valid incremental content must still be delivered.
+            recovered = await client.post('/v1/' + path, json=payload(path, True))
+            good = await recovered.text()
+            assert recovered.status == 200 and 'OK' in good, good
+            assert not any(v.get('error') for v in events(good))
+            assert {'chat/completions': '[DONE]', 'responses': 'response.completed',
+                    'messages': 'message_stop'}[path] in good
+    asyncio.run(run())

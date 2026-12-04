@@ -17,7 +17,7 @@ from .shim_backend import BackendPolicy, prepare_backend_request
 from .shim_binding import BackendBinding, BindingConfig, TrustedRequestContext, _opaque_id
 from .shim_history import LocalResponseHistory
 from .shim_media_adapter import ShimMediaError
-from .shim_projection import BackendProtocolError, SSEProjection, project_response
+from .shim_projection import BackendProtocolError, NativeSSEGuard, SSEProjection, project_response
 from .shim_protocol import ProtocolError
 
 try:
@@ -194,23 +194,19 @@ class ContractGateway:
                             if data:
                                 await resp.write(data)
                         else:
-                            # Router already emits its native public wire. Its
-                            # response-tools transform still needs full frames.
-                            pending = b""
+                            # Preserve Router's native field/usage policy, while
+                            # checking that an HTTP EOF is a protocol completion.
+                            guard = NativeSSEGuard(endpoint)
                             async for chunk in up.content.iter_any():
                                 if restore is not None:
                                     chunk = restore.feed_sse(chunk)
-                                pending += chunk
-                                cut = pending.rfind(b"\n")
-                                if cut >= 0:
-                                    await resp.write(legacy._san_sse(legacy._fix_created(pending[:cut + 1]), request.path))
-                                    pending = pending[cut + 1:]
-                                if len(pending) > 64 * 1024 * 1024:
-                                    raise BackendProtocolError("backend event exceeded buffer limit")
-                            if restore is not None:
-                                pending += restore.feed_sse(b"", final=True)
-                            if pending:
-                                await resp.write(legacy._san_sse(legacy._fix_created(pending), request.path))
+                                data = guard.feed(chunk)
+                                if data:
+                                    await resp.write(data)
+                            tail = restore.feed_sse(b"", final=True) if restore is not None else b""
+                            data = guard.feed(tail, final=True)
+                            if data:
+                                await resp.write(data)
                         await resp.write_eof()
                         return resp
         except asyncio.CancelledError:

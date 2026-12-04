@@ -74,6 +74,29 @@ def router_http():
         def do_POST(self):
             raw = self.rfile.read(int(self.headers["Content-Length"]))
             body = json.loads(raw)
+            stream_failure = (body.get('metadata') or {}).get('fixture_stream')
+            if body.get('stream') and stream_failure:
+                self.server.calls.append((self.server.role, self.server.server_port,
+                                          self.path, body, self.headers))
+                if self.path == module.CHAT:
+                    live = {'choices': [{'index': 0, 'delta': {'content': '中文'}, 'finish_reason': None}]}
+                    terminal = '[DONE]'
+                elif self.path == module.RESPONSES:
+                    live = {'type': 'response.output_text.delta', 'delta': '中文'}
+                    terminal = {'type': 'response.completed', 'response': {'status': 'in_progress'}}
+                else:
+                    live = {'type': 'message_start', 'message': {'content': [], 'usage': module.USAGE}}
+                    terminal = {'type': 'message_stop'}
+                frames = [live] if stream_failure == 'eof' else [live, terminal]
+                raw = b''.join(('data: ' + (item if isinstance(item, str) else json.dumps(item,
+                    ensure_ascii=False)) + '\r\n\r\n').encode() for item in frames)
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.end_headers()
+                for i in range(0, len(raw), 7):
+                    self.wfile.write(raw[i:i + 7])
+                    self.wfile.flush()
+                return
             failure = (body.get("metadata") or {}).get("fixture_error")
             if failure:
                 self.server.calls.append((self.server.role, self.server.server_port,

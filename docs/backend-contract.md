@@ -4,7 +4,7 @@
 
 | 目标 | 联调固定提交 | Shim 负责 | 后端负责 |
 |---|---|---|---|
-| Router `develop/shim-backend-contract` | `1054492d5a27e7df3e93e67d1cbc8c190cc89714` | 模型别名、DS 采样兼容、Kimi 固定参数、Responses 请求形状、可选 Worker、公开错误 | P/D、KV、原生渲染/处理器、生成、实际 usage、取消；尚未迁移的历史按原 owner 保留 |
+| Router `develop/shim-backend-contract` | `1054492d5a27e7df3e93e67d1cbc8c190cc89714` | 模型别名、DS 采样兼容、Kimi 固定参数、Responses 请求形状、媒体 Worker、公开错误与流终态检查 | P/D、KV、原生渲染/处理器、生成、实际 usage、取消；尚未迁移的历史按原 owner 保留 |
 | Dynamo `develop/shim-backend-contract` | `a9c2e2270f67363117a3ab1ac42b77e1cd881752` | 上述适配、可信命名空间、历史展开、公开 JSON/SSE 用量投影 | 原生三协议 frontend、sidecar、vLLM 渲染/处理器、停止条件、真实 usage、P/D 和 KV |
 
 ## 配置与可信上下文
@@ -28,6 +28,8 @@
 - 保留正常流式增量；只等待尚缺真实用量的首块或成功末块。事件缓冲与非流式响应各限 64 MiB。缺失终态、非法帧和超时均走公开错误，不制造成功末块。
 - 正文 stop 的思考阶段门控仍由 Dynamo frontend 与 sidecar 执行，需配置 `--answer-stop-sequence '</think>'`；Shim 不吞掉 stop。该参数只适用于实际渲染模板的对应结束标记。
 
+Router 的原生流另经 `NativeSSEGuard`：Chat 必须在各已出现的 choice 完成后收到 `[DONE]`；Responses 完成事件须与 response.status 一致；Messages 必须先有 message_start 和带 stop_reason 的 message_delta，再有 message_stop。提前 EOF、非法终态或解析错误会产生公开错误事件，不制造成功结束。它保留 Router 的字段、增量和用量位置，不要求 Kimi 缺省关闭的 usage-only 块，也不套用 Dynamo 的计量投影。额外的事件解析开销尚未做 GPU/吞吐压测。
+
 ## Responses 历史 owner
 
 Dynamo 选择 `responses_history=shim`。内部请求只含展开后的完整输入和 `store=false`。
@@ -48,7 +50,7 @@ Dynamo 选择 `responses_history=shim`。内部请求只含展开后的完整输
 
 Router 新实例须实际设置 `VLLM_ROUTER_K31_MEDIA_WORKERS=0`、`VLLM_ROUTER_DS41_IMAGE_WORKERS=0`，然后在 binding 配 `router_media_disabled=true`。这是进程级条件，不能应用到仍负责转码的旧线上实例。保留合规原生素材字节；转换后清除对应旧 UUID，避免两层处理。
 
-Dynamo 三协议内联图片已做实际 HTTP 联调。当前 Worker 不下载 URL；Dynamo Responses / Messages 视频明确拒绝，Chat 视频只有经过单独验证的 binding 才可开 `dynamo_chat_video`。本轮没有启用这一开关。GLM 的参考抽帧 artifact 不属于本轮后端 HTTP 协议，尚无已验收的张量/KV 等价接收端。
+Dynamo 三协议内联图片已做实际 HTTP 联调。当前 Worker 不下载 URL；DeepSeek 的三协议视频均未开放，不能仅靠 `dynamo_chat_video` 绕过模型媒体能力检查。该开关只是 Dynamo Chat 的协议门控，不是 DS 视频能力开关。Kimi 目前只开放 Chat 视频；Responses / Messages 视频明确拒绝。GLM 的参考抽帧 artifact 不属于本轮后端 HTTP 协议，尚无已验收的张量/KV 等价接收端。
 
 两条 binding 均在已知 Responses 图片槽位将 `image_url: {url: ...}` 规整为字符串，缺省 detail 为 auto。Kimi Chat 的 MP4 原字节透传、MOV 经 Worker 转 MP4 后送达 Router 已有完整 HTTP 回归；这不证明模型理解视频或视频 KV 等价。
 
@@ -70,3 +72,5 @@ VLLM_ROUTER_SOURCE=/path/to/router VLLM_ROUTER_BINARY=/path/to/vllm-router pytho
 ```
 
 Dynamo 需要 Rust 工具链、protoc 和该固定版本的 CPU 编译环境。fixture 临时复制 `tests/dynamo_http_server.rs` 为 Dynamo 的 `lib/llm/tests/shim_external_http.rs`，运行真实 `HttpService`，完成后删除；已有同名文件时拒绝覆盖。Router 使用真实二进制、四个 loopback P/D 模拟服务。所有数据为合成数据，端口随机分配。详细结果和生产/官方差异见 [联调记录](backend-integration-20261204.md)。
+
+`tests/test_mixed_models_http.py` 直接加载本机示例配置，将两个地址替换为测试端口，在同一个 Shim 中交替运行 DS / K31 / DS，核对实际模型路由、参数、缓存作用域、媒体 profile、历史和计数入口隔离。实际分流图与完整功能清单复核见 [验收复核](backend-parity-audit-20261204.md#ds-与-k31-的实际分流)。

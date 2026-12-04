@@ -1,4 +1,4 @@
-"""Project the registered Dynamo measured wire into public protocol events.
+"""Project Dynamo measured events and validate native Router stream terminals.
 
 Only protocol-owned fields are touched. Tool arguments, schemas and user text
 are never recursively rewritten. Counts are cumulative backend facts.
@@ -111,18 +111,22 @@ class SSEProjection:
         while b"\n\n" in self.pending:
             raw, _, tail = self.pending.partition(b"\n\n")
             self.pending = bytearray(tail)
-            event, data = "", []
-            for line in raw.decode("utf-8").splitlines():
-                if line.startswith("event:"):
-                    event = line[6:].strip()
-                elif line.startswith("data:"):
-                    data.append(line[5:].lstrip(" "))
-            if data:
-                text = "\n".join(data)
-                result.extend(self.event(event, text if text == "[DONE]" else json.loads(text)))
+            result.extend(self.frame(raw))
         if final and (self.pending.strip() or not self.terminal):
             raise BackendProtocolError("backend stream ended without a valid terminal")
         return bytes(result)
+
+    def frame(self, raw):
+        event, data = "", []
+        for line in raw.decode("utf-8").splitlines():
+            if line.startswith("event:"):
+                event = line[6:].strip()
+            elif line.startswith("data:"):
+                data.append(line[5:].lstrip(" "))
+        if not data:
+            return b""
+        text = "\n".join(data)
+        return self.event(event, text if text == "[DONE]" else json.loads(text))
 
     def event(self, event, value):
         if self.terminal:
@@ -224,4 +228,92 @@ class SSEProjection:
             if self.usage is None:
                 raise BackendProtocolError("message ended without measured usage")
             self.terminal = True
+        return encode_event(event, value)
+
+
+class NativeSSEGuard(SSEProjection):
+    """Check native terminals without moving, requiring, or inventing usage.
+
+    Share the bounded, incremental SSE framing reader with Dynamo projection;
+    Router already owns its public event payloads. Optional usage stays optional.
+    """
+    def __init__(self, endpoint, **kwargs):
+        super().__init__(endpoint, require_measured_usage=False, **kwargs)
+        self.active_choices = set()
+        self.finished_choices = set()
+        self.message_stopped = False
+
+    def frame(self, raw):
+        result = super().frame(raw)
+        # Native streams may use comments to keep an idle connection alive.
+        # Retain SSE IDs/retry hints too; only JSON protocol fields are checked.
+        lines = raw.split(b'\n')
+        metadata = b'\n'.join(line for line in lines
+                              if line.startswith((b':', b'id:', b'retry:')) or line in (b'id', b'retry'))
+        if metadata and (result or not any(line.startswith(b'data:') for line in lines)):
+            return metadata + b'\n' + (result or b'\n')
+        return result
+
+    def event(self, event, value):
+        if self.terminal:
+            if value == '[DONE]' and self.failed:
+                return b''
+            raise BackendProtocolError('backend emitted events after terminal')
+        if value == '[DONE]':
+            if self.endpoint != 'chat/completions' or not self.finished_choices or self.active_choices:
+                raise BackendProtocolError('chat ended without finished choices')
+            self.terminal = True
+            return encode_event(event, value)
+        if not isinstance(value, dict):
+            raise BackendProtocolError('invalid backend event')
+        kind = value.get('type')
+        response = value.get('response')
+        if (value.get('error') or value.get('object') == 'error' or kind in ('error', 'response.failed')
+                or isinstance(response, dict) and response.get('status') == 'failed'):
+            from .shim import _san_event
+            _san_event(value)
+            self.failed = self.terminal = True
+            return encode_event(event, value)
+        if self.endpoint == 'chat/completions':
+            choices = value.get('choices')
+            if not isinstance(choices, list):
+                raise BackendProtocolError('invalid chat choices')
+            for choice in choices:
+                if not isinstance(choice, dict) or type(choice.get('index')) is not int or choice['index'] < 0:
+                    raise BackendProtocolError('invalid chat choice index')
+                index = choice['index']
+                if index in self.finished_choices:
+                    raise BackendProtocolError('chat choice continued after finish')
+                reason = choice.get('finish_reason')
+                if reason is None:
+                    self.active_choices.add(index)
+                elif isinstance(reason, str) and reason:
+                    self.finished_choices.add(index)
+                    self.active_choices.discard(index)
+                else:
+                    raise BackendProtocolError('invalid chat finish reason')
+        elif self.endpoint == 'responses':
+            if isinstance(response, dict) and isinstance(response.get('created_at'), (int, float)):
+                response['created_at'] = int(response['created_at'])
+            if kind in ('response.completed', 'response.incomplete'):
+                if not isinstance(response, dict) or response.get('status') != kind.removeprefix('response.'):
+                    raise BackendProtocolError('invalid response terminal')
+                self.terminal = True
+        elif self.endpoint == 'messages':
+            if kind == 'message_start':
+                if self.started or not isinstance(value.get('message'), dict):
+                    raise BackendProtocolError('invalid message_start')
+                self.started = True
+            elif kind != 'ping' and not self.started:
+                raise BackendProtocolError('missing message_start')
+            if kind == 'message_delta':
+                reason = (value.get('delta') or {}).get('stop_reason')
+                if reason is not None:
+                    if not isinstance(reason, str) or not reason:
+                        raise BackendProtocolError('invalid message stop reason')
+                    self.message_stopped = True
+            if kind == 'message_stop':
+                if not self.message_stopped:
+                    raise BackendProtocolError('message ended without stop reason')
+                self.terminal = True
         return encode_event(event, value)

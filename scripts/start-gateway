@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+prefix=${GATEWAY_HOME:-/opt/inference-gateway/current}
+exec "$prefix/venv/bin/inference-gateway" "$@"

@@ -35,7 +35,13 @@ def measured_usage(value, endpoint, deepseek=False):
         count(usage.get("cache_read_input_tokens"))
         count(usage.get("output_tokens"))
         if usage.get("cache_creation_input_tokens") is None:
-            usage.pop("cache_creation_input_tokens", None)
+            if deepseek:
+                # DeepSeek defines this Anthropic billing category as zero:
+                # caching is automatic, with no explicit cache-creation charge.
+                # This is not an estimate of physical KV writes.
+                usage["cache_creation_input_tokens"] = 0
+            else:
+                usage.pop("cache_creation_input_tokens", None)
         else:
             count(usage["cache_creation_input_tokens"])
         usage.pop("total_tokens", None)
@@ -62,6 +68,16 @@ def reasoning_fields(message, deepseek):
         message.setdefault("reasoning", message["reasoning_content"])
 
 
+def message_stop_fields(value):
+    # The public Messages schema requires the nullable field even when the
+    # backend serializer omits None. A matched stop must remain an engine fact.
+    if value.get("stop_reason") == "stop_sequence":
+        if not isinstance(value.get("stop_sequence"), str) or not value["stop_sequence"]:
+            raise BackendProtocolError("missing matched stop sequence")
+    else:
+        value.setdefault("stop_sequence", None)
+
+
 def project_response(value, endpoint, deepseek=False):
     value = deepcopy(value)
     if not isinstance(value, dict) or value.get("error"):
@@ -72,6 +88,8 @@ def project_response(value, endpoint, deepseek=False):
             reasoning_fields(choice.get("message"), deepseek)
     elif endpoint == "responses" and isinstance(value.get("created_at"), (int, float)):
         value["created_at"] = int(value["created_at"])
+    elif endpoint == "messages" and deepseek:
+        message_stop_fields(value)
     return value
 
 
@@ -197,11 +215,13 @@ class SSEProjection:
                 self.terminal = True
             return encode_event(event, value)
         kind = value.get("type")
+        if self.deepseek and kind in ("message_start", "message_delta"):
+            message_stop_fields(value["message" if kind == "message_start" else "delta"])
         measured = value.get("usage")
         if kind == "message_start":
             measured = value.get("message", {}).get("usage")
         if isinstance(measured, dict):
-            self.usage = measured_usage(measured, "messages")
+            self.usage = measured_usage(measured, "messages", self.deepseek)
         if not self.started:
             self._hold(event, value)
             if self.usage is None:

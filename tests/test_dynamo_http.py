@@ -75,6 +75,7 @@ def test_public_usage_and_backend_binding(dynamo_http, tmp_path, monkeypatch, pa
             elif path == "messages":
                 assert usage["input_tokens"] == 7
                 assert usage["cache_read_input_tokens"] == 3
+                assert usage["cache_creation_input_tokens"] == 0
             else:
                 assert usage["input_tokens_details"]["cached_tokens"] == 3
                 assert "reasoning_tokens" not in usage.get("output_tokens_details", {})
@@ -83,6 +84,29 @@ def test_public_usage_and_backend_binding(dynamo_http, tmp_path, monkeypatch, pa
             assert seen["nvext"]["require_measured_usage"] is True
             assert seen["nvext"]["cache_salt"].startswith("v1.")
             assert "spoofed" not in str(seen)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("stream", (False, True))
+@pytest.mark.parametrize("matched", ("|HALT|", None, 2))
+def test_messages_reports_engine_matched_stop(dynamo_http, tmp_path, monkeypatch, stream, matched):
+    configure(tmp_path, monkeypatch, dynamo_http)
+    (dynamo_http["root"] / "case.json").write_text(json.dumps({"stop_reason": matched}))
+    body = payload("messages", stream)
+    body["stop_sequences"] = ["|HALT|", "|UNUSED|"]
+
+    async def run():
+        async with TestClient(TestServer(server.create_app(), handler_cancellation=True)) as client:
+            reply = await client.post("/v1/messages", json=body)
+            raw = await reply.text()
+            assert reply.status == 200, raw
+            value = next(e["delta"] for e in events(raw) if e["type"] == "message_delta") if stream else json.loads(raw)
+            assert value["stop_reason"] == ("stop_sequence" if isinstance(matched, str) else "end_turn")
+            assert value["stop_sequence"] == (matched if isinstance(matched, str) else None)
+            seen = json.loads((dynamo_http["root"] / "requests.jsonl").read_text().splitlines()[-1])
+            assert "stop_reason" in seen["nvext"]["extra_fields"]
+            assert seen["stop"] == body["stop_sequences"]
 
     asyncio.run(run())
 

@@ -18,7 +18,7 @@ from shim_media.media_formats import KIMI_PROCESS_SECONDS
 
 
 ROUTER_REVISION = 'b14e8e922ee5c573a5f3309bf637008377030dd0'
-DYNAMO_REVISION = 'a9c2e2270f67363117a3ab1ac42b77e1cd881752'
+DYNAMO_REVISION = 'c3341d9fc10b3e3c3b755ecd243e58e0a5ea87c7'
 _GENERATE = frozenset(('chat/completions', 'responses', 'messages'))
 _COUNTS = frozenset(('messages/count_tokens',))
 _NATIVE_AGENT_HEADERS = frozenset((

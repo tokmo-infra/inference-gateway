@@ -1,6 +1,6 @@
 import pytest
 
-from shim.shim_projection import BackendProtocolError, NativeSSEGuard, SSEProjection, encode_event
+from shim.shim_projection import BackendProtocolError, NativeSSEGuard, SSEProjection, encode_event, project_response
 from test_dynamo_http import events
 
 USAGE = {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12,
@@ -47,6 +47,33 @@ def test_messages_wait_for_actual_usage_without_fabricating_zero():
     assert "usage" not in values[1]
     with pytest.raises(BackendProtocolError):
         projector.feed(b"", final=True)
+
+
+@pytest.mark.parametrize('deepseek', (False, True))
+def test_messages_automatic_cache_billing_category(deepseek):
+    usage = {'input_tokens': 7, 'output_tokens': 2, 'cache_read_input_tokens': 3}
+    expected = {**usage, 'cache_creation_input_tokens': 0} if deepseek else usage
+    assert project_response({'usage': usage}, 'messages', deepseek)['usage'] == expected
+    projector = SSEProjection('messages', deepseek=deepseek)
+    frames = [{'type': 'message_start', 'message': {'usage': usage}},
+              {'type': 'message_delta', 'delta': {'stop_reason': 'end_turn'}, 'usage': usage},
+              {'type': 'message_stop'}]
+    output = events(projector.feed(b''.join(encode_event(f['type'], f) for f in frames), final=True).decode())
+    assert output[0]['message']['usage'] == output[1]['usage'] == expected
+    if deepseek:
+        assert output[0]['message']['stop_sequence'] is None
+        assert output[1]['delta']['stop_sequence'] is None
+    assert usage == {'input_tokens': 7, 'output_tokens': 2, 'cache_read_input_tokens': 3}
+
+
+def test_messages_does_not_invent_matched_stop_sequence():
+    usage = {'input_tokens': 7, 'output_tokens': 2, 'cache_read_input_tokens': 3}
+    with pytest.raises(BackendProtocolError, match='missing matched stop sequence'):
+        project_response({'usage': usage, 'stop_reason': 'stop_sequence'}, 'messages', True)
+    projector = SSEProjection('messages', deepseek=True)
+    projector.feed(encode_event('message_start', {'type': 'message_start', 'message': {'usage': usage}}))
+    with pytest.raises(BackendProtocolError, match='missing matched stop sequence'):
+        projector.feed(encode_event('message_delta', {'type': 'message_delta', 'delta': {'stop_reason': 'stop_sequence'}}))
 
 
 @pytest.mark.parametrize('include_usage', (False, True))

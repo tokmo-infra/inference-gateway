@@ -18,6 +18,38 @@ from test_dynamo_http import PATHS, configure as ds_configure, payload as ds_pay
 from test_router_http import configure as kimi_configure, payload as kimi_payload
 
 
+@pytest.mark.parametrize('backend', ('dynamo', 'router'))
+@pytest.mark.parametrize('owner,status', ((None, 503), ('backend', 502)))
+def test_new_binding_cannot_bypass_shim_media_worker(request, tmp_path, monkeypatch, backend, owner, status):
+    dynamo = backend == 'dynamo'
+    service = request.getfixturevalue('dynamo_http' if dynamo else 'router_http')
+    configure = ds_configure if dynamo else kimi_configure
+    configure(tmp_path, monkeypatch, service, **({} if owner is None else {'media_owner': owner}))
+    # No worker running: omission must select worker ownership, and an explicit
+    # backend owner must be rejected as a configuration error, never dispatched.
+    monkeypatch.setenv('SHIM_MEDIA_ENABLE', '0')
+    if dynamo:
+        (service['root'] / 'case.json').write_text('{}')
+        captured = service['root'] / 'requests.jsonl'
+        before = captured.read_bytes() if captured.exists() else b''
+    else:
+        before = len(service.calls)
+
+    async def run():
+        async with TestClient(TestServer(server.create_app())) as client:
+            body = (ds_payload if dynamo else kimi_payload)('chat/completions')
+            body['messages'] = [{'role': 'user', 'content': [
+                {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,eA=='}}]}]
+            reply = await client.post('/v1/chat/completions', json=body)
+            assert reply.status == status, await reply.text()
+            await reply.read()
+            if dynamo:
+                assert (captured.read_bytes() if captured.exists() else b'') == before
+            else:
+                assert len(service.calls) == before
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("backend", ("dynamo", "router"))
 @pytest.mark.parametrize("path,url_shape", [(p, "native") for p in PATHS] + [("responses", "object")])
 @pytest.mark.parametrize("fmt", ("PNG", "BMP"))

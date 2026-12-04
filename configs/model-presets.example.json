@@ -1,5 +1,5 @@
 {
-  "description": "Examples to merge into reviewed release rules; not a full production rules file.",
+  "description": "Legacy migration examples; not a full production rules file. The backend media owner below is only for an unconverted old Router. New Router/Dynamo bindings use backend-bindings.loopback.json and Shim worker ownership.",
   "model_alias": {
     "deepseek-v4.1-flash": "deepseek-v4.1-flash-1017",
     "deepseek-4.1-flash": "deepseek-v4.1-flash-1017"

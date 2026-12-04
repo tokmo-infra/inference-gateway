@@ -65,10 +65,13 @@ class ContractGateway:
                 raise ValueError("invalid binding config")
             target = config["target"]
             dynamo = target == "dynamo-contract"
+            media_owner = config.get("media_owner", "backend" if target == "legacy" else "worker")
+            if target != "legacy" and media_owner != "worker":
+                raise ValueError("contract bindings require Shim-owned media preprocessing")
             selected = BackendBinding(config.get("id", model), "dynamo" if dynamo else "legacy",
                 model, config["profile"], config["version"], config["namespace"])
             policy = BackendPolicy(BindingConfig(selected, dynamo, dynamo, self.key), target,
-                frozenset(config["endpoints"]), media_owner=config.get("media_owner", "backend"),
+                frozenset(config["endpoints"]), media_owner=media_owner,
                 router_media_disabled=config.get("router_media_disabled", False),
                 responses_history=config.get("responses_history",
                     "stateless" if model == "kimi-k3.1-pro" else "backend"),

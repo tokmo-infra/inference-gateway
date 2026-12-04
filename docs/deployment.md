@@ -41,6 +41,8 @@
 
 默认普通请求沿用现役规则，内网旧 Router 保有媒体所有权。对单独验证过的新 Router，在 router_contract 中按实际上游 URL 启用；先确认该实例同时关闭 VLLM_ROUTER_K31_MEDIA_WORKERS 和 VLLM_ROUTER_DS41_IMAGE_WORKERS，再设 media_owner 为 worker 且 router_media_disabled 为 true。严禁把旧 Router 写成 Worker owner。公网媒体 URL 不下载；按发布配置拒绝外链。
 
+以上 backend owner 只用于未迁移的旧链路。新 `backend_bindings` 的 Router/Dynamo 路径固定由 Shim 调用媒体 Worker 预处理，再发送给下游；省略 owner 不再绕过 Worker，显式 backend 会报配置错误。媒体 Worker 和视频开关、作用域 key、Router 转码关闭要求见 [后端契约](backend-contract.md#媒体-owner)。模型 processor 的张量化与视觉 token 计算仍留在引擎侧。
+
 在已由入口隔离的单租户候选，配置 SHIM_MEDIA_ENABLE=1 以及 SHIM_MEDIA_SINGLE_TENANT 和 SHIM_MEDIA_SCOPE_KEY_FILE。后者是服务用户可读的私有随机密钥文件（至少 32 字节），两台如需相同的 scope 需使用同一发布密钥。单租户监听不能直接用于共享客户入口；共享租户标识接入可信认证之前，保持 Worker 默认关闭。视频另外设 SHIM_MEDIA_ENABLE_VIDEO=1。可在本机通过 Unix socket 检查：
 
     curl --fail --unix-socket /run/shim-media/jobs.sock http://localhost/image/health

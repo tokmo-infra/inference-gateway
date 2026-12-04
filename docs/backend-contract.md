@@ -40,7 +40,11 @@ Dynamo 选择 `responses_history=shim`。内部请求只含展开后的完整输
 
 ## 媒体 owner
 
-`media_owner=worker` 时启用现有 `SHIM_MEDIA_ENABLE=1`、`SHIM_MEDIA_SOCKET`、`SHIM_MEDIA_SINGLE_TENANT`、`SHIM_MEDIA_SCOPE_KEY_FILE`；这些可信上下文必须与 binding 的入口租户一致。视频另开 `SHIM_MEDIA_ENABLE_VIDEO=1`。FFmpeg 只运行在独立 Worker。
+新 Router/Dynamo HTTP binding 的媒体 owner 固定为 Shim Worker：省略 `media_owner` 时选择 worker，显式配置 backend 会作为配置错误拒绝，不允许绕过预处理。旧 legacy 入口的迁移配置单独保留；不要把旧入口的 backend 默认值复制到新 binding。
+
+启用现有 `SHIM_MEDIA_ENABLE=1`、`SHIM_MEDIA_SOCKET`、`SHIM_MEDIA_SINGLE_TENANT`、`SHIM_MEDIA_SCOPE_KEY_FILE`；这些可信上下文必须与 binding 的入口租户一致。视频另开 `SHIM_MEDIA_ENABLE_VIDEO=1`。FFmpeg 只运行在独立 Worker。Worker 未就绪时，有媒体请求返回 503，不透传给下游；无媒体的正常文本请求无需运行编解码器。
+
+请求顺序为 **客户 → Shim（协议与媒体边界检查）→ Shim 媒体 Worker（校验、转码/压缩）→ Shim → Router/Dynamo → 引擎**。Worker 是 Shim 侧独立进程，不占 HTTP 主进程执行 FFmpeg。模型原生 processor 仍由后端按同一模型版本完成解码、模型规定的抽帧/张量化、视觉 token 和实际输入计量；这不授权 Router 再做一遍入口转码。通用格式兼容与边界规则只由 Shim 维护。
 
 Router 新实例须实际设置 `VLLM_ROUTER_K31_MEDIA_WORKERS=0`、`VLLM_ROUTER_DS41_IMAGE_WORKERS=0`，然后在 binding 配 `router_media_disabled=true`。这是进程级条件，不能应用到仍负责转码的旧线上实例。保留合规原生素材字节；转换后清除对应旧 UUID，避免两层处理。
 

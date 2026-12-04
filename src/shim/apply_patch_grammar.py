@@ -2,7 +2,7 @@
 
 Only syntax is checked: this module never opens paths or applies a patch. The
 grammar strings are from OpenAI Codex (Apache-2.0, Copyright 2025 OpenAI); see
-ops/responses-tools/vendor/openai-codex for pinned sources, LICENSE and NOTICE.
+LICENSES/ for the upstream LICENSE and NOTICE.
 The validator is independently implemented; it does not evaluate Lark or regex
 provided by a caller. Unknown grammars fail closed.
 """

@@ -97,18 +97,18 @@ class DeepSeekSamplingTests(unittest.TestCase):
         self.assertEqual(adapt_ds_sampling(actual, endpoint), actual)
         self.assertEqual(raw, before)
 
-    def test_chat_uses_public_shim_precedence_and_only_defaults_omitted_top_p(self):
+    def test_chat_explicit_toggle_wins_and_only_defaults_omitted_top_p(self):
         self.assert_controls(CHAT, {}, {"temperature": 1.0, "top_p": 0.95})
         for fields, expected in (
             ({"thinking": {"type": "enabled"}, "reasoning_effort": "none", "temperature": 0},
-             {"chat_template_kwargs": {"enable_thinking": False}, "temperature": 0, "top_p": 0.95}),
+             {"chat_template_kwargs": {"thinking": True, "enable_thinking": True}, "temperature": 1.0, "top_p": 0.95}),
             ({"thinking": {"type": "disabled"}, "reasoning_effort": "high", "temperature": None,
               "top_p": None},
-             {"chat_template_kwargs": {"enable_thinking": False}, "temperature": None, "top_p": None}),
+             {"chat_template_kwargs": {"thinking": False, "enable_thinking": False}, "temperature": None, "top_p": None}),
             ({"thinking": {"type": "disabled"}, "temperature": 0,
               "chat_template_kwargs": {"thinking": True, "other": "keep"}},
-             {"chat_template_kwargs": {"thinking": True, "enable_thinking": False, "other": "keep"},
-              "temperature": 1.0, "top_p": 0.95}),
+             {"chat_template_kwargs": {"thinking": False, "enable_thinking": False, "other": "keep"},
+              "temperature": 0, "top_p": 0.95}),
             ({"reasoning_effort": "minimal", "temperature": 0, "top_p": 0.7},
              {"reasoning_effort": "minimal", "temperature": 1.0, "top_p": 0.7}),
             ({"reasoning_effort": None, "temperature": 0},
@@ -129,9 +129,16 @@ class DeepSeekSamplingTests(unittest.TestCase):
         raw = {"reasoning_effort": "none", "chat_template_kwargs": None, "temperature": 0}
         self.assert_controls(CHAT, raw, raw)
         raw = {**raw, "thinking": {"type": "enabled"}}
-        self.assert_controls(CHAT, raw, {**raw, "temperature": 1.0})
+        self.assert_controls(CHAT, raw, {"chat_template_kwargs": {"thinking": True, "enable_thinking": True},
+                                       "temperature": 1.0, "top_p": .95})
         raw = {"reasoning_effort": None, "chat_template_kwargs": None, "temperature": 0}
         self.assert_controls(CHAT, raw, {**raw, "temperature": 1.0})
+
+    def test_chat_explicit_mode_removes_conflicting_template_effort(self):
+        self.assert_controls(CHAT, {"thinking": {"type": "enabled"}, "reasoning_effort": "none",
+                                   "chat_template_kwargs": {"reasoning_effort": "none", "thinking": False}},
+                             {"chat_template_kwargs": {"thinking": True, "enable_thinking": True},
+                              "temperature": 1.0, "top_p": .95})
 
     def test_responses_template_effort_and_flags(self):
         for controls, temperature in (

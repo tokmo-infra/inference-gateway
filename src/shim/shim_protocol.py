@@ -144,20 +144,31 @@ def _public_chat(body: dict, result: dict, kwargs: dict) -> bool | None:
     ):
         return None
 
-    # Apply the public Shim's Chat compatibility before computing the Router's
-    # effective temperature. Native Router-direct thinking.type wins over
-    # effort, but the Shim strips this field, including the enabled mode.
-    disabled = thinking is not None and thinking["type"] == "disabled"
-    if ((disabled or none_effort) and "chat_template_kwargs" in body
+    # The documented public toggle wins over effort and template aliases.
+    # Resolve it here once: forwarding effort="none" alongside enabled=True
+    # lets an engine renderer disable thinking again despite the public mode.
+    if thinking is not None:
+        enabled = thinking["type"] == "enabled"
+        result.pop("thinking")
+        kwargs = {**kwargs, "thinking": enabled, "enable_thinking": enabled}
+        if not enabled or kwargs.get("reasoning_effort") == "none":
+            kwargs.pop("reasoning_effort", None)
+        result["chat_template_kwargs"] = kwargs
+        if not enabled or none_effort:
+            result.pop("reasoning_effort", None)
+        if "top_p" not in body:
+            result["top_p"] = 0.95
+        if "temperature" not in body:
+            result["temperature"] = 1.0
+        return enabled
+
+    # Retain existing compatibility for requests without an explicit toggle.
+    if (none_effort and "chat_template_kwargs" in body
             and body["chat_template_kwargs"] is None):
         # The old Shim's attempt to set a flag on null caused it to forward
         # the original body. The Router then used its native precedence.
-        if thinking is not None:
-            return not disabled
         return effort is None
-    if thinking is not None:
-        del result["thinking"]
-    if disabled or none_effort:
+    if none_effort:
         kwargs = {**kwargs, "enable_thinking": False}
         result["chat_template_kwargs"] = kwargs
         result.pop("reasoning_effort", None)

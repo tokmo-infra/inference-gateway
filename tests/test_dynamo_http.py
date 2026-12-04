@@ -211,6 +211,30 @@ def test_thinking_off_and_stop_are_effective_controls(dynamo_http, tmp_path, mon
 
 
 @pytest.mark.parametrize("stream", (False, True))
+@pytest.mark.parametrize("enabled", (False, True))
+def test_ds_explicit_mode_wins_over_conflicting_effort(dynamo_http, tmp_path, monkeypatch, stream, enabled):
+    configure(tmp_path, monkeypatch, dynamo_http)
+    (dynamo_http["root"] / "case.json").write_text("{}")
+
+    async def run():
+        async with TestClient(TestServer(server.create_app())) as client:
+            body = payload("chat/completions", stream)
+            body.update(thinking={"type": "enabled" if enabled else "disabled"},
+                        reasoning_effort="none" if enabled else "high",
+                        chat_template_kwargs={"thinking": not enabled, "reasoning_effort": "none"})
+            reply = await client.post("/v1/chat/completions", json=body)
+            assert reply.status == 200, await reply.text()
+            await reply.read()
+            seen = json.loads((dynamo_http["root"] / "requests.jsonl").read_text().splitlines()[-1])
+            args = seen["chat_template_args"]
+            assert args["thinking"] is enabled and args["enable_thinking"] is enabled
+            assert args.get("reasoning_effort") != "none"
+            assert seen["temperature"] == (1 if enabled else .5)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("stream", (False, True))
 def test_local_history_continuation_branch_and_store_false(dynamo_http, tmp_path, monkeypatch, stream):
     configure(tmp_path, monkeypatch, dynamo_http, history_store="local")
     (dynamo_http["root"] / "case.json").write_text("{}")

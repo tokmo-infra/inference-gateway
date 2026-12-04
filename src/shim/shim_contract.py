@@ -70,7 +70,8 @@ class ContractGateway:
             policy = BackendPolicy(BindingConfig(selected, dynamo, dynamo, self.key), target,
                 frozenset(config["endpoints"]), media_owner=config.get("media_owner", "backend"),
                 router_media_disabled=config.get("router_media_disabled", False),
-                responses_history=config.get("responses_history", "backend"),
+                responses_history=config.get("responses_history",
+                    "stateless" if model == "kimi-k3.1-pro" else "backend"),
                 measured_usage=config.get("measured_usage", False),
                 kimi_default_stream_usage=config.get("kimi_stream_include_usage", False),
                 dynamo_chat_video=config.get("dynamo_chat_video", False))
@@ -98,8 +99,8 @@ class ContractGateway:
                 else:
                     body.pop("previous_response_id", None)
                 body.pop("previous_input_messages", None)
-            budget = config.get("timeout_seconds", 300)
-            if type(budget) not in (int, float) or not 0 < budget <= 86400:
+            budget = config.get("timeout_seconds")
+            if budget is not None and (type(budget) not in (int, float) or not 0 < budget <= 86400):
                 raise ValueError("invalid binding deadline")
             async with timeout(budget):
                 prepared = await prepare_backend_request(body, endpoint, policy, identity, [],

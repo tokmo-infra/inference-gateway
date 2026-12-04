@@ -10,6 +10,8 @@ use dynamo_llm::protocols::Annotated;
 use dynamo_llm::protocols::openai::chat_completions::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
 };
+use dynamo_llm::protocols::openai::common_ext::CommonExtProvider;
+use dynamo_llm::protocols::common::StopConditionsProvider;
 use dynamo_runtime::CancellationToken;
 use dynamo_runtime::pipeline::{
     AsyncEngine, AsyncEngineContextProvider, ManyOut, ResponseStream, SingleIn, async_trait,
@@ -34,6 +36,10 @@ impl AsyncEngine<SingleIn<NvCreateChatCompletionRequest>,
         let ctx = context.context();
         let case: Value = serde_json::from_slice(&std::fs::read(self.0.join("case.json"))?)?;
         append(self.0.join("requests.jsonl"), serde_json::to_value(&request)?);
+        append(self.0.join("effective.jsonl"), json!({
+            "guided_json": request.get_guided_json(),
+            "stop": request.extract_stop_conditions()?,
+        }));
         let scenario = case["scenario"].as_str().unwrap_or("text").to_owned();
         if scenario == "stall" {
             let ctx = ctx.clone();

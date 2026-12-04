@@ -17,8 +17,7 @@
       "measured_usage": true,
       "responses_history": "shim",
       "history_store": "local",
-      "media_owner": "worker",
-      "timeout_seconds": 300
+      "media_owner": "worker"
     },
     "kimi-k3.1-pro": {
       "target": "router-contract",
@@ -26,11 +25,10 @@
       "profile": "compat-v1",
       "version": "1",
       "endpoints": ["chat/completions", "responses", "messages", "messages/count_tokens"],
-      "responses_history": "backend",
+      "responses_history": "stateless",
       "media_owner": "worker",
       "router_media_disabled": true,
-      "kimi_stream_include_usage": false,
-      "timeout_seconds": 300
+      "kimi_stream_include_usage": false
     }
   }
 }

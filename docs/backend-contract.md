@@ -5,7 +5,7 @@
 | 目标 | 联调固定提交 | Shim 负责 | 后端负责 |
 |---|---|---|---|
 | Router `develop/shim-backend-contract` | `1054492d5a27e7df3e93e67d1cbc8c190cc89714` | 模型别名、DS 采样兼容、Kimi 固定参数、Responses 请求形状、可选 Worker、公开错误 | P/D、KV、原生渲染/处理器、生成、实际 usage、取消；尚未迁移的历史按原 owner 保留 |
-| Dynamo `develop/shim-backend-contract` | `171d1c8685d2f847e2ca8a5c497917affc9e20c3` | 上述适配、可信命名空间、历史展开、公开 JSON/SSE 用量投影 | 原生三协议 frontend、sidecar、vLLM 渲染/处理器、停止条件、真实 usage、P/D 和 KV |
+| Dynamo `develop/shim-backend-contract` | `a9c2e2270f67363117a3ab1ac42b77e1cd881752` | 上述适配、可信命名空间、历史展开、公开 JSON/SSE 用量投影 | 原生三协议 frontend、sidecar、vLLM 渲染/处理器、停止条件、真实 usage、P/D 和 KV |
 
 ## 配置与可信上下文
 
@@ -15,7 +15,7 @@
 - 本实现以进程环境 `SHIM_BINDING_TENANT` 表示**入口已隔离的固定租户**，`SHIM_BINDING_KEY_FILE` 指向 32–4096 字节密钥文件。多租户公开入口的认证上下文注入尚未接入；不能把整个共享入口标成一个租户。公网 TLS、鉴权、客户限流仍由现有入口负责。
 - 客户 `Authorization`、`x-api-key`、租户/请求/会话与 Dynamo 内部头不会原样送入新后端。需要上游认证时，用 binding 的 `upstream_api_key_env` 指定服务凭证环境变量。客户 `nvext`、`cache_salt` 不能覆盖受信策略。Dynamo 收到 HMAC 命名空间；Router 收到受信 `cache_salt`。
 - 目前 HTTP 接入不从客户头构造逻辑会话键；不宣称会话亲和已验收。backend owner 的 Router 历史要求固定 Router/原有鉴权作用域；跨租户或跨池历史迁移另行接入。
-- `timeout_seconds` 默认 300 秒，覆盖媒体处理和后端调用。客户端断开取消转发任务并关闭上游。取消和超时均不在生成开始后重试。
+- `timeout_seconds` 缺省或 null 时不增加整体请求期限，与现役 Shim 一致；需要期限时显式配置正数秒，覆盖媒体处理和后端调用。连接超时仍为 10 秒。客户端断开取消转发任务并关闭上游；取消和超时均不在生成开始后重试。
 
 ## Dynamo 公开协议投影
 
@@ -34,7 +34,8 @@ Dynamo 选择 `responses_history=shim`。内部请求只含展开后的完整输
 
 - 不配置历史服务时，只接收客户显式 `store=false` 且没有 `previous_response_id` 的请求。默认保存或续接会报配置错误，不能悄悄改成无状态成功。
 - 显式 `history_store=local` 支持本机联调的单进程固定 owner：默认保存、`store=false`、正常/截断完成、分支续接、租户/模型/binding/策略版本隔离。存储上限 4096 条、64 MiB，按容量淘汰；重启丢失，未知 ID 返回 404。`conversation` 和内部 `previous_input_messages` 在此模式明确拒绝。
-- 保存完成后才返回成功终态。公开 `store` / `previous_response_id` 按 Shim 语义回显，JSON 和 SSE 一致。Router 可显式选同一 local owner；默认仍由 Router 承担历史，不能两边同时保存。
+- 保存完成后才返回成功终态。公开 `store` / `previous_response_id` 按 Shim 语义回显，JSON 和 SSE 一致。Router 可显式选同一 local owner；不能两边同时保存。
+- Kimi 新 HTTP binding 缺省选择 `responses_history=stateless`，与现役公开入口一致：强制内部 `store=false`，非 null 的 `previous_response_id`、`conversation` 和 `previous_input_messages` 在转发前报 400。显式 `shim` / `backend` owner 是另行选择的历史能力，不能误用为 Kimi 现役默认。其他 Router 模型缺省仍为 backend。
 - **这不是两台 Shim 共享历史服务。** 跨实例读写、持久化、故障接管、旧 ID 迁移和认证注入仍是正式部署前的待办。不把本地 LRU 当成 KV Cache，也不在找不到历史时自动换池。
 
 ## 媒体 owner
@@ -44,6 +45,14 @@ Dynamo 选择 `responses_history=shim`。内部请求只含展开后的完整输
 Router 新实例须实际设置 `VLLM_ROUTER_K31_MEDIA_WORKERS=0`、`VLLM_ROUTER_DS41_IMAGE_WORKERS=0`，然后在 binding 配 `router_media_disabled=true`。这是进程级条件，不能应用到仍负责转码的旧线上实例。保留合规原生素材字节；转换后清除对应旧 UUID，避免两层处理。
 
 Dynamo 三协议内联图片已做实际 HTTP 联调。当前 Worker 不下载 URL；Dynamo Responses / Messages 视频明确拒绝，Chat 视频只有经过单独验证的 binding 才可开 `dynamo_chat_video`。本轮没有启用这一开关。GLM 的参考抽帧 artifact 不属于本轮后端 HTTP 协议，尚无已验收的张量/KV 等价接收端。
+
+两条 binding 均在已知 Responses 图片槽位将 `image_url: {url: ...}` 规整为字符串，缺省 detail 为 auto。Kimi Chat 的 MP4 原字节透传、MOV 经 Worker 转 MP4 后送达 Router 已有完整 HTTP 回归；这不证明模型理解视频或视频 KV 等价。
+
+## compat-v1 参数边界
+
+Kimi Chat 保留未传 effort 的状态；显式 none/minimal/null 归 low，medium 归 high，xhigh 归 max，非法档位归 max。Responses 缺省/空 reasoning 的 effort 为 high，none/minimal 归 low，max/xhigh 归 high；缺省或 null stream 归 false。这是 2026-12-04 公开 Shim 的冻结兼容行为，不是最新官方默认策略。Chat thinking.disabled 保留现役关闭参数的翻译，但 Kimi 模型本身是否接受关闭须按其能力验收。只有带有效名称的 named tool choice 才降级为 required。
+
+DeepSeek Messages 的 output_config.format JSON Schema 扩展、effort 和 thinking 在 Dynamo 中进入实际共享生成参数；enabled 的 budget_tokens 要求至少 1024 且小于 max_tokens。当前官方 DeepSeek 忽略 budget、Messages 仅支持 output_config.effort 等差异没有在本轮静默替换。详见 [二次复核](backend-parity-audit-20261204.md)。
 
 ## 本地复验
 

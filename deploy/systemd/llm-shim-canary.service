@@ -9,6 +9,7 @@ Group=shim
 WorkingDirectory=/opt/shim-canary
 EnvironmentFile=/etc/shim/shim-canary.env
 Environment=SHIM_HOME=/opt/shim-canary/current
+Environment=SHIM_HISTORY_DIR=/var/lib/shim-history-canary
 ExecStart=/opt/shim-canary/current/scripts/start-shim
 Restart=always
 RestartSec=2s
@@ -17,6 +18,8 @@ TimeoutStopSec=90s
 LimitNOFILE=65536
 NoNewPrivileges=true
 PrivateTmp=true
+StateDirectory=shim-history-canary
+StateDirectoryMode=0700
 
 [Install]
 WantedBy=multi-user.target

@@ -49,3 +49,7 @@
     curl --fail --unix-socket /run/shim-media/jobs.sock http://localhost/video/health
 
 模板预算为图片 16 / 视频 4 并发，队列 8 / 2；24 逻辑 CPU 的时间上限，内存软限 3 GiB、硬限 5 GiB，两个队列临时盘配额 4 / 8 GiB，预留相应可用磁盘和余量。启动前核对机器及 cgroup 限额。GLM 抽帧参考产物保持关闭；Dynamo adapter 已入仓，未接现役入口：需可信会话、历史和 SSE 用量投影后再接线。详见 [后端契约](backend-contract.md)。
+
+## Responses 对话历史
+
+历史总开关默认关闭。按[会话存储部署指南](response-history.md)为每台准备 96 GiB，接好可信租户和两台间的加密通信，再开启服务。启用后默认覆盖所有支持 Responses 的模型；隔离灰度可临时配置模型名单。生产与候选用不同目录、密钥和节点标识，不共用数据库，也不要在只部署一台或只启用一台时放出跨节点历史。

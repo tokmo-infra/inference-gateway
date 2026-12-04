@@ -38,7 +38,9 @@ Dynamo 选择 `responses_history=shim`。内部请求只含展开后的完整输
 - 显式 `history_store=local` 支持本机联调的单进程固定 owner：默认保存、`store=false`、正常/截断完成、分支续接、租户/模型/binding/策略版本隔离。存储上限 4096 条、64 MiB，按容量淘汰；重启丢失，未知 ID 返回 404。`conversation` 和内部 `previous_input_messages` 在此模式明确拒绝。
 - 保存完成后才返回成功终态。公开 `store` / `previous_response_id` 按 Shim 语义回显，JSON 和 SSE 一致。Router 可显式选同一 local owner；不能两边同时保存。
 - Kimi 新 HTTP binding 缺省选择 `responses_history=stateless`，与现役公开入口一致：强制内部 `store=false`，非 null 的 `previous_response_id`、`conversation` 和 `previous_input_messages` 在转发前报 400。显式 `shim` / `backend` owner 是另行选择的历史能力，不能误用为 Kimi 现役默认。其他 Router 模型缺省仍为 backend。
-- **这不是两台 Shim 共享历史服务。** 跨实例读写、持久化、故障接管、旧 ID 迁移和认证注入仍是正式部署前的待办。不把本地 LRU 当成 KV Cache，也不在找不到历史时自动换池。
+- 正式的持久化 owner 使用 `history_store=shared`（未指定且启用 `SHIM_HISTORY_ENABLE=1` 时也是该路径），接入同一套 [Responses 会话存储](response-history.md)。JSON 与 SSE 都先提交 SQLite，再返回成功完成；只保存 completed，incomplete/failed 不落盘。两个 Shim 通过签名 peer 协议读取/写入 ID 指定的 shard，支持跨节点续轮与数据库重开；不做副本或故障接管。配置 `SHIM_HISTORY_MODELS` 可限制模型，Kimi 默认 stateless 不会被全局开关改变。
+- 新 binding 的历史作用域来自现有可信固定租户及 namespace/profile/version/binding ID，再以集群密钥隔离；两个节点必须使用相同绑定密钥和配置。客户端历史身份头不会覆盖这个上下文，也不会向后端转发。旧转发路径继续使用签名租户或已认证租户 bearer；两种入口的历史作用域独立，不隐式迁移。
+- 未配置共享存储、模型未启用或原 owner 不可用时明确报错，不回退到进程内 LRU 或后端历史。`resp_shim_` ID 不能交给 backend owner；旧 Router ID 也不能直接迁入新 Dynamo binding。进程内 `local` 仍只适用于明确的本机联调，不是多节点共享存储或 KV Cache。
 
 ## 媒体 owner
 

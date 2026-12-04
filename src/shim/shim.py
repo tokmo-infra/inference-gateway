@@ -17,6 +17,8 @@ from .shim_protocol import ProtocolError, adapt_ds_sampling, adapt_responses as 
 from .shim_diagnostics import diagnose_bad_request
 from .shim_media_adapter import MediaAdapter, ShimMediaError
 from .shim_contract import CONTRACT, ContractGateway, resolved_model
+from .response_history import (HistoryCluster, HistoryError, HistoryEvents, HistoryTurn,
+                               LocalHistory, PEER_PATH, is_shim_id, secret, unavailable)
 
 DEFAULT_UPSTREAM = os.environ.get("SHIM_UPSTREAM", "http://127.0.0.1:8000")
 PORT = int(os.environ.get("SHIM_PORT", "8080"))
@@ -707,6 +709,7 @@ async def handle(request: web.Request):
                 "The requested model was not found.", "model"), status=404)
     body = None
     response_tools = None
+    history_turn = None
     if request.method == "POST" and request.path.endswith("/chat/completions"):
         try:
             body = json.loads(raw)
@@ -746,6 +749,17 @@ async def handle(request: web.Request):
                 _rb = json.loads(raw)
                 _trw = []
                 _rules = active_rules
+                history = request.app[HISTORY]
+                m = model.lower()
+                previous = _rb.get("previous_response_id")
+                history_models = request.app[HISTORY_MODELS]
+                native_previous = (m in request.app[HISTORY_LEGACY_MODELS] and
+                                   isinstance(previous, str) and bool(previous) and not is_shim_id(previous))
+                if is_shim_id(previous) and history is None:
+                    raise unavailable()
+                if history is not None and (is_shim_id(previous) or (
+                        not native_previous and ("*" in history_models or m in history_models))):
+                    history_turn = await HistoryTurn.prepare(history, _rb, model.lower(), request.headers)
                 if model.lower() in _rules.get("canonical_responses_models", ()):
                     _rb = canonical_responses(_rb)
                     out_body = json.dumps(_rb, ensure_ascii=False).encode()
@@ -760,9 +774,11 @@ async def handle(request: web.Request):
                         f"status=400 dur={time.time()-started:.1f}s rw={','.join(_rw)} src={request.remote or '-'} "
                         f"xff={request.headers.get('X-Forwarded-For', '') or '-'} stream=- max_tokens=- inbytes={len(raw)}")
                     return web.json_response(_err, status=400)
-                if _rw or response_tools is not None:
+                if _rw or response_tools is not None or history_turn is not None:
                     rewrites = rewrites + _rw; body = _rb
                     out_body = json.dumps(_rb, ensure_ascii=False).encode()
+            except HistoryError as e:
+                return history_error(request, e, request_id)
             except (CompatError, ProtocolError) as e:
                 log(f"{request.method} {request.path} model={model} -> {route_for(model, rules())} ua={(ua.split() or ['-'])[0]} "
                     f"status=400 dur={time.time()-started:.1f}s rw=reject:responses_tools src={request.remote or '-'} "
@@ -808,9 +824,9 @@ async def handle(request: web.Request):
             return web.json_response(payload, status=e.status)
     connection_tokens = {x.strip().lower() for line in request.headers.getall("Connection", []) for x in line.split(",")}
     fwd = {k: v for k, v in request.headers.items() if k.lower() not in HOP | connection_tokens
-           and not k.lower().replace("_", "-").startswith(("x-dynamo-", "x-media-"))
+           and not k.lower().replace("_", "-").startswith(("x-dynamo-", "x-media-", "x-shim-history-"))
            and k.lower().replace("_", "-") not in {"x-tenant-id", "x-request-id"}}
-    if response_tools is not None:
+    if response_tools is not None or history_turn is not None:
         fwd = {k: v for k, v in fwd.items() if k.lower() != "accept-encoding"}
         fwd["Accept-Encoding"] = "identity"
     try:
@@ -887,7 +903,7 @@ async def handle(request: web.Request):
                 rh.update(_shim_headers(request, rewrites, upstream))
                 is_resp = request.path.endswith("/responses")
                 is_sse = up.headers.get("Content-Type", "").lower().startswith("text/event-stream")
-                if response_tools is not None:
+                if response_tools is not None or history_turn is not None:
                     if up.headers.get("Content-Encoding", "identity").lower() not in ("", "identity"):
                         raise RuntimeError("Unexpected encoded Responses tool reply")
                     if not is_sse:
@@ -897,13 +913,32 @@ async def handle(request: web.Request):
                             data.extend(chunk)
                             if len(data) > 64 * 1024 * 1024:
                                 raise RuntimeError("Responses tool reply exceeds buffer limit")
-                        restored = response_tools.restore_response(json.loads(_fix_created(bytes(data))))
+                        restored = json.loads(_fix_created(bytes(data)))
+                        if response_tools is not None:
+                            restored = response_tools.restore_response(restored)
+                        if history_turn is not None:
+                            if not isinstance(restored, dict) or restored.get("status") not in ("completed", "incomplete", "failed", "cancelled"):
+                                raise unavailable()
+                            restored = history_turn.project(restored)
+                            await history_turn.persist(restored)
                         payload = json.dumps(restored, ensure_ascii=False).encode()
                         _log_req(up.status)
                         return web.Response(body=payload, status=up.status, headers=rh)
                 resp = web.StreamResponse(status=up.status, headers=rh)
                 await resp.prepare(request)
-                if response_tools is not None and is_sse:
+                if history_turn is not None and is_sse:
+                    capture = HistoryEvents(history_turn)
+                    async for chunk in up.content.iter_chunked(65536):
+                        if response_tools is not None:
+                            chunk = response_tools.feed_sse(chunk)
+                        if frames := capture.feed(chunk):
+                            await resp.write(_san_sse(_fix_created(frames), request.path))
+                    if response_tools is not None:
+                        if frames := capture.feed(response_tools.feed_sse(b"", final=True)):
+                            await resp.write(_san_sse(_fix_created(frames), request.path))
+                    if frames := await capture.finish():
+                        await resp.write(_san_sse(_fix_created(frames), request.path))
+                elif response_tools is not None and is_sse:
                     async for chunk in up.content.iter_any():
                         seg = response_tools.feed_sse(chunk)
                         if seg:
@@ -965,6 +1000,15 @@ async def handle(request: web.Request):
                 response_done = True
                 _log_req(up.status)
                 return resp
+    except HistoryError as e:
+        if resp is not None and resp.prepared:
+            await resp.write(b"event: error\ndata: " + json.dumps({"type": "error", "code": e.code,
+                             "message": str(e), "param": e.param, "request_id": request_id}).encode() + b"\n\n")
+            await resp.write_eof()
+            _log_req(e.status)
+            return resp
+        _log_req(e.status)
+        return history_error(request, e, request_id)
     except asyncio.CancelledError:
         # SHIM_CANCEL_01：aiohttp 的 handler_cancellation 取消本任务，async with 随之关闭上游会话。
         # 在等上游响应头或下一个块时也能传播断连，无需等到下一次 resp.write 才发现客户已走。
@@ -1000,10 +1044,44 @@ async def shim_health(request):
 
 MEDIA = web.AppKey("media", MediaAdapter)
 MEDIA_SCOPE = web.AppKey("media_scope", str)
+HISTORY = web.AppKey("history", HistoryCluster)
+HISTORY_MODELS = web.AppKey("history_models", frozenset)
+HISTORY_LEGACY_MODELS = web.AppKey("history_legacy_models", frozenset)
 
 
-def create_app():
+def history_error(request, error, request_id):
+    typ = "server_error" if error.status >= 500 else "invalid_request_error"
+    payload = _err_obj(request.path, typ, error.code, str(error), error.param)
+    payload["error"]["request_id"] = request_id
+    return web.json_response(payload, status=error.status)
+
+
+def create_app(*, history=None, history_models=None, history_legacy_models=None):
     app = web.Application(client_max_size=256 * 1024 * 1024)
+    if history is None and os.environ.get("SHIM_HISTORY_ENABLE") == "1":
+        identity_mode = os.environ.get("SHIM_HISTORY_IDENTITY", "signed")
+        if identity_mode not in ("signed", "tenant-bearer"):
+            raise ValueError("invalid history identity mode")
+        history = HistoryCluster(LocalHistory(os.environ.get("SHIM_HISTORY_DIR", "/var/lib/shim-history")),
+            os.environ["SHIM_HISTORY_NODE"], secret("SHIM_HISTORY_CLUSTER_KEY_FILE"),
+            os.environ.get("SHIM_HISTORY_PEER_NODE"), os.environ.get("SHIM_HISTORY_PEER_URL"),
+            secret("SHIM_HISTORY_IDENTITY_KEY_FILE") if identity_mode == "signed" else None)
+    if history_models is None:
+        history_models = os.environ.get("SHIM_HISTORY_MODELS", "*").split(",")
+    if history_legacy_models is None:
+        history_legacy_models = os.environ.get("SHIM_HISTORY_LEGACY_MODELS",
+            "deepseek-v4.1-flash-1017,deepseek-v4.1-flash,deepseek-4.1-flash").split(",")
+    app[HISTORY] = history
+    app[HISTORY_MODELS] = frozenset(m.strip().lower() for m in history_models if m.strip())
+    app[HISTORY_LEGACY_MODELS] = frozenset(m.strip().lower() for m in history_legacy_models if m.strip())
+    async def history_peer(request):
+        if history is None or request.method != "POST":
+            raise web.HTTPNotFound()
+        return await history.peer_request(request)
+    app.router.add_route("*", PEER_PATH, history_peer)
+    if history is not None:
+        app.on_startup.append(history.start)
+        app.on_cleanup.append(history.stop)
     enabled = os.environ.get("SHIM_MEDIA_ENABLE") == "1"
     adapter = MediaAdapter(enabled=enabled, video=os.environ.get("SHIM_MEDIA_ENABLE_VIDEO") == "1")
     scope = ""

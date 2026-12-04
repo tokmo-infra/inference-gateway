@@ -17,6 +17,7 @@ from .responses_tools import CompatError, prepare as prepare_tools
 from .shim_backend import BackendPolicy, prepare_backend_request
 from .shim_binding import BackendBinding, BindingConfig, TrustedRequestContext, _opaque_id
 from .shim_history import LocalResponseHistory
+from .response_history import HistoryError, HistoryEvents, HistoryTurn, is_shim_id, missing, unavailable
 from .shim_media_adapter import ShimMediaError
 from .shim_projection import BackendProtocolError, NativeSSEGuard, SSEProjection, project_response
 from .shim_protocol import ProtocolError
@@ -121,19 +122,8 @@ class ContractGateway:
             identity = TrustedRequestContext(self.tenant, request_id)
             scope = _opaque_id(self.key, "response-history", self.tenant, selected.namespace,
                                selected.profile, selected.version, selected.binding_id)
-            store, previous = False, None
+            store, previous, history_turn = False, None, None
             body = deepcopy(body)
-            if endpoint == "responses" and policy.responses_history == "shim":
-                for field in ("conversation", "previous_input_messages"):
-                    if body.get(field) is not None:
-                        raise ProtocolError(field, "This history parameter is not supported by the selected binding.")
-                if config.get("history_store") == "local":
-                    body, store, previous = self.history.prepare(body, scope)
-                elif body.get("store") is not False or body.get("previous_response_id") is not None:
-                    raise ValueError("shared Responses history is not configured")
-                else:
-                    body.pop("previous_response_id", None)
-                body.pop("previous_input_messages", None)
             budget = config.get("timeout_seconds")
             if budget is not None and (type(budget) not in (int, float) or not 0 < budget <= 86400):
                 raise ValueError("invalid binding deadline")
@@ -141,6 +131,29 @@ class ContractGateway:
             # from the backend. Disable this timer once headers arrive; the
             # per-read timeout below then permits arbitrarily long active SSE.
             async with timeout(budget), timeout(kimi_policy.IDLE_TIMEOUT if model == kimi_policy.MODEL else None) as first_response:
+                if endpoint == "responses" and is_shim_id(body.get("previous_response_id")) and policy.responses_history != "shim":
+                    # A Shim ID can never fall through to a backend's native owner.
+                    raise missing()
+                if endpoint == "responses" and policy.responses_history == "shim":
+                    for field in ("conversation", "previous_input_messages"):
+                        if body.get(field) is not None:
+                            raise ProtocolError(field, "This history parameter is not supported by the selected binding.")
+                    if config.get("history_store") == "local":
+                        body, store, previous = self.history.prepare(body, scope)
+                    else:
+                        if config.get("history_store", "shared") != "shared":
+                            raise ValueError("unknown Responses history store")
+                        history = request.app[legacy.HISTORY]
+                        enabled = request.app[legacy.HISTORY_MODELS]
+                        if history is not None and ("*" in enabled or model.lower() in enabled):
+                            history_turn = await HistoryTurn.prepare(history, body, model.lower(), request.headers,
+                                trusted_scope=history.digest(b"contract-binding/v1", scope.encode()))
+                            if history_turn is not None:
+                                store, previous = history_turn.store, history_turn.previous
+                        elif body.get("store") is not False or body.get("previous_response_id") is not None:
+                            raise unavailable()
+                        body.pop("previous_response_id", None)
+                    body.pop("previous_input_messages", None)
                 prepared = await prepare_backend_request(body, endpoint, policy, identity, [],
                     request.app[legacy.MEDIA], authorized_history_expanded=policy.responses_history == "shim")
                 body = prepared.body
@@ -165,7 +178,7 @@ class ContractGateway:
                 nominated = {x.strip().lower() for line in request.headers.getall("Connection", []) for x in line.split(",")}
                 denied = legacy.HOP | nominated | {"authorization", "x-api-key", "accept-encoding"}
                 fwd = {k: v for k, v in request.headers.items() if k.lower() not in denied
-                       and not k.lower().replace("_", "-").startswith(("x-dynamo-", "x-media-"))
+                       and not k.lower().replace("_", "-").startswith(("x-dynamo-", "x-media-", "x-shim-history-"))
                        and k.lower().replace("_", "-") not in {"x-tenant-id", "x-request-id",
                            "x-claude-code-session-id", "x-claude-code-agent-id", "x-claude-code-parent-agent-id",
                            "thread-id", "x-codex-parent-thread-id", "x-session-id", "x-parent-session-id"}}
@@ -222,29 +235,42 @@ class ContractGateway:
                             if restore is not None:
                                 value = restore.restore_response(value)
                             if endpoint == "responses" and policy.responses_history == "shim":
-                                complete(value)
+                                if history_turn is not None:
+                                    value = history_turn.project(value)
+                                    await history_turn.persist(value)
+                                else:
+                                    complete(value)
                             return web.json_response(value, status=up.status, headers={k: v for k, v in headers.items()
                                 if k.lower() != "content-type"})
                         resp = web.StreamResponse(status=up.status, headers=headers)
                         await resp.prepare(request)
                         shim_history = endpoint == "responses" and policy.responses_history == "shim"
                         if dynamo or shim_history:
+                            capture = HistoryEvents(history_turn) if history_turn is not None else None
                             projector = SSEProjection(endpoint, deepseek=deepseek,
                                 include_usage=(body.get("stream_options") or {}).get("include_usage") is True,
-                                on_response=complete if shim_history else None,
+                                on_response=complete if shim_history and capture is None else None,
                                 require_measured_usage=dynamo,
                                 response_metadata={"previous_response_id": previous, "store": store}
-                                    if shim_history else None)
+                                    if shim_history and capture is None else None)
                             async for chunk in up.content.iter_any():
                                 if restore is not None:
                                     chunk = restore.feed_sse(chunk)
                                 data = projector.feed(chunk)
+                                if capture is not None:
+                                    data = capture.feed(data)
                                 if data:
                                     await resp.write(data)
                             tail = restore.feed_sse(b"", final=True) if restore is not None else b""
                             data = projector.feed(tail, final=True)
+                            if capture is not None:
+                                data = capture.feed(data)
                             if data:
                                 await resp.write(data)
+                            if capture is not None:
+                                data = await capture.finish()
+                                if data:
+                                    await resp.write(data)
                         else:
                             # Preserve Router's native field/usage policy, while
                             # checking that an HTTP EOF is a protocol completion.
@@ -263,6 +289,13 @@ class ContractGateway:
                         return resp
         except asyncio.CancelledError:
             raise
+        except HistoryError as error:
+            if resp is not None and resp.prepared:
+                await resp.write(b"event: error\ndata: " + json.dumps({"type": "error", "code": error.code,
+                    "message": str(error), "param": error.param, "request_id": request_id}).encode() + b"\n\n")
+                await resp.write_eof()
+                return resp
+            return legacy.history_error(request, error, request_id)
         except (ProtocolError, CompatError) as error:
             if resp is not None and resp.prepared:
                 await resp.write(legacy._neutral_stream_error(request.path) + b"\n\n")

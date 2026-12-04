@@ -16,6 +16,8 @@ TimeoutStopSec=90s
 LimitNOFILE=65536
 NoNewPrivileges=true
 PrivateTmp=true
+StateDirectory=shim-history
+StateDirectoryMode=0700
 
 [Install]
 WantedBy=multi-user.target

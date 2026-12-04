@@ -5,22 +5,26 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
 from shim import shim as server
+from shim.response_history import HistoryCluster, LocalHistory
 from test_dynamo_http import configure as ds_configure, payload as ds_payload, events
 from test_router_http import configure as kimi_configure, payload as kimi_payload
 
 
 @pytest.mark.parametrize("backend", ("dynamo", "router"))
 @pytest.mark.parametrize("stream", (False, True))
-def test_explicit_local_history_owner_public_store_and_tenant_isolation(request, tmp_path, monkeypatch, backend, stream):
+@pytest.mark.parametrize("history_store", ("local", "shared"))
+def test_history_owner_public_store_and_tenant_isolation(request, tmp_path, monkeypatch, backend, stream, history_store):
     dynamo = backend == "dynamo"
     service = request.getfixturevalue("dynamo_http" if dynamo else "router_http")
     configure = ds_configure if dynamo else kimi_configure
-    configure(tmp_path, monkeypatch, service, responses_history="shim", history_store="local")
+    configure(tmp_path, monkeypatch, service, responses_history="shim", history_store=history_store)
     if dynamo:
         (service["root"] / "case.json").write_text("{}")
 
     async def run():
-        async with TestClient(TestServer(server.create_app())) as client:
+        history = (HistoryCluster(LocalHistory(tmp_path / "history"), "a", b"c" * 32)
+                   if history_store == "shared" else None)
+        async with TestClient(TestServer(server.create_app(history=history))) as client:
             body = (ds_payload if dynamo else kimi_payload)("responses", stream)
             body.update(input="remember CEDAR", store=True)
             reply = await client.post("/v1/responses", json=body)

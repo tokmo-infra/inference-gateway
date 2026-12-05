@@ -126,10 +126,12 @@ class SSEProjection:
         if len(self.pending) > self.max_bytes:
             raise BackendProtocolError("backend event exceeded buffer limit")
         result = bytearray()
-        while b"\n\n" in self.pending:
-            raw, _, tail = self.pending.partition(b"\n\n")
-            self.pending = bytearray(tail)
-            result.extend(self.frame(raw))
+        start = 0
+        while (end := self.pending.find(b"\n\n", start)) != -1:
+            result.extend(self.frame(self.pending[start:end]))
+            start = end + 2
+        if start:
+            del self.pending[:start]
         if final and (self.pending.strip() or not self.terminal):
             raise BackendProtocolError("backend stream ended without a valid terminal")
         return bytes(result)

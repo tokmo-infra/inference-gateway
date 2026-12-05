@@ -9,9 +9,10 @@ v1.4 (2026-10-18): SHIM_RESP_TOOLS_01 Responses 工具双向转换；不能支�
 """
 import asyncio, hmac, hashlib, ipaddress, json, os, re, time
 from uuid import uuid4
-from aiohttp import web, ClientSession, ClientTimeout
+from aiohttp import web
 
 from .responses_tools import CompatError, prepare as prepare_response_tools
+from .transport import UPSTREAM, upstream_connections, stream_chunks
 from .routing import route_for as select_route
 from .shim_protocol import ProtocolError, adapt_ds_sampling, adapt_responses as canonical_responses
 from .shim_diagnostics import diagnose_bad_request
@@ -678,6 +679,7 @@ def adapt_responses(body: dict):
             rw.append(f"tool_choice:specified({_name})->{_target}")
     return body, rw, None
 
+
 async def handle(request: web.Request):
     started = time.time()
     raw = await request.read()
@@ -859,147 +861,146 @@ async def handle(request: web.Request):
 
     resp, response_done = None, False
     try:
-        async with ClientSession(timeout=ClientTimeout(total=None, sock_connect=10),
-                                 auto_decompress=False) as sess:
-            async with sess.request(request.method, upstream + request.path_qs,
-                                    data=out_body if raw else None, headers=fwd,
-                                    allow_redirects=False) as up:      # 上游的 3xx 不跟随，按错误处理（不把内部 Location 透出去）
-                if not 200 <= up.status < 300:
-                    # SHIM_ERRSAN_01：读完错误体（限长限时），原文进日志，下游只拿中性文案
-                    eraw = b""
+        sess = request.app[UPSTREAM]
+        async with sess.request(request.method, upstream + request.path_qs,
+                                data=out_body if raw else None, headers=fwd,
+                                allow_redirects=False) as up:      # 上游的 3xx 不跟随，按错误处理（不把内部 Location 透出去）
+            if not 200 <= up.status < 300:
+                # SHIM_ERRSAN_01：读完错误体（限长限时），原文进日志，下游只拿中性文案
+                eraw = b""
+                try:
+                    async def _read_err():
+                        nonlocal eraw
+                        while len(eraw) < _ERR_READ_MAX:
+                            c = await up.content.read(_ERR_READ_MAX - len(eraw))
+                            if not c:
+                                break
+                            eraw += c
+                    await asyncio.wait_for(_read_err(), 30)
+                except Exception as e:
+                    eraw += f" <read error: {type(e).__name__}>".encode()
+                ret, eobj, cls = _neutral_error(up.status, eraw, request.path)
+                if up.status == 400:
                     try:
-                        async def _read_err():
-                            nonlocal eraw
-                            while len(eraw) < _ERR_READ_MAX:
-                                c = await up.content.read(_ERR_READ_MAX - len(eraw))
-                                if not c:
-                                    break
-                                eraw += c
-                        await asyncio.wait_for(_read_err(), 30)
-                    except Exception as e:
-                        eraw += f" <read error: {type(e).__name__}>".encode()
-                    ret, eobj, cls = _neutral_error(up.status, eraw, request.path)
-                    if up.status == 400:
-                        try:
-                            detail = json.loads(eraw)
-                        except (ValueError, UnicodeError):
-                            detail = None
-                        diagnostic = diagnose_bad_request(400, detail, endpoint=endpoint, request_id=request_id)
-                        if diagnostic is not None:
-                            if diagnostic.param or not eobj["error"].get("param"):
-                                eobj["error"]["param"] = diagnostic.param
-                            eobj["error"]["request_id"] = diagnostic.request_id
-                    # Default logs retain correlation and classification, never the upstream body.
-                    # 单独一行（不往请求行尾巴上加东西）；以固定的 end 结尾，原文里伪造的「inbytes=数字」不会被导出器当成请求行结尾
-                    log(f"UPSTREAM-BODY {request.path} -> {upstream} src={request.remote or '-'} status={up.status}->{ret} "
-                        f"cls={cls} bytes={len(eraw)} request_id={request_id} end")
-                    eh = _shim_headers(request, rewrites, upstream)
-                    ra = up.headers.get("Retry-After", "")
-                    if ra.isdigit() and len(ra) <= 6:
-                        eh["Retry-After"] = ra
-                    _log_req(ret)
-                    return web.json_response(eobj, status=ret, headers=eh)
-                rh = {k: v for k, v in up.headers.items() if k.lower() not in HOP and k.lower() != "server"}
-                rh.update(_shim_headers(request, rewrites, upstream))
-                is_resp = request.path.endswith("/responses")
-                is_sse = up.headers.get("Content-Type", "").lower().startswith("text/event-stream")
-                if response_tools is not None or history_turn is not None:
-                    if up.headers.get("Content-Encoding", "identity").lower() not in ("", "identity"):
-                        raise RuntimeError("Unexpected encoded Responses tool reply")
-                    if not is_sse:
-                        # 非流式先完整校验再发响应头，转换失败时仍可返回明确的502。
-                        data = bytearray()
-                        async for chunk in up.content.iter_any():
-                            data.extend(chunk)
-                            if len(data) > 64 * 1024 * 1024:
-                                raise RuntimeError("Responses tool reply exceeds buffer limit")
-                        restored = json.loads(_fix_created(bytes(data)))
-                        if response_tools is not None:
-                            restored = response_tools.restore_response(restored)
-                        if history_turn is not None:
-                            if not isinstance(restored, dict) or restored.get("status") not in ("completed", "incomplete", "failed", "cancelled"):
-                                raise unavailable()
-                            restored = history_turn.project(restored)
-                            await history_turn.persist(restored)
-                        payload = json.dumps(restored, ensure_ascii=False).encode()
-                        _log_req(up.status)
-                        return web.Response(body=payload, status=up.status, headers=rh)
-                resp = web.StreamResponse(status=up.status, headers=rh)
-                await resp.prepare(request)
-                if history_turn is not None and is_sse:
-                    capture = HistoryEvents(history_turn)
-                    async for chunk in up.content.iter_chunked(65536):
-                        if response_tools is not None:
-                            chunk = response_tools.feed_sse(chunk)
-                        if frames := capture.feed(chunk):
-                            await resp.write(_san_sse(_fix_created(frames), request.path))
+                        detail = json.loads(eraw)
+                    except (ValueError, UnicodeError):
+                        detail = None
+                    diagnostic = diagnose_bad_request(400, detail, endpoint=endpoint, request_id=request_id)
+                    if diagnostic is not None:
+                        if diagnostic.param or not eobj["error"].get("param"):
+                            eobj["error"]["param"] = diagnostic.param
+                        eobj["error"]["request_id"] = diagnostic.request_id
+                # Default logs retain correlation and classification, never the upstream body.
+                # 单独一行（不往请求行尾巴上加东西）；以固定的 end 结尾，原文里伪造的「inbytes=数字」不会被导出器当成请求行结尾
+                log(f"UPSTREAM-BODY {request.path} -> {upstream} src={request.remote or '-'} status={up.status}->{ret} "
+                    f"cls={cls} bytes={len(eraw)} request_id={request_id} end")
+                eh = _shim_headers(request, rewrites, upstream)
+                ra = up.headers.get("Retry-After", "")
+                if ra.isdigit() and len(ra) <= 6:
+                    eh["Retry-After"] = ra
+                _log_req(ret)
+                return web.json_response(eobj, status=ret, headers=eh)
+            rh = {k: v for k, v in up.headers.items() if k.lower() not in HOP and k.lower() != "server"}
+            rh.update(_shim_headers(request, rewrites, upstream))
+            is_resp = request.path.endswith("/responses")
+            is_sse = up.headers.get("Content-Type", "").lower().startswith("text/event-stream")
+            if response_tools is not None or history_turn is not None:
+                if up.headers.get("Content-Encoding", "identity").lower() not in ("", "identity"):
+                    raise RuntimeError("Unexpected encoded Responses tool reply")
+                if not is_sse:
+                    # 非流式先完整校验再发响应头，转换失败时仍可返回明确的502。
+                    data = bytearray()
+                    async for chunk in stream_chunks(up.content):
+                        data.extend(chunk)
+                        if len(data) > 64 * 1024 * 1024:
+                            raise RuntimeError("Responses tool reply exceeds buffer limit")
+                    restored = json.loads(_fix_created(bytes(data)))
                     if response_tools is not None:
-                        if frames := capture.feed(response_tools.feed_sse(b"", final=True)):
-                            await resp.write(_san_sse(_fix_created(frames), request.path))
-                    if frames := await capture.finish():
+                        restored = response_tools.restore_response(restored)
+                    if history_turn is not None:
+                        if not isinstance(restored, dict) or restored.get("status") not in ("completed", "incomplete", "failed", "cancelled"):
+                            raise unavailable()
+                        restored = history_turn.project(restored)
+                        await history_turn.persist(restored)
+                    payload = json.dumps(restored, ensure_ascii=False).encode()
+                    _log_req(up.status)
+                    return web.Response(body=payload, status=up.status, headers=rh)
+            resp = web.StreamResponse(status=up.status, headers=rh)
+            await resp.prepare(request)
+            if history_turn is not None and is_sse:
+                capture = HistoryEvents(history_turn)
+                async for chunk in stream_chunks(up.content):
+                    if response_tools is not None:
+                        chunk = response_tools.feed_sse(chunk)
+                    if frames := capture.feed(chunk):
                         await resp.write(_san_sse(_fix_created(frames), request.path))
-                elif response_tools is not None and is_sse:
-                    async for chunk in up.content.iter_any():
-                        seg = response_tools.feed_sse(chunk)
-                        if seg:
-                            await resp.write(_san_sse(_fix_created(seg), request.path))
-                    seg = response_tools.feed_sse(b"", final=True)
+                if response_tools is not None:
+                    if frames := capture.feed(response_tools.feed_sse(b"", final=True)):
+                        await resp.write(_san_sse(_fix_created(frames), request.path))
+                if frames := await capture.finish():
+                    await resp.write(_san_sse(_fix_created(frames), request.path))
+            elif response_tools is not None and is_sse:
+                async for chunk in stream_chunks(up.content):
+                    seg = response_tools.feed_sse(chunk)
                     if seg:
                         await resp.write(_san_sse(_fix_created(seg), request.path))
-                elif is_resp or is_sse:
-                    # SHIM_RESP_CREATED_AT_01：按整行改写（SSE 每个事件以换行结尾；非流式整包在末尾处理）
-                    # SHIM_ERRSAN_01：流式回答里的 error 事件换成中性文案（不含 "error" 的段原样放行）
-                    def _rw(seg):
-                        if is_resp:
-                            seg = _fix_created(seg)
-                        if is_sse:
-                            try:
-                                seg = _san_sse(seg, request.path)
-                            except Exception:          # 兜底：含报错的段改写失败时不放原文
-                                if b'"error"' in seg:
-                                    seg = _neutral_stream_error(request.path) + b"\n\n"
-                        return seg
-                    # mid=正在原样放行一条超长普通行（它的尾巴不改写）；drop=一条超长报错行已换成中性事件，丢弃它余下的字节到换行为止
-                    # 超长行处理只对 chat/messages：Responses 照旧整行缓冲（response.completed 那行带完整输出，可能超过 1 MiB，
-                    # created_at 必须改写，否则 New API 丢掉完成事件）
-                    pend, mid, drop = b"", False, False
-                    async for chunk in up.content.iter_any():
-                        pend += chunk
-                        if drop:
-                            nl = pend.find(b"\n")
-                            if nl < 0:
-                                pend = b""
-                                continue
-                            pend, drop = pend[nl:], False
-                        cut = pend.rfind(b"\n")
-                        if cut >= 0:
-                            seg = pend[:cut + 1]
-                            pend = pend[cut + 1:]
-                            if mid:
-                                nl = seg.find(b"\n")
-                                await resp.write(seg[:nl + 1])
-                                seg, mid = seg[nl + 1:], False
-                            if seg:
-                                await resp.write(_rw(seg))
-                        elif is_sse and not is_resp and len(pend) > _SSE_PEND_MAX:
-                            if not mid and _looks_err_head(pend[:4096]):
-                                await resp.write(_neutral_stream_error(request.path))
-                                drop = True
-                            else:
-                                await resp.write(pend)
-                                mid = True
-                            pend = b""
+                seg = response_tools.feed_sse(b"", final=True)
+                if seg:
+                    await resp.write(_san_sse(_fix_created(seg), request.path))
+            elif is_resp or is_sse:
+                # SHIM_RESP_CREATED_AT_01：按整行改写（SSE 每个事件以换行结尾；非流式整包在末尾处理）
+                # SHIM_ERRSAN_01：流式回答里的 error 事件换成中性文案（不含 "error" 的段原样放行）
+                def _rw(seg):
+                    if is_resp:
+                        seg = _fix_created(seg)
+                    if is_sse:
+                        try:
+                            seg = _san_sse(seg, request.path)
+                        except Exception:          # 兜底：含报错的段改写失败时不放原文
+                            if b'"error"' in seg:
+                                seg = _neutral_stream_error(request.path) + b"\n\n"
+                    return seg
+                # mid=正在原样放行一条超长普通行（它的尾巴不改写）；drop=一条超长报错行已换成中性事件，丢弃它余下的字节到换行为止
+                # 超长行处理只对 chat/messages：Responses 照旧整行缓冲（response.completed 那行带完整输出，可能超过 1 MiB，
+                # created_at 必须改写，否则 New API 丢掉完成事件）
+                pend, mid, drop = b"", False, False
+                async for chunk in stream_chunks(up.content):
+                    pend += chunk
                     if drop:
-                        await resp.write(b"\n\n")
-                    elif pend:
-                        await resp.write(pend if mid else _rw(pend))
-                else:
-                    async for chunk in up.content.iter_any():
-                        await resp.write(chunk)
-                await resp.write_eof()
-                response_done = True
-                _log_req(up.status)
-                return resp
+                        nl = pend.find(b"\n")
+                        if nl < 0:
+                            pend = b""
+                            continue
+                        pend, drop = pend[nl:], False
+                    cut = pend.rfind(b"\n")
+                    if cut >= 0:
+                        seg = pend[:cut + 1]
+                        pend = pend[cut + 1:]
+                        if mid:
+                            nl = seg.find(b"\n")
+                            await resp.write(seg[:nl + 1])
+                            seg, mid = seg[nl + 1:], False
+                        if seg:
+                            await resp.write(_rw(seg))
+                    elif is_sse and not is_resp and len(pend) > _SSE_PEND_MAX:
+                        if not mid and _looks_err_head(pend[:4096]):
+                            await resp.write(_neutral_stream_error(request.path))
+                            drop = True
+                        else:
+                            await resp.write(pend)
+                            mid = True
+                        pend = b""
+                if drop:
+                    await resp.write(b"\n\n")
+                elif pend:
+                    await resp.write(pend if mid else _rw(pend))
+            else:
+                async for chunk in stream_chunks(up.content):
+                    await resp.write(chunk)
+            await resp.write_eof()
+            response_done = True
+            _log_req(up.status)
+            return resp
     except HistoryError as e:
         if resp is not None and resp.prepared:
             await resp.write(b"event: error\ndata: " + json.dumps({"type": "error", "code": e.code,
@@ -1040,7 +1041,7 @@ async def shim_health(request):
     r = rules()
     return web.json_response({"ok": True, "routes": r.get("model_routes", {}),
                               "default_route": r.get("default_route", DEFAULT_UPSTREAM),
-                              "rules_mtime": _rc["mtime"]})
+                              "rules_mtime": _rc["mtime"], "worker_pid": os.getpid()})
 
 MEDIA = web.AppKey("media", MediaAdapter)
 MEDIA_SCOPE = web.AppKey("media_scope", str)
@@ -1057,7 +1058,10 @@ def history_error(request, error, request_id):
 
 
 def create_app(*, history=None, history_models=None, history_legacy_models=None):
+    from .server import validate_history
+    validate_history(rules())
     app = web.Application(client_max_size=256 * 1024 * 1024)
+    app.cleanup_ctx.append(upstream_connections)
     if history is None and os.environ.get("SHIM_HISTORY_ENABLE") == "1":
         identity_mode = os.environ.get("SHIM_HISTORY_IDENTITY", "signed")
         if identity_mode not in ("signed", "tenant-bearer"):
@@ -1105,10 +1109,8 @@ def create_app(*, history=None, history_models=None, history_legacy_models=None)
 
 
 def main():
-    log(f"inference-gateway listening :{PORT}")
-    web.run_app(create_app(), host=os.environ.get("SHIM_HOST", "127.0.0.1"), port=PORT,
-                access_log=None, handler_cancellation=True,
-                shutdown_timeout=float(os.environ.get("SHIM_SHUTDOWN_SECONDS", "60")))
+    from .server import main as run
+    run()
 
 
 if __name__ == "__main__":

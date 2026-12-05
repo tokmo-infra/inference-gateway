@@ -39,6 +39,8 @@
 
 ## Worker 和分支开关
 
+HTTP Shim 的多进程与媒体 Worker 是独立配置。高并发入口按 CPU 预算显式设置 `SHIM_WORKERS`（例如 8 核配置 8），使用所有模型共用的上游连接池；默认值 1 保持原进程数。首内容转发、连接池上限、共享历史与独立 TLS peer 监听的配置和验证见[多 worker 与首 token 延迟](ttft-and-workers.md)。
+
 默认普通请求沿用现役规则，内网旧 Router 保有媒体所有权。对单独验证过的新 Router，在 router_contract 中按实际上游 URL 启用；先确认该实例同时关闭 VLLM_ROUTER_K31_MEDIA_WORKERS 和 VLLM_ROUTER_DS41_IMAGE_WORKERS，再设 media_owner 为 worker 且 router_media_disabled 为 true。严禁把旧 Router 写成 Worker owner。公网媒体 URL 不下载；按发布配置拒绝外链。
 
 以上 backend owner 只用于未迁移的旧链路。新 `backend_bindings` 的 Router/Dynamo 路径固定由 Shim 调用媒体 Worker 预处理，再发送给下游；省略 owner 不再绕过 Worker，显式 backend 会报配置错误。媒体 Worker 和视频开关、作用域 key、Router 转码关闭要求见 [后端契约](backend-contract.md#媒体-owner)。模型 processor 的张量化与视觉 token 计算仍留在引擎侧。

@@ -11,7 +11,7 @@ import os
 import time
 from pathlib import Path
 
-from aiohttp import ClientSession, ClientTimeout, web
+from aiohttp import ClientTimeout, web
 
 from .responses_tools import CompatError, prepare as prepare_tools
 from .shim_backend import BackendPolicy, prepare_backend_request
@@ -22,6 +22,7 @@ from .shim_media_adapter import ShimMediaError
 from .shim_projection import BackendProtocolError, NativeSSEGuard, SSEProjection, project_response
 from .shim_protocol import ProtocolError
 from .shim_session import logical_session_key
+from .transport import UPSTREAM, stream_chunks
 from . import kimi_policy
 
 try:
@@ -128,7 +129,6 @@ class ContractGateway:
             scope = _opaque_id(self.key, "response-history", self.tenant, selected.namespace,
                                selected.profile, selected.version, selected.binding_id)
             store, previous, history_turn = False, None, None
-            body = deepcopy(body)
             budget = config.get("timeout_seconds")
             if budget is not None and (type(budget) not in (int, float) or not 0 < budget <= 86400):
                 raise ValueError("invalid binding deadline")
@@ -144,6 +144,9 @@ class ContractGateway:
                         if body.get(field) is not None:
                             raise ProtocolError(field, "This history parameter is not supported by the selected binding.")
                     if config.get("history_store") == "local":
+                        from .server import worker_count
+                        if worker_count() > 1:
+                            raise ValueError("multiple workers require shared Responses history")
                         body, store, previous = self.history.prepare(body, scope)
                     else:
                         if config.get("history_store", "shared") != "shared":
@@ -165,7 +168,8 @@ class ContractGateway:
                 observation["body"] = body
                 rewrites.extend(prepared.policy_rewrites)
                 rewrites.extend(prepared.media_rewrites)
-                history_input = deepcopy(body)
+                history_input = (deepcopy(body) if endpoint == "responses" and store
+                                 and history_turn is None else None)
                 if target == "router-contract":
                     salt = body.get("cache_salt")
                     if salt is not None and (not isinstance(salt, str) or not salt):
@@ -203,95 +207,96 @@ class ContractGateway:
                         self.history.remember(scope, history_input, response)
 
                 read_timeout = kimi_policy.IDLE_TIMEOUT if model == kimi_policy.MODEL else None
-                async with ClientSession(timeout=ClientTimeout(total=None, sock_connect=10,
-                                                               sock_read=read_timeout)) as session:
-                    async with session.post(upstream + request.rel_url.raw_path_qs, json=body, headers=fwd, allow_redirects=False) as up:
-                        if hasattr(first_response, 'reschedule'):
-                            first_response.reschedule(None)
-                        else:  # async-timeout on Python 3.10
-                            first_response.reject()
-                        headers = {k: v for k, v in up.headers.items()
-                                   if k.lower() not in legacy.HOP | {"server", "content-encoding"}}
-                        headers.update(legacy._shim_headers(request, rewrites, upstream))
-                        headers["X-Request-ID"] = request_id
-                        if not 200 <= up.status < 300:
-                            raw = await up.content.read(legacy._ERR_READ_MAX)
-                            status, value, _ = legacy._neutral_error(up.status, raw, request.path)
-                            if up.status == 400:
-                                try:
-                                    from .shim_backend import add_upstream_400_metadata
-                                    value["error"] = add_upstream_400_metadata(value["error"], 400,
-                                        json.loads(raw), prepared)
-                                except (ValueError, TypeError):
-                                    pass
-                            return web.json_response(value, status=status, headers={k: v for k, v in headers.items()
-                                if k.lower() != "content-type"})
-                        is_sse = up.headers.get("Content-Type", "").lower().startswith("text/event-stream")
-                        deepseek = model.lower() in ("deepseek-v4.1-flash-1017", "deepseek-v4.1-flash", "deepseek-4.1-flash")
-                        if not is_sse:
-                            data = bytearray()
-                            async for chunk in up.content.iter_any():
-                                data.extend(chunk)
-                                if len(data) > 64 * 1024 * 1024:
-                                    raise BackendProtocolError("backend response exceeded buffer limit")
-                            value = json.loads(data)
-                            if dynamo:
-                                value = project_response(value, endpoint, deepseek)
+                session = request.app[UPSTREAM]
+                async with session.post(upstream + request.rel_url.raw_path_qs, json=body, headers=fwd,
+                        allow_redirects=False, auto_decompress=True,
+                        timeout=ClientTimeout(total=None, sock_connect=10, sock_read=read_timeout)) as up:
+                    if hasattr(first_response, 'reschedule'):
+                        first_response.reschedule(None)
+                    else:  # async-timeout on Python 3.10
+                        first_response.reject()
+                    headers = {k: v for k, v in up.headers.items()
+                               if k.lower() not in legacy.HOP | {"server", "content-encoding"}}
+                    headers.update(legacy._shim_headers(request, rewrites, upstream))
+                    headers["X-Request-ID"] = request_id
+                    if not 200 <= up.status < 300:
+                        raw = await up.content.read(legacy._ERR_READ_MAX)
+                        status, value, _ = legacy._neutral_error(up.status, raw, request.path)
+                        if up.status == 400:
+                            try:
+                                from .shim_backend import add_upstream_400_metadata
+                                value["error"] = add_upstream_400_metadata(value["error"], 400,
+                                    json.loads(raw), prepared)
+                            except (ValueError, TypeError):
+                                pass
+                        return web.json_response(value, status=status, headers={k: v for k, v in headers.items()
+                            if k.lower() != "content-type"})
+                    is_sse = up.headers.get("Content-Type", "").lower().startswith("text/event-stream")
+                    deepseek = model.lower() in ("deepseek-v4.1-flash-1017", "deepseek-v4.1-flash", "deepseek-4.1-flash")
+                    if not is_sse:
+                        data = bytearray()
+                        async for chunk in stream_chunks(up.content):
+                            data.extend(chunk)
+                            if len(data) > 64 * 1024 * 1024:
+                                raise BackendProtocolError("backend response exceeded buffer limit")
+                        value = json.loads(data)
+                        if dynamo:
+                            value = project_response(value, endpoint, deepseek)
+                        if restore is not None:
+                            value = restore.restore_response(value)
+                        if endpoint == "responses" and policy.responses_history == "shim":
+                            if history_turn is not None:
+                                value = history_turn.project(value)
+                                await history_turn.persist(value)
+                            else:
+                                complete(value)
+                        return web.json_response(value, status=up.status, headers={k: v for k, v in headers.items()
+                            if k.lower() != "content-type"})
+                    resp = web.StreamResponse(status=up.status, headers=headers)
+                    await resp.prepare(request)
+                    shim_history = endpoint == "responses" and policy.responses_history == "shim"
+                    if dynamo or shim_history:
+                        capture = HistoryEvents(history_turn) if history_turn is not None else None
+                        projector = SSEProjection(endpoint, deepseek=deepseek,
+                            include_usage=(body.get("stream_options") or {}).get("include_usage") is True,
+                            on_response=complete if shim_history and capture is None else None,
+                            require_measured_usage=dynamo,
+                            response_metadata={"previous_response_id": previous, "store": store}
+                                if shim_history and capture is None else None)
+                        async for chunk in stream_chunks(up.content):
                             if restore is not None:
-                                value = restore.restore_response(value)
-                            if endpoint == "responses" and policy.responses_history == "shim":
-                                if history_turn is not None:
-                                    value = history_turn.project(value)
-                                    await history_turn.persist(value)
-                                else:
-                                    complete(value)
-                            return web.json_response(value, status=up.status, headers={k: v for k, v in headers.items()
-                                if k.lower() != "content-type"})
-                        resp = web.StreamResponse(status=up.status, headers=headers)
-                        await resp.prepare(request)
-                        shim_history = endpoint == "responses" and policy.responses_history == "shim"
-                        if dynamo or shim_history:
-                            capture = HistoryEvents(history_turn) if history_turn is not None else None
-                            projector = SSEProjection(endpoint, deepseek=deepseek,
-                                include_usage=(body.get("stream_options") or {}).get("include_usage") is True,
-                                on_response=complete if shim_history and capture is None else None,
-                                require_measured_usage=dynamo,
-                                response_metadata={"previous_response_id": previous, "store": store}
-                                    if shim_history and capture is None else None)
-                            async for chunk in up.content.iter_any():
-                                if restore is not None:
-                                    chunk = restore.feed_sse(chunk)
-                                data = projector.feed(chunk)
-                                if capture is not None:
-                                    data = capture.feed(data)
-                                if data:
-                                    await resp.write(data)
-                            tail = restore.feed_sse(b"", final=True) if restore is not None else b""
-                            data = projector.feed(tail, final=True)
+                                chunk = restore.feed_sse(chunk)
+                            data = projector.feed(chunk)
                             if capture is not None:
                                 data = capture.feed(data)
                             if data:
                                 await resp.write(data)
-                            if capture is not None:
-                                data = await capture.finish()
-                                if data:
-                                    await resp.write(data)
-                        else:
-                            # Preserve Router's native field/usage policy, while
-                            # checking that an HTTP EOF is a protocol completion.
-                            guard = NativeSSEGuard(endpoint)
-                            async for chunk in up.content.iter_any():
-                                if restore is not None:
-                                    chunk = restore.feed_sse(chunk)
-                                data = guard.feed(chunk)
-                                if data:
-                                    await resp.write(data)
-                            tail = restore.feed_sse(b"", final=True) if restore is not None else b""
-                            data = guard.feed(tail, final=True)
+                        tail = restore.feed_sse(b"", final=True) if restore is not None else b""
+                        data = projector.feed(tail, final=True)
+                        if capture is not None:
+                            data = capture.feed(data)
+                        if data:
+                            await resp.write(data)
+                        if capture is not None:
+                            data = await capture.finish()
                             if data:
                                 await resp.write(data)
-                        await resp.write_eof()
-                        return resp
+                    else:
+                        # Preserve Router's native field/usage policy, while
+                        # checking that an HTTP EOF is a protocol completion.
+                        guard = NativeSSEGuard(endpoint)
+                        async for chunk in stream_chunks(up.content):
+                            if restore is not None:
+                                chunk = restore.feed_sse(chunk)
+                            data = guard.feed(chunk)
+                            if data:
+                                await resp.write(data)
+                        tail = restore.feed_sse(b"", final=True) if restore is not None else b""
+                        data = guard.feed(tail, final=True)
+                        if data:
+                            await resp.write(data)
+                    await resp.write_eof()
+                    return resp
         except asyncio.CancelledError:
             raise
         except HistoryError as error:

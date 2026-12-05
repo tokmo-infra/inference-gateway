@@ -1,6 +1,7 @@
 """Single-owner Responses history. All SQLite work runs outside the HTTP loop."""
 import asyncio
 from copy import deepcopy
+import fcntl
 import hashlib
 import hmac
 import ipaddress
@@ -87,6 +88,20 @@ class LocalHistory:
         self.directory = Path(directory)
         self.capacity, self.ttl, self.clock = capacity, ttl, clock
         self.db = None
+
+    def dispatch(self, operation, *args):
+        # Workers on one node share this shard. Serialize complete operations,
+        # including read-before-write quota checks, outside every HTTP loop.
+        # SQLite's transaction locks alone do not cover the whole operation.
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if self.directory.stat().st_mode & 0o077:
+            raise ValueError('history directory must be private (0700)')
+        fd = os.open(self.directory / 'responses.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            return getattr(self, operation)(*args)
+        finally:
+            os.close(fd)
 
     def open(self):
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -255,7 +270,7 @@ class HistoryCluster:
         async with self.lock:
             # A disconnected HTTP handler must not release the lock while the
             # SQLite operation is still using the shared connection.
-            task = asyncio.create_task(asyncio.to_thread(getattr(self.local, op), *args))
+            task = asyncio.create_task(asyncio.to_thread(self.local.dispatch, op, *args))
             try:
                 return await asyncio.shield(task)
             except asyncio.CancelledError:

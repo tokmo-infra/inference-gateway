@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "release": "prod-20261205",
+  "release": "prod-20261205-r2",
   "component": "shim",
   "repository": "https://github.com/tokmo-infra/inference-gateway.git",
   "branch": "main",

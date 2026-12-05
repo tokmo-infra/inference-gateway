@@ -11,3 +11,5 @@ wheelhouse/
 *.env
 *.pem
 *.key
+target/
+tests/conformance/policies.jsonl

@@ -1,0 +1,238 @@
+use crate::protocol::Api;
+use md5::{Digest, Md5};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::collections::HashSet;
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+pub enum Target {
+    #[serde(rename = "legacy")]
+    Legacy,
+    #[serde(rename = "router-contract")]
+    Router,
+    #[serde(rename = "dynamo-contract")]
+    Dynamo,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Binding {
+    pub target: Target,
+    pub id: Option<String>,
+    pub profile: String,
+    pub version: String,
+    pub namespace: String,
+    pub endpoints: Vec<String>,
+    pub media_owner: Option<String>,
+    #[serde(default)]
+    pub router_media_disabled: bool,
+    pub responses_history: Option<String>,
+    pub history_store: Option<String>,
+    #[serde(default)]
+    pub measured_usage: bool,
+    #[serde(default)]
+    pub kimi_stream_include_usage: bool,
+    #[serde(default)]
+    pub dynamo_chat_video: bool,
+    pub timeout_seconds: Option<f64>,
+    pub session_affinity_header: Option<String>,
+    pub upstream_api_key_env: Option<String>,
+    pub responses_tools_compat: Option<bool>,
+    pub model_family: Option<String>,
+}
+
+impl Binding {
+    pub fn history_owner(&self, model: &str) -> &str {
+        self.responses_history
+            .as_deref()
+            .unwrap_or(if model == "kimi-k3.1-pro" {
+                "stateless"
+            } else {
+                "backend"
+            })
+    }
+    pub fn media_owner(&self) -> &str {
+        self.media_owner
+            .as_deref()
+            .unwrap_or(if self.target == Target::Legacy {
+                "backend"
+            } else {
+                "worker"
+            })
+    }
+    pub fn validate(&self, model: &str) -> Result<(), String> {
+        for (name, value) in [
+            ("profile", &self.profile),
+            ("version", &self.version),
+            ("namespace", &self.namespace),
+        ] {
+            if value.trim().is_empty() {
+                return Err(format!("{model}: empty {name}"));
+            }
+        }
+        if self.id.as_ref().is_some_and(|s| s.trim().is_empty()) {
+            return Err("empty binding ID".into());
+        }
+        if self.endpoints.is_empty()
+            || self.endpoints.iter().any(|s| {
+                Api::from_endpoint(s).is_none()
+                    || (self.target == Target::Dynamo && s == "messages/count_tokens")
+            })
+        {
+            return Err("unsupported endpoints".into());
+        }
+        if self.target != Target::Legacy
+            && model == "kimi-k3.1-pro"
+            && self.profile != "official-first-v1"
+        {
+            return Err("K31 requires official-first-v1".into());
+        }
+        if !matches!(self.media_owner(), "backend" | "worker")
+            || (self.target != Target::Legacy && self.media_owner() != "worker")
+        {
+            return Err("contract bindings require Shim-owned media".into());
+        }
+        if self.media_owner() == "worker"
+            && (self.target == Target::Legacy
+                || self.target == Target::Router && !self.router_media_disabled)
+        {
+            return Err("Router media conversion must be disabled".into());
+        }
+        if !matches!(self.history_owner(model), "backend" | "shim" | "stateless") {
+            return Err("unknown history owner".into());
+        }
+        if self.history_store.as_deref().is_some_and(|v| v != "shared") {
+            return Err("Rust core requires shared persistent history".into());
+        }
+        if self.target == Target::Dynamo
+            && (!self.measured_usage
+                || self.endpoints.iter().any(|e| e == "responses")
+                    && self.history_owner(model) != "shim")
+        {
+            return Err("Dynamo requires measured usage and Shim-owned Responses history".into());
+        }
+        if self.target != Target::Dynamo && self.measured_usage {
+            return Err("measured usage is a Dynamo setting".into());
+        }
+        if self.dynamo_chat_video
+            && (self.target != Target::Dynamo
+                || !self.endpoints.iter().any(|e| e == "chat/completions"))
+        {
+            return Err("video capability requires Dynamo Chat".into());
+        }
+        if self
+            .timeout_seconds
+            .is_some_and(|v| !v.is_finite() || v <= 0. || v > 86400.)
+        {
+            return Err("invalid deadline".into());
+        }
+        if let Some(header) = &self.session_affinity_header {
+            if self.target != Target::Dynamo
+                || !matches!(
+                    header.to_ascii_lowercase().as_str(),
+                    "x-session-id" | "thread-id" | "x-claude-code-session-id"
+                )
+            {
+                return Err("invalid public session affinity header".into());
+            }
+        }
+        if self
+            .model_family
+            .as_deref()
+            .is_some_and(|v| !matches!(v, "deepseek" | "kimi" | "generic"))
+        {
+            return Err("unknown model family".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct Rules {
+    #[serde(default)]
+    pub model_alias: Map<String, Value>,
+    #[serde(default)]
+    pub model_routes: Map<String, Value>,
+    #[serde(default)]
+    pub backend_bindings: std::collections::BTreeMap<String, Binding>,
+    #[serde(default)]
+    pub canonical_models: Vec<String>,
+    pub default_route: Option<String>,
+    #[serde(flatten)]
+    pub legacy: Map<String, Value>,
+}
+
+impl Rules {
+    pub fn validate(&self) -> Result<(), String> {
+        let mut seen = HashSet::new();
+        for (model, binding) in &self.backend_bindings {
+            if !seen.insert(model.to_lowercase()) {
+                return Err("duplicate model differing only by case".into());
+            }
+            binding.validate(model)?;
+            let route = self
+                .model_routes
+                .get(model)
+                .ok_or("contract binding requires explicit route")?;
+            let urls: Vec<_> = match route {
+                Value::String(s) => vec![s.as_str()],
+                Value::Array(v) => v
+                    .iter()
+                    .map(|s| s.as_str().ok_or("non-string upstream"))
+                    .collect::<Result<_, _>>()?,
+                _ => return Err("invalid upstream route".into()),
+            };
+            if urls.is_empty() {
+                return Err("empty upstream pool".into());
+            }
+            for url in urls {
+                let parsed = url::Url::parse(url).map_err(|_| "invalid upstream URL")?;
+                if !matches!(parsed.scheme(), "http" | "https")
+                    || parsed.host_str().is_none()
+                    || !parsed.username().is_empty()
+                    || parsed.password().is_some()
+                    || parsed.query().is_some()
+                    || parsed.fragment().is_some()
+                {
+                    return Err("invalid upstream URL".into());
+                }
+            }
+        }
+        if self.model_alias.values().any(|v| !v.is_string()) {
+            return Err("model alias target must be a string".into());
+        }
+        Ok(())
+    }
+
+    pub fn resolve(&self, input: &str) -> String {
+        let name = self
+            .model_alias
+            .iter()
+            .find(|(k, _)| k.to_lowercase() == input.to_lowercase())
+            .and_then(|(_, v)| v.as_str())
+            .unwrap_or(input);
+        self.backend_bindings
+            .keys()
+            .chain(self.model_routes.keys())
+            .chain(self.canonical_models.iter())
+            .find(|k| k.to_lowercase() == name.to_lowercase())
+            .map_or_else(|| name.to_owned(), Clone::clone)
+    }
+
+    pub fn route<'a>(&'a self, model: &str, session: &str, fallback: &'a str) -> &'a str {
+        let fallback = self.default_route.as_deref().unwrap_or(fallback);
+        match self
+            .model_routes
+            .iter()
+            .find(|(k, _)| k.to_lowercase() == model.to_lowercase())
+            .map(|(_, v)| v)
+        {
+            Some(Value::String(url)) => url,
+            Some(Value::Array(urls)) => urls
+                .iter()
+                .filter_map(Value::as_str)
+                .max_by_key(|url| Md5::digest(format!("{session}|{url}")))
+                .unwrap_or(fallback),
+            _ => fallback,
+        }
+    }
+}

@@ -1,0 +1,9 @@
+//! Model policy, backend binding, and public protocol are independent layers.
+pub mod backends;
+pub mod config;
+pub mod error;
+pub mod history;
+pub mod media;
+pub mod models;
+pub mod protocol;
+pub mod transport;

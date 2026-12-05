@@ -1,0 +1,782 @@
+pub mod bandwidth;
+pub mod budget;
+pub mod listener;
+pub mod metrics;
+use crate::{
+    backends,
+    config::{Rules, Target},
+    error::ApiError,
+    history::{self, Cluster, Turn},
+    media,
+    models::Family,
+    protocol::{
+        Api, errors,
+        stream::{Projector, project_response},
+        tools::{self, ToolStream},
+    },
+};
+use axum::{
+    Json, Router,
+    body::{Body, Bytes},
+    extract::{ConnectInfo, Request, State},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use budget::{Budget, Reservation};
+use futures_util::StreamExt;
+use http::{HeaderValue, StatusCode};
+use serde_json::{Value, json};
+use std::{
+    path::PathBuf,
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore},
+    time::Instant,
+};
+type Result<T> = std::result::Result<T, ApiError>;
+pub struct App {
+    pub rules: arc_swap::ArcSwap<Rules>,
+    pub client: reqwest::Client,
+    pub media: media::Adapter,
+    pub history: Option<Arc<Cluster>>,
+    pub history_models: std::collections::HashSet<String>,
+    pub tenant: String,
+    pub key: Vec<u8>,
+    pub body_budget: Arc<Budget>,
+    pub stream_budget: Arc<Budget>,
+    pub slots: Arc<Semaphore>,
+    pub cpu: Arc<Semaphore>,
+    pub metrics: Arc<metrics::Metrics>,
+    pub workers: usize,
+    pub max_inflight: usize,
+    pub rules_path: PathBuf,
+    pub bandwidth: Option<Arc<bandwidth::Bandwidth>>,
+}
+fn timeout() -> ApiError {
+    ApiError {
+        status: 504,
+        code: "upstream_timeout".into(),
+        message: "The upstream service timed out.".into(),
+        param: None,
+    }
+}
+fn transport(e: reqwest::Error) -> ApiError {
+    if e.is_timeout() {
+        timeout()
+    } else {
+        ApiError::backend()
+    }
+}
+fn clean(s: &str) -> String {
+    s.chars()
+        .take(1000)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+fn header(s: &str) -> HeaderValue {
+    HeaderValue::from_str(
+        &s.chars()
+            .take(1000)
+            .map(|c| {
+                if c.is_ascii() && !c.is_control() {
+                    c
+                } else {
+                    '?'
+                }
+            })
+            .collect::<String>(),
+    )
+    .unwrap()
+}
+fn hop(name: &str) -> bool {
+    matches!(
+        name,
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "trailers"
+            | "transfer-encoding"
+            | "upgrade"
+            | "host"
+            | "content-length"
+            | "server"
+            | "content-encoding"
+    )
+}
+pub fn error_response(error: ApiError, api: Api, id: &str) -> Response {
+    let mut response = (
+        StatusCode::from_u16(error.status).unwrap_or(StatusCode::BAD_GATEWAY),
+        Json(error.envelope(matches!(api, Api::Messages | Api::CountTokens))),
+    )
+        .into_response();
+    response.headers_mut().insert("x-request-id", header(id));
+    response
+        .headers_mut()
+        .insert("server", HeaderValue::from_static("tokmo"));
+    if error.status == 429 {
+        response
+            .headers_mut()
+            .insert("retry-after", HeaderValue::from_static("1"));
+    }
+    response
+}
+struct Observation {
+    start: Instant,
+    stats: Arc<metrics::Metrics>,
+    id: String,
+    model: String,
+    path: String,
+    upstream: String,
+    ua: String,
+    source: String,
+    xff: String,
+    stream: bool,
+    max_tokens: String,
+    inbytes: usize,
+    status: u16,
+    complete: bool,
+    permit: OwnedSemaphorePermit,
+}
+impl Drop for Observation {
+    fn drop(&mut self) {
+        let status = if !self.complete { 499 } else { self.status };
+        if status == 499 {
+            self.stats.cancelled.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.stats.done.fetch_add(1, Ordering::Relaxed);
+            if status >= 400 {
+                self.stats.failed.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.stats.observe(6, self.start.elapsed());
+        eprintln!(
+            "[shim {}] POST {} model={} -> {} ua={} status={} dur={:.1}s rw=rust-core src={} xff={} stream={} max_tokens={} request_id={} inbytes={}",
+            chrono::Utc::now().format("%F %T"),
+            clean(&self.path),
+            clean(&self.model),
+            self.upstream,
+            clean(&self.ua),
+            status,
+            self.start.elapsed().as_secs_f64(),
+            self.source,
+            clean(&self.xff),
+            u8::from(self.stream),
+            clean(&self.max_tokens),
+            self.id,
+            self.inbytes
+        );
+        let _ = &self.permit;
+    }
+}
+pub fn router(app: Arc<App>) -> Router {
+    Router::new()
+        .route("/shim_health", get(health))
+        .route("/metrics", get(metrics))
+        .route("/v1/models", get(models))
+        .route("/v1/chat/completions", post(handle))
+        .route("/v1/responses", post(handle))
+        .route("/v1/messages", post(handle))
+        .route("/v1/messages/count_tokens", post(handle))
+        .with_state(app)
+}
+async fn health(State(app): State<Arc<App>>) -> Json<Value> {
+    let rules = app.rules.load();
+    Json(
+        json!({"ok":true,"runtime":"rust","pid":std::process::id(),"workers":app.workers,"model_routes":rules.model_routes,"max_inflight":app.max_inflight,"inflight":app.max_inflight-app.slots.available_permits(),"request_memory_bytes":app.body_budget.used(),"stream_memory_bytes":app.stream_budget.used()}),
+    )
+}
+async fn metrics(State(app): State<Arc<App>>) -> String {
+    let mut text = format!(
+        "{}shim_inflight {}\nshim_request_memory_bytes {}\nshim_stream_memory_bytes {}\n",
+        app.metrics.render(),
+        app.max_inflight - app.slots.available_permits(),
+        app.body_budget.used(),
+        app.stream_budget.used()
+    );
+    if let Some(b) = &app.bandwidth {
+        text.push_str(&format!("shim_media_budget_payload_bytes_per_second {}\nshim_media_budget_charged_bytes_total {}\nshim_media_budget_wait_seconds_total {}\n",b.payload_bytes_per_second(),b.charged_bytes.load(Ordering::Relaxed),b.wait_us.load(Ordering::Relaxed)as f64/1e6));
+    }
+    text
+}
+async fn models(State(app): State<Arc<App>>) -> Json<Value> {
+    let rules = app.rules.load();
+    let mut names: Vec<_> = rules.backend_bindings.keys().cloned().collect();
+    names.extend(rules.model_alias.keys().cloned());
+    names.sort();
+    names.dedup();
+    Json(
+        json!({"object":"list","data":names.into_iter().map(|id|json!({"id":id,"object":"model","created":0,"owned_by":"tokmo"})).collect::<Vec<_>>()}),
+    )
+}
+async fn handle(
+    State(app): State<Arc<App>>,
+    ConnectInfo(listener::Peer(source)): ConnectInfo<listener::Peer>,
+    request: Request,
+) -> Response {
+    let start = Instant::now();
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let api = Api::from_endpoint(request.uri().path()).unwrap();
+    let permit = match app.slots.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            app.metrics.rejected.fetch_add(1, Ordering::Relaxed);
+            return error_response(budget::overloaded(), api, &id);
+        }
+    };
+    app.metrics.started.fetch_add(1, Ordering::Relaxed);
+    let observation = Observation {
+        start,
+        stats: app.metrics.clone(),
+        id: id.clone(),
+        model: "-".into(),
+        path: request.uri().path().into(),
+        upstream: "-".into(),
+        ua: request
+            .headers()
+            .get("user-agent")
+            .and_then(|s| s.to_str().ok())
+            .unwrap_or("-")
+            .split_whitespace()
+            .next()
+            .unwrap_or("-")
+            .into(),
+        source: source.ip().to_string(),
+        xff: request
+            .headers()
+            .get("x-forwarded-for")
+            .and_then(|s| s.to_str().ok())
+            .unwrap_or("-")
+            .into(),
+        stream: false,
+        max_tokens: "-".into(),
+        inbytes: 0,
+        status: 502,
+        complete: false,
+        permit,
+    };
+    match process(app, request, api, observation).await {
+        Ok(r) => r,
+        Err(error) => error_response(error, api, &id),
+    }
+}
+async fn wait<F, T>(deadline: Option<Instant>, future: F) -> Result<T>
+where
+    F: std::future::Future<Output = Result<T>>,
+{
+    if let Some(deadline) = deadline {
+        tokio::time::timeout_at(deadline, future)
+            .await
+            .map_err(|_| timeout())?
+    } else {
+        future.await
+    }
+}
+async fn cpu<F, T>(app: &App, work: F) -> Result<T>
+where
+    F: FnOnce() -> Result<T> + Send + 'static,
+    T: Send + 'static,
+{
+    let start = Instant::now();
+    let permit = app
+        .cpu
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::backend())?;
+    app.metrics.observe(1, start.elapsed());
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await
+    .map_err(|_| ApiError::backend())?
+}
+async fn read_request(body: Body, reservation: &mut Reservation) -> Result<Vec<u8>> {
+    let mut stream = body.into_data_stream();
+    let mut bytes = Vec::new();
+    while let Some(part) = stream.next().await {
+        let part = part.map_err(|_| ApiError::invalid("", "Invalid request body."))?;
+        let len = bytes.len() + part.len();
+        if len > 256 * 1024 * 1024 {
+            return Err(ApiError {
+                status: 413,
+                code: "request_too_large".into(),
+                message: "Request body is too large.".into(),
+                param: None,
+            });
+        }
+        reservation.resize(len.saturating_mul(8) + 65536)?;
+        bytes.extend_from_slice(&part);
+    }
+    Ok(bytes)
+}
+async fn process(
+    app: Arc<App>,
+    request: Request,
+    api: Api,
+    mut obs: Observation,
+) -> Result<Response> {
+    let result = process_inner(app, request, api, &mut obs).await;
+    match result {
+        Ok((response, Some(stream_state))) => Ok(stream_response(response, stream_state, obs)),
+        Ok((response, None)) => {
+            obs.status = response.status().as_u16();
+            obs.complete = true;
+            Ok(response)
+        }
+        Err(error) => {
+            obs.status = error.status;
+            obs.complete = true;
+            Err(error)
+        }
+    }
+}
+struct StreamState {
+    upstream: reqwest::Response,
+    projector: Projector,
+    tools: Option<ToolStream>,
+    history: Option<history::events::Events>,
+    reservation: Reservation,
+    deadline: Option<Instant>,
+    idle: Option<Duration>,
+}
+async fn process_inner(
+    app: Arc<App>,
+    request: Request,
+    api: Api,
+    obs: &mut Observation,
+) -> Result<(Response, Option<StreamState>)> {
+    let (parts, body) = request.into_parts();
+    let rules = app.rules.load_full();
+    let mut reservation = app.body_budget.reservation();
+    let raw = wait(
+        Some(obs.start + Duration::from_secs(900)),
+        read_request(body, &mut reservation),
+    )
+    .await?;
+    obs.inbytes = raw.len();
+    app.metrics
+        .input_bytes
+        .fetch_add(raw.len() as u64, Ordering::Relaxed);
+    app.metrics.observe(0, obs.start.elapsed());
+    let mut body: Value = cpu(&app, move || {
+        serde_json::from_slice(&raw)
+            .map_err(|_| ApiError::invalid("", "Invalid JSON request body."))
+    })
+    .await?;
+    if !body.is_object() {
+        return Err(ApiError::invalid("", "Request body must be an object."));
+    }
+    let model = rules.resolve(
+        body["model"]
+            .as_str()
+            .ok_or_else(|| ApiError::invalid("model", "Expected a model name."))?,
+    );
+    obs.model = model.clone();
+    let binding = rules.backend_bindings.get(&model).ok_or_else(|| ApiError {
+        status: 404,
+        code: "model_not_found".into(),
+        message: "The requested model is not available.".into(),
+        param: Some("model".into()),
+    })?;
+    if !binding.endpoints.iter().any(|e| e == api.endpoint()) {
+        return Err(ApiError {
+            status: 404,
+            code: "invalid_value".into(),
+            message: "This endpoint is not enabled for this model.".into(),
+            param: None,
+        });
+    }
+    let family = Family::resolve(&model, binding.model_family.as_deref());
+    if family == Family::Kimi && obs.inbytes > 100_000_000 {
+        return Err(ApiError {
+            status: 413,
+            code: "request_too_large".into(),
+            message: "Request body exceeds the 100 MB limit.".into(),
+            param: None,
+        });
+    }
+    let deadline = binding
+        .timeout_seconds
+        .map(|t| obs.start + Duration::from_secs_f64(t));
+    let idle = (family == Family::Kimi).then(|| Duration::from_secs(900));
+    let preparation_deadline = match (deadline, idle) {
+        (Some(d), Some(idle)) => Some(d.min(obs.start + idle)),
+        (None, Some(idle)) => Some(obs.start + idle),
+        (d, _) => d,
+    };
+    let bound = backends::bind(
+        binding,
+        &model,
+        &app.tenant,
+        &app.key,
+        &obs.id,
+        &parts.headers,
+    )?;
+    let (body, labels, restore, turn, up) = wait(preparation_deadline, async {
+        // Media type is known only after JSON parsing. Charge its received payload
+        // before processing, then pace its outgoing body; never throttle text-only input.
+        // Aggregate request memory admission bounds uploads waiting for this budget.
+        if !media::slots(&body, api).is_empty() {
+            if let Some(bandwidth) = &app.bandwidth {
+                bandwidth.take(obs.inbytes).await;
+            }
+        }
+        let mut turn = None;
+        if api == Api::Responses {
+            if body["previous_response_id"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("resp_shim_"))
+                && binding.history_owner(&model) != "shim"
+            {
+                return Err(history::missing());
+            }
+            if binding.history_owner(&model) == "shim" {
+                for key in ["conversation", "previous_input_messages"] {
+                    if !body[key].is_null() {
+                        return Err(ApiError::invalid(
+                            key,
+                            "This history parameter is not supported by the selected binding.",
+                        ));
+                    }
+                }
+                if let Some(cluster) = app.history.as_ref().filter(|_| {
+                    app.history_models.contains("*")
+                        || app.history_models.contains(&model.to_lowercase())
+                }) {
+                    let scope = cluster.contract_scope(&bound.scope);
+                    turn = Turn::prepare(
+                        cluster.clone(),
+                        &mut body,
+                        &model,
+                        &parts.headers,
+                        Some(&scope),
+                    )
+                    .await?;
+                } else if body["store"] != false || !body["previous_response_id"].is_null() {
+                    return Err(history::unavailable());
+                }
+                body.as_object_mut().unwrap().remove("previous_response_id");
+                body.as_object_mut()
+                    .unwrap()
+                    .remove("previous_input_messages");
+            }
+        }
+        let mut labels = backends::prepare::request(
+            &mut body,
+            &model,
+            api,
+            binding,
+            &app.tenant,
+            &app.key,
+            &app.media,
+            binding.history_owner(&model) == "shim",
+        )
+        .await?;
+        let restore = if api == Api::Responses && binding.responses_tools_compat.unwrap_or(true) {
+            let (r, tool_labels) = tools::prepare(&mut body)?;
+            labels.extend(tool_labels);
+            r
+        } else {
+            None
+        };
+        let up = rules
+            .route(&model, bound.session.as_deref().unwrap_or(""), "")
+            .to_owned();
+        Ok((body, labels, restore, turn, up))
+    })
+    .await?;
+    obs.stream = body["stream"] == true;
+    obs.max_tokens = ["max_tokens", "max_completion_tokens", "max_output_tokens"]
+        .into_iter()
+        .find_map(|k| body.get(k).filter(|v| !v.is_null()))
+        .map_or("-".into(), Value::to_string);
+    obs.upstream = up.clone();
+    let include = body["stream_options"]["include_usage"] == true;
+    let has_media = !media::slots(&body, api).is_empty();
+    let payload = cpu(&app, move || {
+        serde_json::to_vec(&body).map_err(|_| ApiError::backend())
+    })
+    .await?;
+    reservation.resize(payload.len() * 2 + 65536)?;
+    app.metrics.observe(2, obs.start.elapsed());
+    let sent = Instant::now();
+    let url = format!(
+        "{}{}",
+        up.trim_end_matches('/'),
+        parts
+            .uri
+            .path_and_query()
+            .map_or(api.endpoint(), |v| v.as_str())
+    );
+    let length = payload.len();
+    let payload = if let Some(bandwidth) = app.bandwidth.clone().filter(|_| has_media) {
+        let payload = Bytes::from(payload);
+        let stream = async_stream::stream! {for offset in (0..payload.len()).step_by(16384){let end=(offset+16384).min(payload.len());bandwidth.take(end-offset).await;yield Ok::<Bytes,std::io::Error>(payload.slice(offset..end));}};
+        reqwest::Body::wrap_stream(stream)
+    } else {
+        reqwest::Body::from(payload)
+    };
+    let mut upstream = wait(preparation_deadline, async {
+        app.client
+            .post(url)
+            .headers(bound.headers)
+            .header("content-type", "application/json")
+            .header("content-length", length)
+            .body(payload)
+            .send()
+            .await
+            .map_err(transport)
+    })
+    .await?;
+    drop(reservation);
+    app.metrics.observe(3, sent.elapsed());
+    let status = upstream.status();
+    let mut response = Response::builder().status(status);
+    let headers = response.headers_mut().unwrap();
+    let nominated: Vec<_> = upstream
+        .headers()
+        .get_all("connection")
+        .iter()
+        .filter_map(|h| h.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
+    for (name, value) in upstream.headers() {
+        if !hop(name.as_str()) && !nominated.iter().any(|s| s == name.as_str()) {
+            headers.append(name, value.clone());
+        }
+    }
+    headers.insert("x-request-id", header(&obs.id));
+    headers.insert("x-shim-applied", header(&labels.join(",")));
+    headers.insert("server", HeaderValue::from_static("tokmo"));
+    if obs
+        .source
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| match ip {
+            std::net::IpAddr::V4(v) => v.is_private() || v.is_loopback(),
+            std::net::IpAddr::V6(v) => v.is_loopback() || v.is_unique_local(),
+        })
+    {
+        headers.insert("x-shim-route", header(&up));
+    }
+    if !status.is_success() {
+        let raw = read_response(
+            &mut upstream,
+            65536,
+            deadline.or(Some(Instant::now() + Duration::from_secs(10))),
+            idle,
+            None,
+        )
+        .await?;
+        let error = errors::from_body(status.as_u16(), &raw).error;
+        if status == 400 {
+            let mut envelope = error.envelope(matches!(api, Api::Messages | Api::CountTokens));
+            let parsed = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+            envelope["error"]["param"] =
+                json!(crate::protocol::diagnostics::parameter(&parsed, api));
+            envelope["error"]["request_id"] = json!(obs.id);
+            let mut output =
+                (StatusCode::from_u16(error.status).unwrap(), Json(envelope)).into_response();
+            output.headers_mut().insert("x-request-id", header(&obs.id));
+            return Ok((output, None));
+        }
+        return Ok((error_response(error, api, &obs.id), None));
+    }
+    let sse = upstream
+        .headers()
+        .get("content-type")
+        .and_then(|s| s.to_str().ok())
+        .is_some_and(|s| s.to_ascii_lowercase().starts_with("text/event-stream"));
+    if sse {
+        if api == Api::CountTokens {
+            return Err(ApiError::backend());
+        }
+        let mut reservation = app.stream_budget.reservation();
+        reservation.resize(65536)?;
+        return Ok((
+            response
+                .body(Body::empty())
+                .map_err(|_| ApiError::backend())?,
+            Some(StreamState {
+                upstream,
+                projector: Projector::new(
+                    api,
+                    binding.target != Target::Dynamo,
+                    family == Family::DeepSeek,
+                    include,
+                ),
+                tools: restore.map(ToolStream::new),
+                history: turn.map(history::events::Events::new),
+                reservation,
+                deadline,
+                idle,
+            }),
+        ));
+    }
+    let mut reservation = app.stream_budget.reservation();
+    let raw = read_response(
+        &mut upstream,
+        64 * 1024 * 1024,
+        deadline,
+        idle,
+        Some(&mut reservation),
+    )
+    .await?;
+    let dynamo = binding.target == Target::Dynamo;
+    let shim_history = binding.history_owner(&model) == "shim";
+    let mut value: Value = cpu(&app, move || {
+        let mut value: Value = serde_json::from_slice(&raw).map_err(|_| ApiError::backend())?;
+        if dynamo {
+            project_response(&mut value, api, family == Family::DeepSeek)
+                .map_err(|_| ApiError::backend())?;
+        }
+        if let Some(adapter) = restore {
+            adapter.restore_response(&mut value)?;
+        }
+        Ok(value)
+    })
+    .await?;
+    if let Some(turn) = turn {
+        turn.project(&mut value)?;
+        wait(deadline, turn.persist(&value)).await?;
+    } else if api == Api::Responses && shim_history {
+        value["store"] = json!(false);
+        value["previous_response_id"] = Value::Null;
+    }
+    let data = cpu(&app, move || {
+        serde_json::to_vec(&value).map_err(|_| ApiError::backend())
+    })
+    .await?;
+    response
+        .headers_mut()
+        .unwrap()
+        .insert("content-type", HeaderValue::from_static("application/json"));
+    app.metrics
+        .output_bytes
+        .fetch_add(data.len() as u64, Ordering::Relaxed);
+    // Hold the response reservation until Hyper consumes or drops the payload.
+    let stream = async_stream::stream! {let _reservation=reservation;yield Ok::<Bytes,std::io::Error>(Bytes::from(data));};
+    Ok((
+        response
+            .body(Body::from_stream(stream))
+            .map_err(|_| ApiError::backend())?,
+        None,
+    ))
+}
+async fn read_response(
+    up: &mut reqwest::Response,
+    limit: usize,
+    deadline: Option<Instant>,
+    idle: Option<Duration>,
+    mut reservation: Option<&mut Reservation>,
+) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    while let Some(chunk) = next_chunk(up, deadline, idle).await? {
+        if out.len() + chunk.len() > limit {
+            if limit == 65536 {
+                out.extend_from_slice(&chunk[..limit - out.len()]);
+                break;
+            } else {
+                return Err(ApiError::backend());
+            }
+        }
+        if let Some(r) = reservation.as_deref_mut() {
+            r.resize((out.len() + chunk.len()) * 8 + 65536)?;
+        }
+        out.extend(chunk);
+    }
+    Ok(out)
+}
+async fn next_chunk(
+    up: &mut reqwest::Response,
+    deadline: Option<Instant>,
+    idle: Option<Duration>,
+) -> Result<Option<Bytes>> {
+    let end = match (deadline, idle) {
+        (Some(d), Some(idle)) => Some(d.min(Instant::now() + idle)),
+        (None, Some(idle)) => Some(Instant::now() + idle),
+        (d, _) => d,
+    };
+    wait(end, async { up.chunk().await.map_err(transport) }).await
+}
+fn stream_response(
+    mut response: Response,
+    mut state: StreamState,
+    mut obs: Observation,
+) -> Response {
+    response
+        .headers_mut()
+        .insert("cache-control", HeaderValue::from_static("no-cache"));
+    response
+        .headers_mut()
+        .insert("x-accel-buffering", HeaderValue::from_static("no"));
+    let stream = async_stream::stream! {
+        let mut first_byte=false;let mut content=false;let mut failure=None;
+        loop {
+            let chunk=match next_chunk(&mut state.upstream,state.deadline,state.idle).await {Ok(v)=>v,Err(e)=>{failure=Some(e);break}};
+            let final_chunk=chunk.is_none();let chunk=chunk.unwrap_or_default();
+            if !first_byte&&!chunk.is_empty(){first_byte=true;obs.stats.observe(4,obs.start.elapsed());}
+            let process=(||->Result<Vec<u8>>{
+                let buffered=state.projector.buffered()+state.tools.as_ref().map_or(0,ToolStream::buffered)+state.history.as_ref().map_or(0,history::events::Events::buffered);
+                state.reservation.resize((buffered+chunk.len()).saturating_mul(8)+65536)?;
+                let data=if let Some(tools)=&mut state.tools{tools.feed(&chunk,final_chunk)?}else{chunk.to_vec()};
+                let data=state.projector.feed(&data,final_chunk).map_err(|_|ApiError::backend())?;
+                let data=if let Some(history)=&mut state.history{history.feed(&data)?}else{data};
+                let buffered=state.projector.buffered()+state.tools.as_ref().map_or(0,ToolStream::buffered)+state.history.as_ref().map_or(0,history::events::Events::buffered);
+                state.reservation.resize((buffered+data.len()).saturating_mul(8)+65536)?;Ok(data)
+            })();
+            let data=match process {Ok(v)=>v,Err(e)=>{failure=Some(e);break}};
+            if !data.is_empty(){if !content&&state.projector.has_content{content=true;obs.stats.observe(5,obs.start.elapsed());}obs.stats.output_bytes.fetch_add(data.len()as u64,Ordering::Relaxed);yield Ok::<Bytes,std::io::Error>(Bytes::from(data));}
+            if final_chunk{
+                if let Some(history)=&mut state.history{match wait(state.deadline,history.finish()).await{Ok(tail)=>{if !tail.is_empty(){yield Ok(Bytes::from(tail));}},Err(e)=>failure=Some(e)}}
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        if let Some(error)=failure {
+            obs.status=error.status;let api=state.projector.api;let data=crate::protocol::stream::encode_event(if api==Api::Chat{""}else{"error"},&errors::neutral_stream_error(api));yield Ok(Bytes::from(data));
+        }else{obs.status=if state.projector.failed{502}else{200};}
+        obs.complete=true;
+        drop(obs);
+    };
+    *response.body_mut() = Body::from_stream(stream);
+    response
+}
+pub fn peer_router(app: Arc<App>) -> Router {
+    Router::new()
+        .route(history::PEER_PATH, post(peer))
+        .with_state(app)
+}
+async fn peer(State(app): State<Arc<App>>, request: Request) -> Response {
+    let Some(cluster) = &app.history else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Ok(_permit) = cluster.peer_slots.clone().try_acquire_owned() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let (parts, body) = request.into_parts();
+    let result = tokio::time::timeout(Duration::from_secs(12), async {
+        let payload = axum::body::to_bytes(body, history::MAX_HISTORY + 8192)
+            .await
+            .map_err(|_| history::too_large())?;
+        cluster.peer_request(&parts.headers, &payload).await
+    })
+    .await;
+    match result {
+        Ok(Ok(value)) => (
+            [("content-type", "application/json")],
+            history::encode(&value),
+        )
+            .into_response(),
+        Ok(Err(e)) => StatusCode::from_u16(e.status)
+            .unwrap_or(StatusCode::SERVICE_UNAVAILABLE)
+            .into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}

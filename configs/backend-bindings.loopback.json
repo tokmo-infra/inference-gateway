@@ -15,7 +15,7 @@
       "endpoints": ["chat/completions", "responses", "messages"],
       "measured_usage": true,
       "responses_history": "shim",
-      "history_store": "local",
+      "history_store": "shared",
       "media_owner": "worker"
     },
     "kimi-k3.1-pro": {

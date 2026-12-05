@@ -9,21 +9,22 @@
 | 独立媒体 Worker（可选） | shim-media.service | /opt/shim-media | /etc/shim-media/shim-media.env；/run/shim-media/jobs.sock |
 | 现役公网 TLS | llm-shim-tls.service | /opt/shim-tls | 沿用现有部署 |
 
-源码入口是 src/shim/shim.py，同目录保留 responses_tools.py 和 apply_patch_grammar.py。安装 wheel 后由 llm-shim 命令启动。三个新模板的启动脚本都在版本目录内，current 是可独立切换的软链。
+默认转发入口是 `crates/gateway/src/main.rs` 编译得到的 `tokmo-gateway`；`src/shim` 保留 Python 参考和显式回退实现。媒体 Worker 继续安装 Python wheel。启动脚本在版本目录内，current 是可独立切换的软链。
 
 ## 安装与并行验证
 
-1. 按 [构建指南](build.md) 准备目标系统的 wheelhouse，核对哈希。先装到独立候选目录；REV 换成发布提交：
+1. 按 [构建指南](build.md) 编译目标 Linux 的 Rust 二进制并准备媒体 wheelhouse，核对源码与产物哈希。先装到独立候选目录；REV 换成发布提交：
 
        release=/opt/shim-canary/releases/REV
        python3 -m venv "$release/venv"
        "$release/venv/bin/python" -m pip install --no-index --find-links /path/to/wheelhouse 'tokmo-inference-gateway==0.1.0'
+       install -Dm755 /path/to/verified/tokmo-gateway "$release/bin/tokmo-gateway"
        install -Dm755 scripts/start-shim "$release/scripts/start-shim"
        ln -s "$release" /opt/shim-canary/current
 
    媒体 Worker 如需启用，另在 /opt/shim-media/releases/REV 安装同一 wheel 的 [media] 扩展和 scripts/start-shim-media，并准备自己的 current。生产 Shim 另在 /opt/shim/releases/REV 安装，不覆盖现役 /opt/shim/shim.py、shim_rules.json 和 venv。服务用户不可写入版本目录；首次安装后更新 current 请用同文件系统的临时软链和原子 rename。
 
-2. 参照 configs/shim.env.example 准备 /etc/shim/shim-canary.env，将 SHIM_RULES_PATH 指向 /opt/shim-canary/shim_rules.json，SHIM_HOST=127.0.0.1、SHIM_PORT=18080（以核对后的空闲端口为准）。先从现役规则复制一份，再审查模型映射、GLM 档位、Responses 工具和历史路由。热更新规则用同目录临时文件原子替换，生产规则和凭据由发布系统下发。
+2. 参照 configs/shim.env.example 准备 /etc/shim/shim-canary.env，将 SHIM_RULES_PATH 指向 /opt/shim-canary/shim_rules.json，SHIM_HOST=127.0.0.1、SHIM_PORT=18080（以核对后的空闲端口为准）。为每个模型提供已验证的显式 `backend_bindings`，再审查模型映射、能力、Responses 工具和历史路由；只有旧全局规则的配置会被 Rust 拒绝启动。热更新规则用同目录临时文件原子替换，生产规则和凭据由发布系统下发。
 
 3. 只安装 deploy/systemd/llm-shim-canary.service，执行 systemctl daemon-reload 后启动候选。不要并行安装同名生产 unit：
 
@@ -39,7 +40,7 @@
 
 ## Worker 和分支开关
 
-HTTP Shim 的多进程与媒体 Worker 是独立配置。高并发入口按 CPU 预算显式设置 `SHIM_WORKERS`（例如 8 核配置 8），使用所有模型共用的上游连接池；默认值 1 保持原进程数。首内容转发、连接池上限、共享历史与独立 TLS peer 监听的配置和验证见[多 worker 与首 token 延迟](ttft-and-workers.md)。
+Rust 使用一个进程和按 CPU 预算设置的 `SHIM_RUNTIME_THREADS`，默认 32；所有模型共享上游连接池，媒体 Worker 独立运行。不同带宽双机的初始配置见[双机部署](asymmetric-nodes.md)，运行预算和指标见[Rust 运行说明](rust-runtime.md)。Python 回退须显式设置 `SHIM_IMPLEMENTATION=python`，其多进程配置见[历史验证记录](ttft-and-workers.md)。
 
 默认普通请求沿用现役规则，内网旧 Router 保有媒体所有权。对单独验证过的新 Router，在 router_contract 中按实际上游 URL 启用；先确认该实例同时关闭 VLLM_ROUTER_K31_MEDIA_WORKERS 和 VLLM_ROUTER_DS41_IMAGE_WORKERS，再设 media_owner 为 worker 且 router_media_disabled 为 true。严禁把旧 Router 写成 Worker owner。公网媒体 URL 不下载；按发布配置拒绝外链。
 

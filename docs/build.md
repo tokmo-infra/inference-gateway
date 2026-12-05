@@ -1,6 +1,14 @@
 # 构建与离线发布
 
-不需要编译网关，Python 安装产物是 wheel。媒体依赖新增与线上一致的 PyAV 19.0.2，K31 原生 MP4 探测/准入在独立 Worker 运行。**网关本身支持 Python 3.10+；媒体 extra 中 PyAV 19.0.2 要求 Worker 使用 Python 3.12+。** 两个进程可使用独立 venv。完整开发环境请使用 Python 3.12+：
+Rust 核心使用 Rust 1.95+ 和仓库 `Cargo.lock` 构建。HTTP 转发不依赖 Python 解释器。媒体 Worker 和 Python 回退入口仍发布 wheel；媒体 extra 中 PyAV 19.0.2 要求 Python 3.12+。
+
+    cargo test --workspace --locked
+    SHIM_GIT_COMMIT="$(git rev-parse HEAD)" cargo build --release --locked --bin tokmo-gateway
+    install -m 0755 target/release/tokmo-gateway /path/to/release/bin/tokmo-gateway
+
+Linux 离线构建可在联网构建机执行 `cargo vendor --locked /path/to/vendor`，按输出配置源替换，再于目标架构的隔离构建容器执行 `cargo build --release --locked --offline`。保存源码和依赖哈希、容器镜像摘要、编译器版本、二进制 SHA256；检查所需 GLIBC 版本不高于部署机器。不要把 vendor、编译缓存或本机二进制提交源码仓库。
+
+媒体和回退环境：
 
     python3.12 -m venv .venv
     . .venv/bin/activate

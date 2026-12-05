@@ -1,0 +1,881 @@
+{
+  "chat/completions": {
+    "model": {},
+    "temperature": {},
+    "top_p": {},
+    "top_k": {},
+    "min_p": {},
+    "stream": {},
+    "stop": {},
+    "seed": {},
+    "user": {},
+    "metadata": {},
+    "frequency_penalty": {},
+    "presence_penalty": {},
+    "max_tokens": {},
+    "parallel_tool_calls": {},
+    "tools": {
+      "[]": {
+        "type": {},
+        "name": {},
+        "description": {},
+        "parameters": {},
+        "strict": {},
+        "input_schema": {},
+        "function": {
+          "name": {},
+          "description": {},
+          "parameters": {},
+          "strict": {},
+          "arguments": {}
+        }
+      }
+    },
+    "tool_choice": {
+      "type": {},
+      "name": {},
+      "disable_parallel_tool_use": {},
+      "function": {
+        "name": {},
+        "description": {},
+        "parameters": {},
+        "strict": {},
+        "arguments": {}
+      }
+    },
+    "max_completion_tokens": {},
+    "n": {},
+    "logprobs": {},
+    "top_logprobs": {},
+    "logit_bias": {},
+    "reasoning_effort": {},
+    "store": {},
+    "service_tier": {},
+    "modalities": {},
+    "messages": {
+      "[]": {
+        "type": {},
+        "id": {},
+        "role": {},
+        "name": {},
+        "refusal": {},
+        "tool_call_id": {},
+        "call_id": {},
+        "arguments": {},
+        "status": {},
+        "content": {
+          "[]": {
+            "type": {},
+            "text": {},
+            "refusal": {},
+            "annotations": {},
+            "file_id": {},
+            "file_data": {},
+            "filename": {},
+            "detail": {},
+            "format": {},
+            "id": {},
+            "input": {},
+            "is_error": {},
+            "tool_use_id": {},
+            "name": {},
+            "arguments": {},
+            "signature": {},
+            "thinking": {},
+            "image_url": {
+              "url": {},
+              "detail": {},
+              "format": {}
+            },
+            "video_url": {
+              "url": {},
+              "detail": {},
+              "format": {}
+            },
+            "source": {
+              "type": {},
+              "media_type": {},
+              "data": {},
+              "url": {},
+              "file_id": {}
+            },
+            "input_audio": {
+              "data": {},
+              "format": {}
+            },
+            "content": {
+              "[]": {
+                "type": {},
+                "text": {},
+                "refusal": {},
+                "annotations": {},
+                "file_id": {},
+                "file_data": {},
+                "filename": {},
+                "detail": {},
+                "format": {},
+                "id": {},
+                "input": {},
+                "is_error": {},
+                "tool_use_id": {},
+                "name": {},
+                "arguments": {},
+                "signature": {},
+                "thinking": {},
+                "image_url": {
+                  "url": {},
+                  "detail": {},
+                  "format": {}
+                },
+                "video_url": {
+                  "url": {},
+                  "detail": {},
+                  "format": {}
+                },
+                "source": {
+                  "type": {},
+                  "media_type": {},
+                  "data": {},
+                  "url": {},
+                  "file_id": {}
+                },
+                "input_audio": {
+                  "data": {},
+                  "format": {}
+                }
+              }
+            }
+          }
+        },
+        "function_call": {
+          "name": {},
+          "description": {},
+          "parameters": {},
+          "strict": {},
+          "arguments": {}
+        },
+        "tool_calls": {
+          "[]": {
+            "id": {},
+            "type": {},
+            "index": {},
+            "function": {
+              "name": {},
+              "description": {},
+              "parameters": {},
+              "strict": {},
+              "arguments": {}
+            }
+          }
+        }
+      }
+    },
+    "response_format": {
+      "type": {},
+      "json_schema": {
+        "name": {},
+        "description": {},
+        "strict": {},
+        "schema": {}
+      }
+    },
+    "stream_options": {
+      "include_usage": {}
+    }
+  },
+  "responses": {
+    "model": {},
+    "temperature": {},
+    "top_p": {},
+    "top_k": {},
+    "min_p": {},
+    "stream": {},
+    "stop": {},
+    "seed": {},
+    "user": {},
+    "metadata": {},
+    "frequency_penalty": {},
+    "presence_penalty": {},
+    "max_tokens": {},
+    "parallel_tool_calls": {},
+    "tools": {
+      "[]": {
+        "type": {},
+        "name": {},
+        "description": {},
+        "parameters": {},
+        "strict": {},
+        "input_schema": {},
+        "function": {
+          "name": {},
+          "description": {},
+          "parameters": {},
+          "strict": {},
+          "arguments": {}
+        }
+      }
+    },
+    "tool_choice": {
+      "type": {},
+      "name": {},
+      "disable_parallel_tool_use": {},
+      "function": {
+        "name": {},
+        "description": {},
+        "parameters": {},
+        "strict": {},
+        "arguments": {}
+      }
+    },
+    "instructions": {},
+    "previous_response_id": {},
+    "max_output_tokens": {},
+    "max_tool_calls": {},
+    "include": {},
+    "truncation": {},
+    "store": {},
+    "service_tier": {},
+    "background": {},
+    "conversation": {},
+    "input": {
+      "[]": {
+        "type": {},
+        "id": {},
+        "role": {},
+        "name": {},
+        "refusal": {},
+        "tool_call_id": {},
+        "call_id": {},
+        "arguments": {},
+        "status": {},
+        "content": {
+          "[]": {
+            "type": {},
+            "text": {},
+            "refusal": {},
+            "annotations": {},
+            "file_id": {},
+            "file_data": {},
+            "filename": {},
+            "detail": {},
+            "format": {},
+            "id": {},
+            "input": {},
+            "is_error": {},
+            "tool_use_id": {},
+            "name": {},
+            "arguments": {},
+            "signature": {},
+            "thinking": {},
+            "image_url": {
+              "url": {},
+              "detail": {},
+              "format": {}
+            },
+            "video_url": {
+              "url": {},
+              "detail": {},
+              "format": {}
+            },
+            "source": {
+              "type": {},
+              "media_type": {},
+              "data": {},
+              "url": {},
+              "file_id": {}
+            },
+            "input_audio": {
+              "data": {},
+              "format": {}
+            },
+            "content": {
+              "[]": {
+                "type": {},
+                "text": {},
+                "refusal": {},
+                "annotations": {},
+                "file_id": {},
+                "file_data": {},
+                "filename": {},
+                "detail": {},
+                "format": {},
+                "id": {},
+                "input": {},
+                "is_error": {},
+                "tool_use_id": {},
+                "name": {},
+                "arguments": {},
+                "signature": {},
+                "thinking": {},
+                "image_url": {
+                  "url": {},
+                  "detail": {},
+                  "format": {}
+                },
+                "video_url": {
+                  "url": {},
+                  "detail": {},
+                  "format": {}
+                },
+                "source": {
+                  "type": {},
+                  "media_type": {},
+                  "data": {},
+                  "url": {},
+                  "file_id": {}
+                },
+                "input_audio": {
+                  "data": {},
+                  "format": {}
+                }
+              }
+            }
+          }
+        },
+        "function_call": {
+          "name": {},
+          "description": {},
+          "parameters": {},
+          "strict": {},
+          "arguments": {}
+        },
+        "tool_calls": {
+          "[]": {
+            "id": {},
+            "type": {},
+            "index": {},
+            "function": {
+              "name": {},
+              "description": {},
+              "parameters": {},
+              "strict": {},
+              "arguments": {}
+            }
+          }
+        },
+        "output": {
+          "[]": {
+            "type": {},
+            "text": {},
+            "refusal": {},
+            "annotations": {},
+            "file_id": {},
+            "file_data": {},
+            "filename": {},
+            "detail": {},
+            "format": {},
+            "id": {},
+            "input": {},
+            "is_error": {},
+            "tool_use_id": {},
+            "name": {},
+            "arguments": {},
+            "signature": {},
+            "thinking": {},
+            "image_url": {
+              "url": {},
+              "detail": {},
+              "format": {}
+            },
+            "video_url": {
+              "url": {},
+              "detail": {},
+              "format": {}
+            },
+            "source": {
+              "type": {},
+              "media_type": {},
+              "data": {},
+              "url": {},
+              "file_id": {}
+            },
+            "input_audio": {
+              "data": {},
+              "format": {}
+            }
+          }
+        }
+      }
+    },
+    "previous_input_messages": {
+      "[]": {
+        "type": {},
+        "id": {},
+        "role": {},
+        "name": {},
+        "refusal": {},
+        "tool_call_id": {},
+        "call_id": {},
+        "arguments": {},
+        "status": {},
+        "content": {
+          "[]": {
+            "type": {},
+            "text": {},
+            "refusal": {},
+            "annotations": {},
+            "file_id": {},
+            "file_data": {},
+            "filename": {},
+            "detail": {},
+            "format": {},
+            "id": {},
+            "input": {},
+            "is_error": {},
+            "tool_use_id": {},
+            "name": {},
+            "arguments": {},
+            "signature": {},
+            "thinking": {},
+            "image_url": {
+              "url": {},
+              "detail": {},
+              "format": {}
+            },
+            "video_url": {
+              "url": {},
+              "detail": {},
+              "format": {}
+            },
+            "source": {
+              "type": {},
+              "media_type": {},
+              "data": {},
+              "url": {},
+              "file_id": {}
+            },
+            "input_audio": {
+              "data": {},
+              "format": {}
+            },
+            "content": {
+              "[]": {
+                "type": {},
+                "text": {},
+                "refusal": {},
+                "annotations": {},
+                "file_id": {},
+                "file_data": {},
+                "filename": {},
+                "detail": {},
+                "format": {},
+                "id": {},
+                "input": {},
+                "is_error": {},
+                "tool_use_id": {},
+                "name": {},
+                "arguments": {},
+                "signature": {},
+                "thinking": {},
+                "image_url": {
+                  "url": {},
+                  "detail": {},
+                  "format": {}
+                },
+                "video_url": {
+                  "url": {},
+                  "detail": {},
+                  "format": {}
+                },
+                "source": {
+                  "type": {},
+                  "media_type": {},
+                  "data": {},
+                  "url": {},
+                  "file_id": {}
+                },
+                "input_audio": {
+                  "data": {},
+                  "format": {}
+                }
+              }
+            }
+          }
+        },
+        "function_call": {
+          "name": {},
+          "description": {},
+          "parameters": {},
+          "strict": {},
+          "arguments": {}
+        },
+        "tool_calls": {
+          "[]": {
+            "id": {},
+            "type": {},
+            "index": {},
+            "function": {
+              "name": {},
+              "description": {},
+              "parameters": {},
+              "strict": {},
+              "arguments": {}
+            }
+          }
+        }
+      }
+    },
+    "reasoning": {
+      "effort": {},
+      "summary": {}
+    },
+    "text": {
+      "verbosity": {},
+      "format": {
+        "type": {},
+        "name": {},
+        "description": {},
+        "schema": {},
+        "strict": {}
+      }
+    }
+  },
+  "messages": {
+    "model": {},
+    "temperature": {},
+    "top_p": {},
+    "top_k": {},
+    "min_p": {},
+    "stream": {},
+    "stop": {},
+    "seed": {},
+    "user": {},
+    "metadata": {},
+    "frequency_penalty": {},
+    "presence_penalty": {},
+    "max_tokens": {},
+    "parallel_tool_calls": {},
+    "tools": {
+      "[]": {
+        "type": {},
+        "name": {},
+        "description": {},
+        "parameters": {},
+        "strict": {},
+        "input_schema": {},
+        "function": {
+          "name": {},
+          "description": {},
+          "parameters": {},
+          "strict": {},
+          "arguments": {}
+        }
+      }
+    },
+    "tool_choice": {
+      "type": {},
+      "name": {},
+      "disable_parallel_tool_use": {},
+      "function": {
+        "name": {},
+        "description": {},
+        "parameters": {},
+        "strict": {},
+        "arguments": {}
+      }
+    },
+    "system": {},
+    "stop_sequences": {},
+    "service_tier": {},
+    "messages": {
+      "[]": {
+        "type": {},
+        "id": {},
+        "role": {},
+        "name": {},
+        "refusal": {},
+        "tool_call_id": {},
+        "call_id": {},
+        "arguments": {},
+        "status": {},
+        "content": {
+          "[]": {
+            "type": {},
+            "text": {},
+            "refusal": {},
+            "annotations": {},
+            "file_id": {},
+            "file_data": {},
+            "filename": {},
+            "detail": {},
+            "format": {},
+            "id": {},
+            "input": {},
+            "is_error": {},
+            "tool_use_id": {},
+            "name": {},
+            "arguments": {},
+            "signature": {},
+            "thinking": {},
+            "image_url": {
+              "url": {},
+              "detail": {},
+              "format": {}
+            },
+            "video_url": {
+              "url": {},
+              "detail": {},
+              "format": {}
+            },
+            "source": {
+              "type": {},
+              "media_type": {},
+              "data": {},
+              "url": {},
+              "file_id": {}
+            },
+            "input_audio": {
+              "data": {},
+              "format": {}
+            },
+            "content": {
+              "[]": {
+                "type": {},
+                "text": {},
+                "refusal": {},
+                "annotations": {},
+                "file_id": {},
+                "file_data": {},
+                "filename": {},
+                "detail": {},
+                "format": {},
+                "id": {},
+                "input": {},
+                "is_error": {},
+                "tool_use_id": {},
+                "name": {},
+                "arguments": {},
+                "signature": {},
+                "thinking": {},
+                "image_url": {
+                  "url": {},
+                  "detail": {},
+                  "format": {}
+                },
+                "video_url": {
+                  "url": {},
+                  "detail": {},
+                  "format": {}
+                },
+                "source": {
+                  "type": {},
+                  "media_type": {},
+                  "data": {},
+                  "url": {},
+                  "file_id": {}
+                },
+                "input_audio": {
+                  "data": {},
+                  "format": {}
+                }
+              }
+            }
+          }
+        },
+        "function_call": {
+          "name": {},
+          "description": {},
+          "parameters": {},
+          "strict": {},
+          "arguments": {}
+        },
+        "tool_calls": {
+          "[]": {
+            "id": {},
+            "type": {},
+            "index": {},
+            "function": {
+              "name": {},
+              "description": {},
+              "parameters": {},
+              "strict": {},
+              "arguments": {}
+            }
+          }
+        }
+      }
+    },
+    "thinking": {
+      "type": {},
+      "budget_tokens": {}
+    },
+    "output_config": {
+      "effort": {},
+      "format": {}
+    }
+  },
+  "messages/count_tokens": {
+    "model": {},
+    "temperature": {},
+    "top_p": {},
+    "top_k": {},
+    "min_p": {},
+    "stream": {},
+    "stop": {},
+    "seed": {},
+    "user": {},
+    "metadata": {},
+    "frequency_penalty": {},
+    "presence_penalty": {},
+    "max_tokens": {},
+    "parallel_tool_calls": {},
+    "tools": {
+      "[]": {
+        "type": {},
+        "name": {},
+        "description": {},
+        "parameters": {},
+        "strict": {},
+        "input_schema": {},
+        "function": {
+          "name": {},
+          "description": {},
+          "parameters": {},
+          "strict": {},
+          "arguments": {}
+        }
+      }
+    },
+    "tool_choice": {
+      "type": {},
+      "name": {},
+      "disable_parallel_tool_use": {},
+      "function": {
+        "name": {},
+        "description": {},
+        "parameters": {},
+        "strict": {},
+        "arguments": {}
+      }
+    },
+    "system": {},
+    "stop_sequences": {},
+    "service_tier": {},
+    "messages": {
+      "[]": {
+        "type": {},
+        "id": {},
+        "role": {},
+        "name": {},
+        "refusal": {},
+        "tool_call_id": {},
+        "call_id": {},
+        "arguments": {},
+        "status": {},
+        "content": {
+          "[]": {
+            "type": {},
+            "text": {},
+            "refusal": {},
+            "annotations": {},
+            "file_id": {},
+            "file_data": {},
+            "filename": {},
+            "detail": {},
+            "format": {},
+            "id": {},
+            "input": {},
+            "is_error": {},
+            "tool_use_id": {},
+            "name": {},
+            "arguments": {},
+            "signature": {},
+            "thinking": {},
+            "image_url": {
+              "url": {},
+              "detail": {},
+              "format": {}
+            },
+            "video_url": {
+              "url": {},
+              "detail": {},
+              "format": {}
+            },
+            "source": {
+              "type": {},
+              "media_type": {},
+              "data": {},
+              "url": {},
+              "file_id": {}
+            },
+            "input_audio": {
+              "data": {},
+              "format": {}
+            },
+            "content": {
+              "[]": {
+                "type": {},
+                "text": {},
+                "refusal": {},
+                "annotations": {},
+                "file_id": {},
+                "file_data": {},
+                "filename": {},
+                "detail": {},
+                "format": {},
+                "id": {},
+                "input": {},
+                "is_error": {},
+                "tool_use_id": {},
+                "name": {},
+                "arguments": {},
+                "signature": {},
+                "thinking": {},
+                "image_url": {
+                  "url": {},
+                  "detail": {},
+                  "format": {}
+                },
+                "video_url": {
+                  "url": {},
+                  "detail": {},
+                  "format": {}
+                },
+                "source": {
+                  "type": {},
+                  "media_type": {},
+                  "data": {},
+                  "url": {},
+                  "file_id": {}
+                },
+                "input_audio": {
+                  "data": {},
+                  "format": {}
+                }
+              }
+            }
+          }
+        },
+        "function_call": {
+          "name": {},
+          "description": {},
+          "parameters": {},
+          "strict": {},
+          "arguments": {}
+        },
+        "tool_calls": {
+          "[]": {
+            "id": {},
+            "type": {},
+            "index": {},
+            "function": {
+              "name": {},
+              "description": {},
+              "parameters": {},
+              "strict": {},
+              "arguments": {}
+            }
+          }
+        }
+      }
+    },
+    "thinking": {
+      "type": {},
+      "budget_tokens": {}
+    },
+    "output_config": {
+      "effort": {},
+      "format": {}
+    }
+  }
+}

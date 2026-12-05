@@ -1,0 +1,233 @@
+//! Flash sampling policy. A wholly unspecified control group uses the measured
+//! greedy preset; explicit controls use official Flash semantics. Kept separate
+//! from the frozen compat-v1 policy so rollout is an explicit binding change.
+use crate::{error::ApiError, protocol::Api};
+use serde_json::{Map, Value, json};
+
+pub const PROFILE: &str = "performance-default-v1";
+const CONTROLS: &[&str] = &[
+    "temperature",
+    "top_p",
+    "presence_penalty",
+    "frequency_penalty",
+    "top_k",
+    "min_p",
+    "repetition_penalty",
+    "seed",
+    "thinking",
+    "reasoning_effort",
+    "thinking_token_budget",
+];
+fn object(body: &Map<String, Value>, key: &str) -> Result<Map<String, Value>, ApiError> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(Map::new()),
+        Some(Value::Object(v)) => Ok(v.clone()),
+        _ => Err(ApiError::invalid(key, "Expected an object or null.")),
+    }
+}
+fn effort(v: Option<&Value>, key: &str) -> Result<Option<&'static str>, ApiError> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => match v.as_str() {
+            Some("none") => Ok(Some("none")),
+            Some("minimal" | "low") => Ok(Some("low")),
+            Some("medium" | "high" | "xhigh") => Ok(Some("high")),
+            Some("max" | "ultra") => Ok(Some("max")),
+            _ => Err(ApiError::invalid(key, "Unsupported reasoning effort.")),
+        },
+    }
+}
+fn number(
+    body: &Map<String, Value>,
+    key: &str,
+    low: f64,
+    high: f64,
+    exclusive: bool,
+) -> Result<Option<f64>, ApiError> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_f64()
+            .filter(|n| n.is_finite() && *n <= high && if exclusive { *n > low } else { *n >= low })
+            .map(Some)
+            .ok_or_else(|| {
+                ApiError::invalid(key, "Sampling parameter is outside its supported range.")
+            }),
+    }
+}
+
+pub fn apply(body: &mut Value, api: Api) -> Result<&'static str, ApiError> {
+    if api == Api::CountTokens {
+        return Ok("deepseek-count");
+    }
+    let obj = body
+        .as_object_mut()
+        .ok_or_else(|| ApiError::invalid("", "Request body must be an object."))?;
+    if let Some(alias) = obj.remove("chat_template_args") {
+        if obj.get("chat_template_kwargs").is_some_and(|v| v != &alias) {
+            return Err(ApiError::invalid(
+                "chat_template_args",
+                "Conflicting template argument aliases.",
+            ));
+        }
+        obj.insert("chat_template_kwargs".into(), alias);
+    }
+    let temperature = number(obj, "temperature", 0., 2., false)?;
+    let top_p = number(obj, "top_p", 0., 1., api == Api::Chat)?;
+    for key in ["presence_penalty", "frequency_penalty"] {
+        number(obj, key, -2., 2., false)?;
+    }
+    let mut kwargs = object(obj, "chat_template_kwargs")?;
+    for key in ["thinking", "enable_thinking"] {
+        if kwargs
+            .get(key)
+            .is_some_and(|v| !v.is_null() && !v.is_boolean())
+        {
+            return Err(ApiError::invalid(
+                format!("chat_template_kwargs.{key}"),
+                "Expected a boolean or null.",
+            ));
+        }
+    }
+    let nested_effort = effort(
+        kwargs.get("reasoning_effort"),
+        "chat_template_kwargs.reasoning_effort",
+    )?;
+    let nested_mode = match kwargs.get("thinking_mode") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_str() {
+            Some("enabled" | "adaptive") => Some(true),
+            Some("disabled") => Some(false),
+            _ => {
+                return Err(ApiError::invalid(
+                    "chat_template_kwargs.thinking_mode",
+                    "Unsupported thinking mode.",
+                ));
+            }
+        },
+    };
+    let container = match api {
+        Api::Responses => "reasoning",
+        Api::Messages => "output_config",
+        _ => "",
+    };
+    let mut config = if container.is_empty() {
+        Map::new()
+    } else {
+        object(obj, container)?
+    };
+    let public_effort = if api == Api::Chat {
+        effort(obj.get("reasoning_effort"), "reasoning_effort")?
+    } else {
+        effort(config.get("effort"), &format!("{container}.effort"))?
+    };
+    let thinking = object(obj, "thinking")?;
+    let explicit_mode = if obj.get("thinking").is_some_and(|v| !v.is_null()) {
+        match thinking.get("type").and_then(Value::as_str) {
+            Some("enabled") => Some(true),
+            Some("disabled") => Some(false),
+            Some("adaptive") if api == Api::Messages => Some(true),
+            _ => {
+                return Err(ApiError::invalid(
+                    "thinking.type",
+                    "Unsupported thinking mode.",
+                ));
+            }
+        }
+    } else {
+        None
+    };
+    // null is deliberately not treated as omission. Chat effort:null retains
+    // the deployed compatibility meaning (off); an explicit mode still wins.
+    let chat_null = api == Api::Chat && obj.get("reasoning_effort").is_some_and(Value::is_null);
+    let grade = public_effort.or(nested_effort).unwrap_or("high");
+    let enabled = explicit_mode
+        .or_else(|| {
+            if chat_null {
+                Some(false)
+            } else {
+                public_effort.map(|e| e != "none")
+            }
+        })
+        .or_else(|| kwargs.get("thinking").and_then(Value::as_bool))
+        .or_else(|| kwargs.get("enable_thinking").and_then(Value::as_bool))
+        .or(nested_mode)
+        .unwrap_or(grade != "none");
+    let explicit = CONTROLS.iter().any(|k| obj.contains_key(*k))
+        || config.contains_key("effort")
+        || [
+            "thinking",
+            "enable_thinking",
+            "reasoning_effort",
+            "thinking_mode",
+        ]
+        .iter()
+        .any(|k| kwargs.contains_key(*k));
+    if !explicit {
+        obj.insert("temperature".into(), json!(0.));
+        obj.insert("top_p".into(), json!(1.));
+        return Ok("deepseek-performance-default");
+    }
+    let grade = if grade == "none" { "high" } else { grade };
+    match api {
+        Api::Chat | Api::Responses => {
+            kwargs.remove("thinking_mode");
+            kwargs.insert("thinking".into(), json!(enabled));
+            kwargs.insert("enable_thinking".into(), json!(enabled));
+            kwargs.remove("reasoning_effort");
+            if enabled {
+                kwargs.insert("reasoning_effort".into(), json!(grade));
+            }
+            obj.insert("chat_template_kwargs".into(), Value::Object(kwargs));
+            obj.remove("thinking");
+            if api == Api::Chat {
+                obj.remove("reasoning_effort");
+                if enabled {
+                    obj.insert("reasoning_effort".into(), json!(grade));
+                }
+            } else {
+                config.insert("effort".into(), json!(if enabled { grade } else { "none" }));
+                obj.insert(container.into(), Value::Object(config));
+            }
+        }
+        Api::Messages => {
+            let mut thinking = thinking;
+            // Official DeepSeek ignores budget_tokens. Native Anthropic enabled
+            // requires a budget; adaptive enables the same model with no cap.
+            thinking.remove("budget_tokens");
+            thinking.insert(
+                "type".into(),
+                json!(if enabled { "adaptive" } else { "disabled" }),
+            );
+            obj.insert("thinking".into(), Value::Object(thinking));
+            config.remove("effort");
+            if enabled {
+                config.insert("effort".into(), json!(grade));
+            }
+            obj.insert(container.into(), Value::Object(config));
+            obj.remove("top_k"); // DeepSeek Messages accepts but ignores top_k.
+        }
+        Api::CountTokens => unreachable!(),
+    }
+    obj.insert(
+        "temperature".into(),
+        json!(if enabled {
+            1.
+        } else {
+            temperature.unwrap_or(1.)
+        }),
+    );
+    obj.insert(
+        "top_p".into(),
+        json!(if enabled {
+            top_p.unwrap_or(1.).max(0.95)
+        } else {
+            1.
+        }),
+    );
+    if enabled {
+        obj.remove("presence_penalty");
+        obj.remove("frequency_penalty");
+    }
+    Ok("deepseek-explicit-official")
+}

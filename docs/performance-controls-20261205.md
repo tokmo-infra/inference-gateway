@@ -1,4 +1,18 @@
-# 2026-12-05：性能对照必须核对有效采样
+# 2026-12-05：DeepSeek 缺省性能档与显式采样规则
+
+## 当前规则
+
+DeepSeek Flash 新 binding 使用 `profile=performance-default-v1`。策略只在 Shim 的模型层执行，Router / Dynamo 负责协议承载与引擎执行。Rust 转发入口与 Python 回退入口使用同一规则；K31 保持 `official-first-v1`。`compat-v1` 保留旧回放语义，已有绑定不会因二进制更新而自动切换。
+
+- 客户没有指定采样或思考控制时，采用已测最优轮的有效采样：thinking 缺省开启、temperature=0、top_p=1。工具定义、历史、输出上限和停止条件保留。这是服务选择的性能默认值，不是官方 thinking 的缺省采样。
+- 客户指定 temperature、top_p、penalty、seed、top_k/min_p、思考模式、effort 或思考预算等任一控制时，整组退出性能档，避免只指定 top_p 却被隐含 greedy 覆盖。显式0和null不会按未传处理；仅 reasoning.summary、输出 schema、工具定义不触发退出。
+- 显式控制按 Flash 官方规则：thinking 时 temperature=1，忽略 presence/frequency penalty，top_p 缺省1、低于.95归一到.95；non-thinking 保留合法 temperature，缺省/null为1，top_p固定1。temperature范围0–2；Chat top_p须大于0，Responses/Messages可传0并按模式归一。非法类型/越界值在转发前拒绝。
+- effort 的 minimal→low、medium/xhigh→high、ultra→max。显式 thinking 模式优先；Messages adaptive按开启处理，budget_tokens和top_k按官方忽略。内部 Messages 用 adaptive 承载无预算的 thinking，避免原生 Anthropic enabled 强制预算校验。Dynamo Responses 的固定枚举没有max，Shim通过原生 template extension保留max等级，不降成high。
+- 官方没有明确覆盖的旧扩展仍保留线上语义，例如 Chat `reasoning_effort:null`关闭思考（显式 thinking 模式优先）。三协议的null边界分别验证，不能合并成一个通用规则。
+
+官方依据（2026-12-05核对）：[思考模式](https://api-docs.deepseek.com/guides/thinking_mode/)、[Chat采样](https://api-docs.deepseek.com/api/create-chat-completion/)、[Responses采样](https://api-docs.deepseek.com/api/create-response/)、[Messages兼容表](https://api-docs.deepseek.com/guides/anthropic_api/)。这次变更限定采样/思考控制，不宣称所有官方服务端工具能力均已实现。
+
+## 历史性能证据
 
 本次 DeepSeek 对照发现：压测源配置、客户端实际发送参数、Shim 规范化后的引擎参数是三个不同阶段。源配置相同不能直接作为“同配置性能回归”的依据。
 
@@ -18,7 +32,7 @@
 
 576次正式请求、192次预热全部成功。仅采样变化复现约2.21个百分点的接受率下降，与此前全量对照的2.10个百分点接近。小并发测试验证了一个原因，不能量化全量高并发的全部收入/吞吐损失；输出随机性、上限和请求分布不同，不能直接外推长度变化比例。
 
-[官方当前思考说明](https://api-docs.deepseek.com/guides/thinking_mode/)明确 temperature 在 thinking 模式不生效。本项目具体归一化数值沿用已验证的公开兼容策略。完整 top_p/模型版本等边界仍以既有兼容记录为准；此性能调查没有更改公开模型行为。
+当时的调查保留兼容策略、未更改公开模型行为。后续明确选择了本页“当前规则”的缺省性能档；不要把新规则反写成 Run003 当时的配置。
 
 ## 下一轮对照要求
 
@@ -26,7 +40,7 @@
 - 当前固定客户端对已 resolve 的“effort缺省”配置再次 resolve 可能触发 auto 探测；CLI只执行一次 resolve，源配置与有效配置分开保存。
 - 同机比较直连与 Shim 时使用相同有效采样、输入、缓存状态、输出上限、并发和时间窗口；工具与必要历史保留。
 - 区分 CPU、链路和引擎证据。此前1Gb/s测试入口在3072并发达到约972Mb/s，而平均转发CPU只约4.17核；继续加核不能消除网口上限。
-- 公开策略的质量与协议行为保持正确；旧 greedy 性能作为历史参考另列，不通过修改公开入口去追逐不可比数字。
+- 下一轮验证缺省性能档时，压测客户端实际请求须同时省略 temperature/top_p/effort。固定客户端源配置的 `reasoning_effort:null`只用于禁止auto探测，客户端resolve后会删除它；不能把它直接当HTTP字段发送。64条实际输入hash及有效采样必须重新捕获，与历史greedy基线核对后再清缓存压测。显式控制另做官方规则回归。
 
 ## 可靠性验收
 

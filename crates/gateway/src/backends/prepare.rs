@@ -87,6 +87,9 @@ pub async fn request(
                 api,
                 Some(binding.kimi_stream_include_usage),
             )?),
+            Family::DeepSeek if binding.profile == models::deepseek_controls::PROFILE => {
+                labels.push(models::deepseek_controls::apply(body, api)?.into());
+            }
             Family::DeepSeek => models::deepseek::apply(body, api),
             Family::Generic => (),
         }
@@ -127,6 +130,14 @@ pub async fn request(
         }
     }
     if dynamo {
+        if api == Api::Responses
+            && binding.profile == models::deepseek_controls::PROFILE
+            && body["reasoning"]["effort"] == "max"
+        {
+            // The pinned Responses enum lacks max, but its template extension
+            // accepts it. Model policy already set the exact canonical grade.
+            body["reasoning"].as_object_mut().unwrap().remove("effort");
+        }
         for key in ["nvext", "cache_salt"] {
             body.as_object_mut().unwrap().remove(key);
         }

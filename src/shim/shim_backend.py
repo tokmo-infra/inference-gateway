@@ -11,7 +11,7 @@ from typing import Literal
 
 from .shim_binding import BindingConfig, BoundRequest, _opaque_id, bind_request
 from .shim_diagnostics import diagnose_bad_request
-from . import kimi_policy
+from . import kimi_policy, deepseek_controls
 from .shim_media_adapter import IMAGE_OR_VIDEO, ShimMediaError, media_parts
 from .shim_protocol import ProtocolError, adapt_ds_sampling, adapt_responses
 from shim_media.media_formats import KIMI_PROCESS_SECONDS
@@ -147,6 +147,9 @@ async def prepare_backend_request(body, endpoint, policy, identity, client_heade
     if endpoint in _GENERATE:
         if bound.binding.model_id == kimi_policy.MODEL and policy.target != 'legacy':
             policy_rewrites = kimi_policy.apply(outbound, endpoint, policy.kimi_default_stream_usage)
+        elif (policy.target != 'legacy' and bound.binding.model_id in deepseek_controls.MODELS
+              and bound.binding.profile == deepseek_controls.PROFILE):
+            outbound, policy_rewrites = deepseek_controls.apply(outbound, endpoint)
         elif policy.target != 'legacy':
             outbound = adapt_ds_sampling(outbound, '/v1/' + endpoint)
 
@@ -164,6 +167,10 @@ async def prepare_backend_request(body, endpoint, policy, identity, client_heade
         outbound['store'] = False
 
     if dynamo:
+        if (endpoint == 'responses' and bound.binding.profile == deepseek_controls.PROFILE
+                and (outbound.get('reasoning') or {}).get('effort') == 'max'):
+            # Pinned Responses enum has no max; canonical template args do.
+            outbound['reasoning'].pop('effort')
         # Only registered gateway inputs go through the internal extension.
         outbound.pop('nvext', None)
         outbound.pop('cache_salt', None)

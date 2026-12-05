@@ -32,6 +32,13 @@ def mixed_models(dynamo_http, router_http, tmp_path, monkeypatch):
     key.write_bytes(b'synthetic-mixed-model-key-32bytes!')
     monkeypatch.setenv('SHIM_BINDING_TENANT', 'isolated-test-tenant')
     monkeypatch.setenv('SHIM_BINDING_KEY_FILE', str(key))
+    monkeypatch.setenv('SHIM_HISTORY_ENABLE', '1')
+    monkeypatch.setenv('SHIM_HISTORY_NODE', 'local')
+    monkeypatch.setenv('SHIM_HISTORY_IDENTITY', 'tenant-bearer')
+    monkeypatch.setenv('SHIM_HISTORY_DIR', str(tmp_path / 'history'))
+    monkeypatch.setenv('SHIM_HISTORY_CLUSTER_KEY_FILE', str(key))
+    monkeypatch.delenv('SHIM_HISTORY_PEER_URL', raising=False)
+    monkeypatch.delenv('SHIM_HISTORY_PEER_NODE', raising=False)
     monkeypatch.setenv('SHIM_MEDIA_SINGLE_TENANT', 'isolated-test-tenant')
     monkeypatch.setenv('SHIM_MEDIA_SCOPE_KEY_FILE', str(key))
     monkeypatch.setenv('SHIM_MEDIA_ENABLE', '0')
@@ -97,7 +104,7 @@ def test_mixed_aliases_dispatch_controls_and_cache_scope(mixed_models, path, str
                 wire = last_wire(mixed_models, model)
                 assert wire['model'] == model
                 assert wire['temperature'] == pytest.approx(.2 if model == DS else 1)
-                assert wire['top_p'] == pytest.approx(.1 if model == DS else .95)
+                assert wire['top_p'] == pytest.approx(1 if model == DS else .95)
                 if model == DS:
                     assert wire['chat_template_args']['enable_thinking'] is False
                     scope = wire['nvext']['cache_salt']
@@ -196,7 +203,12 @@ def test_history_and_count_capabilities_stay_model_specific(mixed_models):
             before = calls(mixed_models)
             invalid = await client.post('/v1/responses', json={**kimi_payload('responses'),
                 'previous_response_id': parent})
-            assert invalid.status == 400 and 'unsupported_parameter' in await invalid.text()
+            # An opaque Shim ID from another model is hidden as not found.
+            assert invalid.status == 404, await invalid.text()
+            assert calls(mixed_models) == before
+            unsupported = await client.post('/v1/responses', json={**kimi_payload('responses'),
+                'previous_response_id': 'resp_external_fixture'})
+            assert unsupported.status == 400 and 'unsupported_parameter' in await unsupported.text()
             assert calls(mixed_models) == before
             continued = await client.post('/v1/responses', json={**ds_payload('responses'),
                 'input': 'repeat it', 'previous_response_id': parent})

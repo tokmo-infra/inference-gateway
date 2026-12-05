@@ -17,6 +17,9 @@ from shim import shim
 import test_dynamo_http as ds
 import test_router_http as kimi
 import test_http_media as media_tests
+import test_deepseek_defaults as defaults
+import test_mixed_models_http as mixed
+from test_mixed_models_http import mixed_models  # noqa: F401; pytest fixture
 
 test_ds_usage = ds.test_public_usage_and_backend_binding
 test_ds_stop = ds.test_messages_reports_engine_matched_stop
@@ -39,6 +42,12 @@ test_kimi_terminals = kimi.test_router_missing_or_invalid_stream_terminal_fails_
 test_media_images = media_tests.test_inline_images_worker_and_native_wire
 test_media_video = media_tests.test_kimi_video_worker_http_and_native_bytes
 test_media_prefix_stability = media_tests.test_append_screenshots_keeps_history_identical_after_worker_restart
+test_ds_default_controls = defaults.test_effective_default_or_explicit
+test_ds_default_invalid = defaults.test_invalid_controls_never_reach_engine
+test_ds_ignored_budget = defaults.test_messages_ignores_budget_and_top_k
+test_ds_template_alias = defaults.test_template_alias_cannot_bypass_controls
+test_mixed_dispatch = mixed.test_mixed_aliases_dispatch_controls_and_cache_scope
+test_mixed_history = mixed.test_history_and_count_capabilities_stay_model_specific
 
 
 class RustClient:
@@ -99,6 +108,6 @@ def actual_rust(monkeypatch):
     if not os.getenv('RUST_SHIM_BINARY'):
         pytest.skip('set RUST_SHIM_BINARY to the compiled Rust gateway')
     monkeypatch.setattr(shim, 'create_app', lambda **kwargs: kwargs)
-    for module in (ds, kimi, media_tests):
+    for module in (ds, kimi, media_tests, defaults, mixed):
         monkeypatch.setattr(module, 'TestClient', RustClient)
         monkeypatch.setattr(module, 'TestServer', lambda app, **kwargs: app)

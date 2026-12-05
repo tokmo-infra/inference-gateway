@@ -10,8 +10,8 @@
     "deepseek-v4.1-flash-1017": {
       "target": "dynamo-contract",
       "namespace": "ds41-loopback",
-      "profile": "compat-v1",
-      "version": "1",
+      "profile": "performance-default-v1",
+      "version": "20261205",
       "endpoints": ["chat/completions", "responses", "messages"],
       "measured_usage": true,
       "responses_history": "shim",

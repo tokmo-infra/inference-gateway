@@ -2,9 +2,9 @@
 
 高并发、长上下文和大量 SSE 帧会占满单个 Python 事件循环。即使容器允许使用多核，单 worker 也可能来不及读取请求、建立上游连接和转发首个内容事件。引擎侧排队很短时，客户端 TTFT 仍可能持续上升。
 
-通用入口 `llm-shim` 支持 `SHIM_WORKERS`，对所有模型、Router/Dynamo 绑定及旧转发路径生效。默认值 1 保留原进程数；高并发部署应按实际 CPU 预算显式设置，例如 8 核容器设置 `SHIM_WORKERS=8`。不要把容器 CPU 配额误当作 worker 数。
+通用入口 `llm-shim` 支持 `SHIM_WORKERS`，对所有模型、Router/Dynamo 绑定及旧转发路径生效。默认值 1 保留原进程数；高并发部署应按实际 CPU 预算显式设置，例如 8 核容器设置 `SHIM_WORKERS=8`。不要把容器 CPU 配额误当作 worker 数。较大的专用 CPU 节点可以设置 24 或 32 个 worker，并匹配 CPU 配额；核对物理核、超线程和媒体进程预算，避免只增加 worker 而仍被较小的 cgroup 配额限制。
 
-每个 worker 独立创建事件循环、媒体客户端、上游连接池和 SQLite 连接，共用父进程创建的监听 socket。`SHIM_BACKLOG` 默认 4096。任一 worker 意外退出时，父进程停止剩余 worker 并返回非零，由容器或 systemd 重启完整服务组。正常 SIGTERM/SIGINT 先停止接纳并按 `SHIM_SHUTDOWN_SECONDS` 排空，超时后才结束剩余 worker。
+每个 worker 独立创建事件循环、媒体客户端、上游连接池和 SQLite 连接，Linux 多进程部署为每个 worker 创建独立 `SO_REUSEPORT` 监听 socket，由内核分散新连接，避免共享 accept 队列把请求集中到少数进程；其他平台保留共享监听。`SHIM_BACKLOG` 默认 4096。任一 worker 意外退出时，父进程停止剩余 worker 并返回非零，由容器或 systemd 重启完整服务组。正常 SIGTERM/SIGINT 先停止接纳并按 `SHIM_SHUTDOWN_SECONDS` 排空，超时后才结束剩余 worker。
 
 上游连接池在应用启动时创建、清理时关闭，覆盖 Chat、Responses、Messages 等转发。`SHIM_UPSTREAM_CONNECTION_LIMIT` 是每个 worker 的连接上限，默认 0 保持原先不限接纳数量的行为，避免 aiohttp 默认 100 条连接给长流引入隐藏队列。配置非零值时要把排队等待纳入 TTFT 预算。连接超时仍为 10 秒；各模型原有读超时、usage 和终态策略保持。共享池不保存 Cookie 或租户级默认凭据，鉴权与请求头仍按每条请求绑定。
 

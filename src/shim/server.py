@@ -1,10 +1,11 @@
-"""Shared-socket HTTP workers with graceful, supervised shutdown."""
+"""HTTP workers with balanced Linux listeners and supervised shutdown."""
 import asyncio
 import multiprocessing
 import os
 import signal
 import socket
 import ssl
+import sys
 import time
 
 from aiohttp import web
@@ -80,13 +81,15 @@ def _worker(public_socket, peer_socket):
             peer_socket.close()
 
 
-def _listen(host, port):
+def _listen(host, port, *, reuse_port=False):
     addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM,
                                   flags=socket.AI_PASSIVE)
     family, kind, proto, _, address = addresses[0]
     sock = socket.socket(family, kind, proto)
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if reuse_port:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
         sock.bind(address)
         sock.listen(int(os.environ.get("SHIM_BACKLOG", "4096")))
         sock.setblocking(False)
@@ -103,7 +106,7 @@ def main():
     validate_history(shim.rules())
     host = os.environ.get("SHIM_HOST", "127.0.0.1")
     peer_port = int(os.environ.get("SHIM_PEER_PORT", "0"))
-    public, peer = None, None
+    public_sockets, peer_sockets = [], []
     children = []
     stopping = False
 
@@ -112,18 +115,28 @@ def main():
         stopping = True
 
     try:
-        public = _listen(host, int(os.environ.get("SHIM_PORT", "8080")))
-        if peer_port:
-            peer = _listen(os.environ.get("SHIM_PEER_HOST", host), peer_port)
+        # Linux hashes connections across separate SO_REUSEPORT listeners. A
+        # shared accept queue can otherwise concentrate traffic on a few loops,
+        # even when many workers and CPU cores are available. Other platforms
+        # retain shared sockets because SO_REUSEPORT semantics differ there.
+        reuse_port = count > 1 and sys.platform.startswith("linux")
+        for _ in range(count if reuse_port else 1):
+            public_sockets.append(_listen(host, int(os.environ.get("SHIM_PORT", "8080")),
+                                          reuse_port=reuse_port))
+            if peer_port:
+                peer_sockets.append(_listen(os.environ.get("SHIM_PEER_HOST", host), peer_port,
+                                            reuse_port=reuse_port))
         if count == 1:
-            return _worker(public, peer)
+            return _worker(public_sockets[0], peer_sockets[0] if peer_sockets else None)
         for sig in (signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, stop)
         # Spawn avoids inheriting event loops, client pools or SQLite connections.
-        # All children accept from the same sockets; session routing stays based
-        # on the existing tenant/model-scoped HMAC, independent of worker identity.
+        # Session routing uses the tenant/model-scoped HMAC, independent of the
+        # listener or worker selected for this connection.
         ctx = multiprocessing.get_context("spawn")
-        for _ in range(count):
+        for index in range(count):
+            public = public_sockets[index if reuse_port else 0]
+            peer = peer_sockets[index if reuse_port else 0] if peer_sockets else None
             process = ctx.Process(target=_worker, args=(public, peer))
             process.start()
             children.append(process)
@@ -138,9 +151,8 @@ def main():
             # operate at reduced capacity after a worker startup/crash failure.
             raise SystemExit(1)
     finally:
-        for sock in (public, peer):
-            if sock is not None:
-                sock.close()
+        for sock in public_sockets + peer_sockets:
+            sock.close()
         for p in children:
             if p.is_alive():
                 p.terminate()

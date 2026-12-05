@@ -103,3 +103,37 @@ def test_multiworker_rejects_process_local_history(monkeypatch):
     monkeypatch.setenv('SHIM_WORKERS', '2')
     with pytest.raises(ValueError, match='shared Responses history'):
         validate_history({'backend_bindings': {'any-model': {'history_store': 'local'}}})
+
+
+@pytest.mark.skipif(not sys.platform.startswith('linux'), reason='Linux SO_REUSEPORT connection distribution')
+def test_linux_listeners_distribute_connections():
+    """A busy shared accept queue must not erase the benefit of more workers."""
+    from shim.server import _listen
+    import selectors
+
+    listeners = []
+    clients = []
+    try:
+        listeners.append(_listen('127.0.0.1', 0, reuse_port=True))
+        port = listeners[0].getsockname()[1]
+        listeners.extend(_listen('127.0.0.1', port, reuse_port=True) for _ in range(7))
+        clients = [socket.create_connection(('127.0.0.1', port), timeout=2) for _ in range(256)]
+        counts = {listener.fileno(): 0 for listener in listeners}
+        with selectors.DefaultSelector() as selector:
+            for listener in listeners:
+                selector.register(listener, selectors.EVENT_READ)
+            deadline = time.monotonic() + 5
+            while sum(counts.values()) < len(clients) and time.monotonic() < deadline:
+                for key, _ in selector.select(timeout=.1):
+                    try:
+                        while True:
+                            accepted, _ = key.fileobj.accept()
+                            accepted.close()
+                            counts[key.fd] += 1
+                    except BlockingIOError:
+                        pass
+        assert sum(counts.values()) == 256
+        assert all(value > 0 for value in counts.values()), counts
+    finally:
+        for sock in clients + listeners:
+            sock.close()

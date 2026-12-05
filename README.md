@@ -17,7 +17,7 @@
     python -m pip install -e '.[media,test]'
     python -m pytest -q
 
-本仓只维护 Shim：协议转换、模型兼容策略、会话历史和媒体 Worker。Router、Dynamo 源码分别在 `inference-engine` 的 `router/`、`dynamo/`，镜像构建输入在 `images/`；模型运行参数在 `model-runtime-config`。生产目录中的实际参数、节点、启动命令按模型归档到 `model-runtime-config/models/`，A1/A2 共用部署配置在其 `shared/shim/`。完整验收与历史回执留在本机生产目录，不向 `inference-tests` 或 `prod-config` 推送。仓库不保存凭据、客户原始请求或编解码二进制。生产 HTTP 入口已接入新 Shim；原 TLS/认证/账本入口保留。
+本仓只维护 Shim：协议转换、模型兼容策略、会话历史和媒体 Worker。Router、Dynamo 源码分别在 `inference-engine` 的 `router/`、`dynamo/`，镜像构建输入在 `images/`；模型运行参数在 `model-runtime-config`。生产目录中的实际参数、节点、启动命令按模型归档到 `model-runtime-config/models/`，A1/A2 共用部署配置在其 `shared/shim/`。完整验收与历史回执留在本机生产目录，不向 `inference-tests` 推送；实际部署基线另经 `prod-config` PR 交 `wynn-approve` 审批。仓库不保存凭据、客户原始请求或编解码二进制。生产 HTTP 入口已接入新 Shim；原 TLS/认证/账本入口保留。
 
 新后端通过显式 `backend_bindings` 接入实际 HTTP 入口，示例见 [本机联调配置](configs/backend-bindings.loopback.json)。此路径只用于已由入口隔离的固定租户，Dynamo / Router 的 Responses 可显式接入持久化 Shim 历史，跨节点续轮由 ID 指定的 shard 处理；`local` 仍只用于单个固定 owner 的本机联调。配置条件、真实 HTTP 回归命令及待验收范围见 [后端对接](docs/backend-contract.md) 和 [2026-12-04 联调记录](docs/backend-integration-20261204.md)。
 
@@ -29,4 +29,4 @@ DeepSeek 内联静态图片先经过媒体 Worker，压缩后再验证模型输�
 
 部署该策略须同时更新 Rust Shim 和 Python Worker，并保持 `SHIM_REQUEST_MEMORY_MIB` 至少为默认的 4096。HTTP JSON 解析按请求字节的 8 倍预留内存；512 MiB 的备用节点配置会在 48 MiB 图片经 base64 编码后提前返回 429。总 HTTP 请求体仍受独立的 256 MiB 上限和并发内存预算约束。回归入口为 `tests/test_deepseek_large_images.py`；设置 `RUST_SHIM_BINARY` 才会执行真实 Rust HTTP 与全新 Worker 的历史重放检查。
 
-内网正式主线为 `main`，本次固定版本为 `prod-20261206`。后续发布用 `prod-YYYYMMDD`，同日追加发布用 `-r2` 等后缀，不移动已有标签。GitHub 开发入口仍为 `tokmo-infra/inference-gateway:main`。本次内网合并保留原内网目录历史和 GitHub 完整 Shim 历史，代码来自已上线的 `72c0214`，只有本 README 和来源清单为归档补充；源码提交和内网发布提交分别记录在 `sources.lock.json` 与生产交付清单。
+内网正式主线为 `main`，本次固定版本为 `prod-20261206-r2`。后续发布用 `prod-YYYYMMDD`，同日追加发布用 `-r2` 等后缀，不移动已有标签。GitHub 开发入口仍为 `tokmo-infra/inference-gateway:main`。本次内网合并保留原内网目录历史和 GitHub 完整 Shim 历史，Rust 代码同步同事已上线的 GLM none→low 修复 `db90ce4`（修改提交 `07c8b48`），媒体 Worker 仍用 `72c0214`，只有本 README 和来源清单为归档补充；源码提交和内网发布提交分别记录在 `sources.lock.json` 与生产交付清单。

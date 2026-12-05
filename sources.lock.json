@@ -1,15 +1,34 @@
 {
   "schema_version": 1,
-  "release": "prod-20261206",
+  "release": "prod-20261206-r2",
   "component": "shim",
   "repository": "https://github.com/tokmo-infra/inference-gateway.git",
   "branch": "main",
-  "commit": "72c0214c051c3ea490eecd027c20c8b186936ddc",
-  "tree": "6afcc7b2ab57840a1bea61dd5a872bf8104df841",
+  "commit": "db90ce46c22702d921f9080890daefc1af61b4e4",
+  "tree": "16c95b6e0c295a5c4399d34584cb9f4c17e20f77",
   "history_preserved": true,
   "archive_only_changes": [
     "README.md",
     "sources.lock.json"
   ],
-  "production_binary_sha256": "b7f6c6b5f4195a14b5f87203a1b52951d581f1094265c954b18d1d38b14fdaf7"
+  "production_binary_sha256": "687fa766cb03bcb51ec6702531559431a780b7c2dd422528d01d1e5cd14e9df2",
+  "runtime_components": {
+    "rust_gateway": {
+      "source_commit": "db90ce46c22702d921f9080890daefc1af61b4e4",
+      "change_commit": "07c8b48bbd6b971e14730366f76a8770531cb248",
+      "source_attribution": "User confirmed colleague GLM none-to-low deployment; GitHub main includes that change. Running binary hash independently verified on A1/A2.",
+      "binary_sha256": "687fa766cb03bcb51ec6702531559431a780b7c2dd422528d01d1e5cd14e9df2"
+    },
+    "python_media_worker": {
+      "source_commit": "72c0214c051c3ea490eecd027c20c8b186936ddc",
+      "release_path": "/opt/shim-ds41-run003/releases/all-models-72c0214/source/src",
+      "unchanged": true
+    }
+  },
+  "verification": {
+    "local_glm_integration_tests": 7,
+    "failed": 0,
+    "a1_a2_running_binary_hashes_equal": true,
+    "deployment_performed_by_this_sync": false
+  }
 }

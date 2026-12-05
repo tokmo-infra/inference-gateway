@@ -34,8 +34,7 @@ async def gateway(tmp_path, monkeypatch, handler=None):
 
 @pytest.mark.parametrize('endpoint', ('chat/completions', 'responses', 'messages'))
 @pytest.mark.parametrize('field,value', (
-    ('temperature', .2), ('temperature', None), ('temperature', True),
-    ('top_p', .1), ('top_p', '0.95'), ('thinking', {'type': 'disabled'}),
+    ('thinking', {'type': 'disabled'}),
     ('chat_template_kwargs', {'thinking_effort': 'medium'}),
     ('chat_template_kwargs', {'enable_thinking': 0}),
     ('chat_template_kwargs', {'thinking': 'false'}),
@@ -51,6 +50,31 @@ def test_official_invalid_controls_never_dispatch(tmp_path, monkeypatch, endpoin
             assert reply.status == 200, await reply.text()
             await reply.read()
             assert len(calls) == 1
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('endpoint', ('chat/completions', 'responses', 'messages'))
+@pytest.mark.parametrize('value', (.2, None, True, 'legacy', {'legacy': True}))
+def test_fixed_sampling_compatibility_reaches_backend(tmp_path, monkeypatch, endpoint, value):
+    async def run():
+        fixed = {'temperature': 1.0, 'top_p': .95}
+        if endpoint != 'messages':
+            fixed.update(frequency_penalty=0, presence_penalty=0)
+        if endpoint == 'chat/completions':
+            fixed['n'] = 1
+        async with gateway(tmp_path, monkeypatch) as (client, calls):
+            body = {**payload(endpoint), **dict.fromkeys(fixed, value)}
+            reply = await client.post('/v1/' + endpoint, json=body)
+            assert reply.status == 200, await reply.text()
+            await reply.read()
+            assert {key: calls[-1][1][key] for key in fixed} == fixed
+            omitted = payload(endpoint)
+            for key in fixed:
+                omitted.pop(key, None)
+            reply = await client.post('/v1/' + endpoint, json=omitted)
+            assert reply.status == 200, await reply.text()
+            await reply.read()
+            assert not fixed.keys() & calls[-1][1].keys()
     asyncio.run(run())
 
 

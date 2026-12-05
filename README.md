@@ -1,3 +1,5 @@
+> 2026-12-06 fixed sampling hotfix: A1/A2 run source `7b0a460`, binary SHA256 `9bbd2317c0d85e4c5d8b3078cac5655f12bd676602c5a10d348b4025dbce97b0`. Explicit K31 temperature/top_p/penalties/n are normalized; omitted values remain absent. See `docs/k31-alignment-20261204.md` and `sources.lock.json`.
+
 # inference-gateway · 推理网关
 
 两台 CPU 节点内网 Shim 的替换项目。Rust 核心处理 HTTP 转发、Chat / Responses / Messages、工具、用量、会话历史和 Router / Dynamo 绑定；独立 Python Worker 处理媒体编解码。生产仍按原发布流程逐台切换。

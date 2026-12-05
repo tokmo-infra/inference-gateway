@@ -1,23 +1,24 @@
 {
   "schema_version": 1,
-  "release": "prod-20261206-r2",
+  "release": "prod-20261206-r3-fixed-sampling",
   "component": "shim",
   "repository": "https://github.com/tokmo-infra/inference-gateway.git",
   "branch": "main",
-  "commit": "db90ce46c22702d921f9080890daefc1af61b4e4",
-  "tree": "16c95b6e0c295a5c4399d34584cb9f4c17e20f77",
+  "commit": "7b0a4601b0189b0af0c42cb07959ba64eeb8da6a",
+  "tree": "43d89077ccc055a36011d627c38ce4054a56ea1d",
   "history_preserved": true,
   "archive_only_changes": [
     "README.md",
     "sources.lock.json"
   ],
-  "production_binary_sha256": "687fa766cb03bcb51ec6702531559431a780b7c2dd422528d01d1e5cd14e9df2",
+  "production_binary_sha256": "9bbd2317c0d85e4c5d8b3078cac5655f12bd676602c5a10d348b4025dbce97b0",
   "runtime_components": {
     "rust_gateway": {
-      "source_commit": "db90ce46c22702d921f9080890daefc1af61b4e4",
-      "change_commit": "07c8b48bbd6b971e14730366f76a8770531cb248",
-      "source_attribution": "User confirmed colleague GLM none-to-low deployment; GitHub main includes that change. Running binary hash independently verified on A1/A2.",
-      "binary_sha256": "687fa766cb03bcb51ec6702531559431a780b7c2dd422528d01d1e5cd14e9df2"
+      "source_commit": "7b0a4601b0189b0af0c42cb07959ba64eeb8da6a",
+      "change_commit": "7b0a4601b0189b0af0c42cb07959ba64eeb8da6a",
+      "source_attribution": "Built from db90ce4 plus the exact fixed-sampling patch committed as 7b0a4601b0189b0af0c42cb07959ba64eeb8da6a; staged and verified on A1/A2 after routing away and five consecutive idle checks.",
+      "binary_sha256": "9bbd2317c0d85e4c5d8b3078cac5655f12bd676602c5a10d348b4025dbce97b0",
+      "build_revision": "k31-fixed-sampling-f09f03d7dca63262"
     },
     "python_media_worker": {
       "source_commit": "72c0214c051c3ea490eecd027c20c8b186936ddc",
@@ -29,6 +30,10 @@
     "local_glm_integration_tests": 7,
     "failed": 0,
     "a1_a2_running_binary_hashes_equal": true,
-    "deployment_performed_by_this_sync": false
+    "deployment_performed_by_this_sync": true,
+    "fixed_sampling_python_tests": 42,
+    "rust_tests": 19,
+    "policy_conformance_cases": 20486,
+    "live_acceptance_cases": 68
   }
 }

@@ -29,4 +29,4 @@ DeepSeek 内联静态图片先经过媒体 Worker，压缩后再验证模型输�
 
 部署该策略须同时更新 Rust Shim 和 Python Worker，并保持 `SHIM_REQUEST_MEMORY_MIB` 至少为默认的 4096。HTTP JSON 解析按请求字节的 8 倍预留内存；512 MiB 的备用节点配置会在 48 MiB 图片经 base64 编码后提前返回 429。总 HTTP 请求体仍受独立的 256 MiB 上限和并发内存预算约束。回归入口为 `tests/test_deepseek_large_images.py`；设置 `RUST_SHIM_BINARY` 才会执行真实 Rust HTTP 与全新 Worker 的历史重放检查。
 
-内网正式主线为 `main`，本次固定版本为 `prod-20261205-r2`。后续发布用 `prod-YYYYMMDD`，同日追加发布用 `-r2` 等后缀，不移动已有标签。GitHub 开发入口仍为 `tokmo-infra/inference-gateway:main`。本次内网合并保留原内网目录历史和 GitHub 完整 Shim 历史，代码来自已上线的 `72c0214`，只有本 README 和来源清单为归档补充；源码提交和内网发布提交分别记录在 `sources.lock.json` 与生产交付清单。
+内网正式主线为 `main`，本次固定版本为 `prod-20261206`。后续发布用 `prod-YYYYMMDD`，同日追加发布用 `-r2` 等后缀，不移动已有标签。GitHub 开发入口仍为 `tokmo-infra/inference-gateway:main`。本次内网合并保留原内网目录历史和 GitHub 完整 Shim 历史，代码来自已上线的 `72c0214`，只有本 README 和来源清单为归档补充；源码提交和内网发布提交分别记录在 `sources.lock.json` 与生产交付清单。

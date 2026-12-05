@@ -1,5 +1,5 @@
 //! Flash sampling policy. A wholly unspecified control group uses the measured
-//! greedy preset; explicit controls use official Flash semantics. Kept separate
+//! low-temperature preset; explicit controls use official Flash semantics. Kept separate
 //! from the frozen compat-v1 policy so rollout is an explicit binding change.
 use crate::{error::ApiError, protocol::Api};
 use serde_json::{Map, Value, json};
@@ -164,7 +164,7 @@ pub fn apply(body: &mut Value, api: Api) -> Result<&'static str, ApiError> {
         .iter()
         .any(|k| kwargs.contains_key(*k));
     if !explicit {
-        obj.insert("temperature".into(), json!(0.));
+        obj.insert("temperature".into(), json!(0.1));
         obj.insert("top_p".into(), json!(1.));
         return Ok("deepseek-performance-default");
     }

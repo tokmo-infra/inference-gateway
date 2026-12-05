@@ -12,7 +12,8 @@ def controls(path, variant):
     effort_key = 'reasoning' if path == 'responses' else 'output_config'
     off = {'reasoning': {'effort': 'none'}} if path == 'responses' else {'thinking': {'type': 'disabled'}}
     cases = {
-        'omitted': ({}, 0, 1),
+        'omitted': ({}, .1, 1),
+        'low_temperature': ({'temperature': .1}, 1, 1),
         'zero': ({'temperature': 0}, 1, 1),
         'null': ({'temperature': None}, 1, 1),
         'top_p_only': ({'top_p': .3}, 1, .95),
@@ -28,7 +29,7 @@ def controls(path, variant):
 
 
 @pytest.mark.parametrize('path', PATHS)
-@pytest.mark.parametrize('variant', ('omitted', 'zero', 'null', 'top_p_only', 'top_p_high', 'off_zero', 'off_high', 'ignored_penalties', 'effort_alias', 'effort_null', 'top_p_zero'))
+@pytest.mark.parametrize('variant', ('omitted', 'low_temperature', 'zero', 'null', 'top_p_only', 'top_p_high', 'off_zero', 'off_high', 'ignored_penalties', 'effort_alias', 'effort_null', 'top_p_zero'))
 def test_effective_default_or_explicit(dynamo_http, tmp_path, monkeypatch, path, variant):
     configure(tmp_path, monkeypatch, dynamo_http, profile=deepseek_controls.PROFILE)
     (dynamo_http['root'] / 'case.json').write_text('{}')
@@ -100,7 +101,7 @@ def test_format_and_tools_do_not_opt_out_of_defaults(path):
         body['output_config'] = {'format': {'type':'json_schema', 'schema':{'type':'object'}}}
     body['model'] = 'deepseek-v4.1-flash-1017'
     seen, labels = deepseek_controls.apply(body, path)
-    assert seen['temperature'] == 0 and seen['top_p'] == 1
+    assert seen['temperature'] == .1 and seen['top_p'] == 1
     assert seen['tools'] == body['tools']
     assert labels == ['deepseek-performance-default']
 

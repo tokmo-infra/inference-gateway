@@ -12,7 +12,7 @@
 [本机示例](../configs/backend-bindings.loopback.json) 只含 loopback 地址。示例没有隐式 highspeed→pro 别名；测试在隔离 fixture 中显式配置该别名。生产映射由 prod-config 确认后配置，不能靠 `default_route` 猜测。
 
 - `backend_bindings` 按后端注册模型名配置 `target`、`namespace`、`profile`、`version`、`endpoints` 和 owner。每个 binding 必须有非空的显式 `model_routes`。模型列表包含已配置路由及其别名；新配置中未知模型返回 404，避免误入默认模型。
-- DeepSeek Flash 新部署使用 `performance-default-v1`：控制参数缺省时用已测greedy性能档，显式指定时按官方Flash采样规则；K31仍用`official-first-v1`。完整字段边界、兼容回退和实际引擎验证见[参数规则与性能证据](performance-controls-20261205.md)。更改profile属于显式灰度配置，不随二进制发布自动切换现有`compat-v1`路由。
+- DeepSeek Flash 新部署使用 `performance-default-v1`：控制参数缺省时采用 temperature=.1、top_p=1 的候选性能档，显式指定时按官方Flash采样规则；K31仍用`official-first-v1`。完整字段边界、兼容回退和实际引擎验证见[参数规则与性能证据](performance-controls-20261205.md)。更改profile属于显式灰度配置，不随二进制发布自动切换现有`compat-v1`路由。
 - 本实现以进程环境 `SHIM_BINDING_TENANT` 表示**入口已隔离的固定租户**，`SHIM_BINDING_KEY_FILE` 指向 32–4096 字节密钥文件。多租户公开入口的认证上下文注入尚未接入；不能把整个共享入口标成一个租户。公网 TLS、鉴权、客户限流仍由现有入口负责。
 - 客户 `Authorization`、`x-api-key`、租户/请求/会话与 Dynamo 内部头不会原样送入新后端。需要上游认证时，用 binding 的 `upstream_api_key_env` 指定服务凭证环境变量。客户 `nvext`、`cache_salt` 不能覆盖受信策略。Dynamo 收到 HMAC 命名空间；Router 收到受信 `cache_salt`，客户显式 salt 作为租户内子分区参与 HMAC，不能覆盖租户范围。
 - Dynamo binding 可显式配置 `session_affinity_header: "X-Session-ID"`，也支持选择 `Thread-ID` 或 `X-Claude-Code-Session-ID`。缺省关闭。Shim 校验唯一、非空、最多 1024 UTF-8 字节的头值，将其与可信租户及模型 namespace 经 HMAC 派生为 `X-Dynamo-Session-ID`；原始值不传后端。同会话跨轮、跨 Shim 节点保持稳定（须共用绑定密钥/配置），不同租户或 namespace 隔离。该值只表示租户内路由偏好，不授权读取历史、不改变缓存作用域，也不从 request ID 或 previous_response_id 推导。客户的 `X-Dynamo-*` 始终剥离；重复/下划线歧义头返回 400。Router binding 暂不支持此配置，其历史仍要求固定 Router/原有鉴权作用域。

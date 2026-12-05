@@ -88,7 +88,7 @@ def apply(body, endpoint):
     explicit = any(k in body for k in CONTROLS) or 'effort' in config or any(
         k in kwargs for k in ('thinking', 'enable_thinking', 'reasoning_effort', 'thinking_mode'))
     if not explicit:
-        result.update(temperature=0.0, top_p=1.0)
+        result.update(temperature=0.1, top_p=1.0)
         return result, ['deepseek-performance-default']
     if grade == 'none':
         grade = 'high'

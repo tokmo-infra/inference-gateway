@@ -81,7 +81,10 @@ pub fn apply(body: &mut Value, api: Api) -> Result<Vec<String>, ApiError> {
     } else {
         &mut *obj
     };
+    let legacy_none = map.get(key).and_then(Value::as_str) == Some("none");
     let effort = match map.get(key) {
+        // Older clients send `none`. GLM 5.3 always thinks; use its lowest native effort.
+        Some(_) if legacy_none => "low".into(),
         Some(value) => valid_effort(
             value,
             &parent.map_or_else(|| key.to_owned(), |p| format!("{p}.{key}")),
@@ -130,7 +133,11 @@ pub fn apply(body: &mut Value, api: Api) -> Result<Vec<String>, ApiError> {
             }
         }
     }
-    Ok(vec!["glm:official-first".into()])
+    let mut labels = vec!["glm:official-first".into()];
+    if legacy_none {
+        labels.push("glm:effort:none->low".into());
+    }
+    Ok(labels)
 }
 
 fn valid_effort(value: &Value, name: &str) -> Result<String, ApiError> {

@@ -17,6 +17,10 @@
 - Dynamo binding 可显式配置 `session_affinity_header: "X-Session-ID"`，也支持选择 `Thread-ID` 或 `X-Claude-Code-Session-ID`。缺省关闭。Shim 校验唯一、非空、最多 1024 UTF-8 字节的头值，将其与可信租户及模型 namespace 经 HMAC 派生为 `X-Dynamo-Session-ID`；原始值不传后端。同会话跨轮、跨 Shim 节点保持稳定（须共用绑定密钥/配置），不同租户或 namespace 隔离。该值只表示租户内路由偏好，不授权读取历史、不改变缓存作用域，也不从 request ID 或 previous_response_id 推导。客户的 `X-Dynamo-*` 始终剥离；重复/下划线歧义头返回 400。Router binding 暂不支持此配置，其历史仍要求固定 Router/原有鉴权作用域。
 - `timeout_seconds` 缺省或 null 时不增加整体请求期限，与现役 Shim 一致；需要期限时显式配置正数秒，覆盖媒体处理和后端调用。K31 按官方增加 900 秒首响应/上游读取超时；持续有数据的 SSE 不按总时长截断。连接超时仍为 10 秒。客户端断开取消转发任务并关闭上游；取消和超时均不在生成开始后重试。
 
+Rust 共用 HTTP 客户端在 Linux 显式关闭 reqwest 0.12.28 默认设置的 30 秒 `TCP_USER_TIMEOUT`，保留 TCP keepalive。该内核选项会覆盖 keepalive 重试次数，并不等于模型读取期限；隔离测试中，短暂丢失 keepalive ACK 可在约 45 秒触发流中断，而相同连接在恢复后本可完成。此策略同时适用于各模型与 Router/Dynamo，不改变上述显式模型期限，也不对已输出内容的请求自动重试。
+
+传输失败日志记录内部 request ID、`upstream_send` / `upstream_read` 阶段、reqwest 错误类别，以及可取得的底层 I/O kind 和 errno。不要打印整个错误对象：其文本可能包含 URL、查询参数或上游内容。公开 JSON/SSE 错误保持原有中性格式；历史只有 504 的日志不能反推具体丢包原因。
+
 ## Dynamo 公开协议投影
 
 必须启用后端 Messages 入口和 frontend nvext，并设置 binding 的 `measured_usage=true`。Shim 固定传 `nvext.require_measured_usage=true`。计数来自后端，未知值不补零；已知零保留，输入/输出/缓存读不一致或缺失不能成功结束。

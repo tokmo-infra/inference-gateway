@@ -26,6 +26,34 @@ def binding(target='router-contract', namespace='one', **values):
         responses_history='shim' if target=='dynamo-contract' else 'stateless',
         measured_usage=target=='dynamo-contract', **values)
 
+def test_stream_transport_failure_logs_categories_without_payload(rust_environment, monkeypatch):
+    async def backend(request):
+        await request.read()
+        response=web.StreamResponse(headers={'content-type':'text/event-stream'})
+        await response.prepare(request)
+        await response.write(b'data: {"choices":[{"index":0,"delta":{"content":"first"},"finish_reason":null}]}\n\n')
+        await asyncio.sleep(.05)
+        request.transport.abort()
+        return response
+    async def run():
+        app=web.Application();app.router.add_post('/v1/chat/completions',backend)
+        async with TestServer(app) as upstream:
+            rules={'model_routes':{'model':str(upstream.make_url('/')).rstrip('/')},'backend_bindings':{'model':binding()}}
+            monkeypatch.setattr(shim,'rules',lambda:rules)
+            async with RustClient({}) as client:
+                response=await client.post('/v1/chat/completions?secret=private-query',json={
+                    'model':'model','messages':[{'role':'user','content':'private-prompt'}],'stream':True},
+                    headers={'Authorization':'Bearer private-client-key'})
+                data=await response.text()
+                assert response.status==200 and 'first' in data and '"error"' in data
+                assert '[DONE]' not in data
+                await asyncio.sleep(.05)
+                client.log.flush();client.log.seek(0);log=client.log.read()
+                assert '[shim transport]' in log and 'stage=upstream_read' in log
+                assert 'request_id='+response.headers['x-request-id'] in log
+                assert all(secret not in log+data for secret in ('private-query','private-prompt','private-client-key'))
+    asyncio.run(run())
+
 def test_shared_pool_scopes_and_hot_reload(rust_environment, monkeypatch):
     seen=[]
     async def backend(request):

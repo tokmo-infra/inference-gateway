@@ -57,12 +57,89 @@ fn client(connect_seconds: u64) -> Result<reqwest::Client, Error> {
         .pool_max_idle_per_host(512)
         .tcp_nodelay(true)
         .tcp_keepalive(Duration::from_secs(30));
+    // reqwest 0.12.28 otherwise installs a hidden 30s TCP_USER_TIMEOUT.
+    // It overrides keepalive retries and can abort a recoverable SSE stream.
+    // Keep connection liveness checks; model read/total deadlines live in transport.
+    #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+    {
+        builder = builder.tcp_user_timeout(None);
+    }
     if let Ok(path) = std::env::var("SSL_CERT_FILE") {
         for cert in reqwest::Certificate::from_pem_bundle(&std::fs::read(path)?)? {
             builder = builder.add_root_certificate(cert);
         }
     }
     Ok(builder.build()?)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod client_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn upstream_socket_keeps_liveness_without_hidden_user_timeout() {
+        rustls::crypto::ring::default_provider()
+            .install_default()
+            .ok();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let client = client(10).unwrap();
+        let request = tokio::spawn(async move {
+            client
+                .get(format!("http://127.0.0.1:{port}/"))
+                .send()
+                .await
+                .unwrap()
+        });
+        let (mut upstream, _) = listener.accept().await.unwrap();
+        let mut bytes = [0; 4096];
+        assert!(upstream.read(&mut bytes).await.unwrap() > 0);
+        let mut checked = false;
+        for entry in std::fs::read_dir("/proc/self/fd").unwrap().flatten() {
+            let Ok(fd) = entry.file_name().to_string_lossy().parse::<i32>() else {
+                continue;
+            };
+            // Inspect our own connected socket without taking ownership of it.
+            unsafe {
+                let mut peer: libc::sockaddr_in = std::mem::zeroed();
+                let mut size = std::mem::size_of_val(&peer) as libc::socklen_t;
+                if libc::getpeername(fd, (&mut peer as *mut libc::sockaddr_in).cast(), &mut size)
+                    != 0
+                    || peer.sin_family != libc::AF_INET as u16
+                    || u16::from_be(peer.sin_port) != port
+                {
+                    continue;
+                }
+                for (level, option, expected) in [
+                    (libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT, 0),
+                    (libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1),
+                ] {
+                    let mut value: libc::c_int = -1;
+                    let mut size = std::mem::size_of_val(&value) as libc::socklen_t;
+                    assert_eq!(
+                        libc::getsockopt(
+                            fd,
+                            level,
+                            option,
+                            (&mut value as *mut libc::c_int).cast(),
+                            &mut size
+                        ),
+                        0
+                    );
+                    assert_eq!(value, expected);
+                }
+                checked = true;
+                break;
+            }
+        }
+        assert!(checked, "actual upstream socket must be inspected");
+        upstream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+            .await
+            .unwrap();
+        assert_eq!(request.await.unwrap().text().await.unwrap(), "OK");
+    }
 }
 fn main() -> Result<(), Error> {
     if std::env::args().nth(1).as_deref() == Some("--version") {

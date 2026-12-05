@@ -62,11 +62,73 @@ fn timeout() -> ApiError {
         param: None,
     }
 }
-fn transport(e: reqwest::Error) -> ApiError {
+fn io_metadata(
+    error: &(dyn std::error::Error + 'static),
+) -> Option<(std::io::ErrorKind, Option<i32>)> {
+    let mut source = Some(error);
+    for _ in 0..16 {
+        let current = source?;
+        if let Some(io) = current.downcast_ref::<std::io::Error>() {
+            return Some((io.kind(), io.raw_os_error()));
+        }
+        source = current.source();
+    }
+    None
+}
+fn transport(e: reqwest::Error, request_id: &str, stage: &'static str) -> ApiError {
+    let io = io_metadata(&e);
+    // Log bounded categories only: error Display/Debug can expose URLs,
+    // credentials or upstream response text. Public errors remain neutral.
+    eprintln!(
+        "[shim transport] request_id={} stage={} timeout={} connect={} body={} decode={} io_kind={:?} io_errno={:?}",
+        request_id,
+        stage,
+        e.is_timeout(),
+        e.is_connect(),
+        e.is_body(),
+        e.is_decode(),
+        io.map(|v| v.0),
+        io.and_then(|v| v.1)
+    );
     if e.is_timeout() {
         timeout()
     } else {
         ApiError::backend()
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::io_metadata;
+
+    #[derive(Debug)]
+    struct Wrapped(std::io::Error);
+    impl std::fmt::Display for Wrapped {
+        fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            panic!("diagnostics must not format arbitrary error messages")
+        }
+    }
+    impl std::error::Error for Wrapped {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    #[test]
+    fn captures_nested_io_kind_and_errno_without_formatting_messages() {
+        let error = Wrapped(std::io::Error::from_raw_os_error(libc::ETIMEDOUT));
+        assert_eq!(
+            io_metadata(&error),
+            Some((std::io::ErrorKind::TimedOut, Some(libc::ETIMEDOUT)))
+        );
+        let error = Wrapped(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "private upstream text",
+        ));
+        assert_eq!(
+            io_metadata(&error),
+            Some((std::io::ErrorKind::ConnectionReset, None))
+        );
     }
 }
 fn clean(s: &str) -> String {
@@ -531,7 +593,7 @@ async fn process_inner(
             .body(payload)
             .send()
             .await
-            .map_err(transport)
+            .map_err(|e| transport(e, &obs.id, "upstream_send"))
     })
     .await?;
     drop(reservation);
@@ -568,6 +630,7 @@ async fn process_inner(
     if !status.is_success() {
         let raw = read_response(
             &mut upstream,
+            &obs.id,
             65536,
             deadline.or(Some(Instant::now() + Duration::from_secs(10))),
             idle,
@@ -622,6 +685,7 @@ async fn process_inner(
     let mut reservation = app.stream_budget.reservation();
     let raw = read_response(
         &mut upstream,
+        &obs.id,
         64 * 1024 * 1024,
         deadline,
         idle,
@@ -671,13 +735,14 @@ async fn process_inner(
 }
 async fn read_response(
     up: &mut reqwest::Response,
+    request_id: &str,
     limit: usize,
     deadline: Option<Instant>,
     idle: Option<Duration>,
     mut reservation: Option<&mut Reservation>,
 ) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    while let Some(chunk) = next_chunk(up, deadline, idle).await? {
+    while let Some(chunk) = next_chunk(up, request_id, deadline, idle).await? {
         if out.len() + chunk.len() > limit {
             if limit == 65536 {
                 out.extend_from_slice(&chunk[..limit - out.len()]);
@@ -695,6 +760,7 @@ async fn read_response(
 }
 async fn next_chunk(
     up: &mut reqwest::Response,
+    request_id: &str,
     deadline: Option<Instant>,
     idle: Option<Duration>,
 ) -> Result<Option<Bytes>> {
@@ -703,7 +769,12 @@ async fn next_chunk(
         (None, Some(idle)) => Some(Instant::now() + idle),
         (d, _) => d,
     };
-    wait(end, async { up.chunk().await.map_err(transport) }).await
+    wait(end, async {
+        up.chunk()
+            .await
+            .map_err(|e| transport(e, request_id, "upstream_read"))
+    })
+    .await
 }
 fn stream_response(
     mut response: Response,
@@ -719,7 +790,7 @@ fn stream_response(
     let stream = async_stream::stream! {
         let mut first_byte=false;let mut content=false;let mut failure=None;
         loop {
-            let chunk=match next_chunk(&mut state.upstream,state.deadline,state.idle).await {Ok(v)=>v,Err(e)=>{failure=Some(e);break}};
+            let chunk=match next_chunk(&mut state.upstream,&obs.id,state.deadline,state.idle).await {Ok(v)=>v,Err(e)=>{failure=Some(e);break}};
             let final_chunk=chunk.is_none();let chunk=chunk.unwrap_or_default();
             if !first_byte&&!chunk.is_empty(){first_byte=true;obs.stats.observe(4,obs.start.elapsed());}
             let process=(||->Result<Vec<u8>>{

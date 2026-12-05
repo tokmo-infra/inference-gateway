@@ -685,7 +685,14 @@ impl Turn {
         Ok(())
     }
     pub async fn persist(&self, response: &Value) -> Result<()> {
-        if self.store && response["status"] == "completed" {
+        // A token-budget terminal response is a valid history turn. It is
+        // distinct from a failed/cancelled/truncated transport stream.
+        if self.store
+            && matches!(
+                response["status"].as_str(),
+                Some("completed" | "incomplete")
+            )
+        {
             let output = response
                 .get("output")
                 .filter(|v| v.is_array())

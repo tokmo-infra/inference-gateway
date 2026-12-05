@@ -40,15 +40,15 @@ impl Events {
                 event["response_id"] = json!(self.turn.id);
             }
             let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
-            if kind == "response.completed" {
+            if matches!(kind, "response.completed" | "response.incomplete") {
                 if self.completed.is_some()
                     || self.failed
-                    || event["response"]["status"] != "completed"
+                    || event["response"]["status"] != kind.trim_start_matches("response.")
                 {
                     return Err(unavailable());
                 }
                 self.completed = Some(event["response"].clone());
-            } else if matches!(kind, "error" | "response.failed" | "response.incomplete") {
+            } else if matches!(kind, "error" | "response.failed") {
                 if self.completed.is_some() {
                     return Err(unavailable());
                 }

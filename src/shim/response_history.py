@@ -425,7 +425,7 @@ class HistoryTurn:
         return {**response, 'id': self.id, 'previous_response_id': self.previous, 'store': self.store}
 
     async def persist(self, response):
-        if not self.store or response.get('status') != 'completed':
+        if not self.store or response.get('status') not in ('completed', 'incomplete'):
             return
         output = response.get('output')
         if not isinstance(output, list):
@@ -434,7 +434,7 @@ class HistoryTurn:
 
 
 class HistoryEvents:
-    """Pass deltas immediately; release successful completion only after commit."""
+    """Pass deltas immediately; release a valid terminal response after commit."""
     def __init__(self, turn):
         self.turn = turn
         self.pending = bytearray()
@@ -461,11 +461,11 @@ class HistoryEvents:
                     event['response'] = self.turn.project(event['response'])
                 if 'response_id' in event:
                     event['response_id'] = self.turn.id
-                if kind == 'response.completed':
-                    if self.completed is not None or self.failed or event.get('response', {}).get('status') != 'completed':
+                if kind in ('response.completed', 'response.incomplete'):
+                    if self.completed is not None or self.failed or event.get('response', {}).get('status') != kind.removeprefix('response.'):
                         raise unavailable()
                     self.completed = event['response']
-                elif kind in ('error', 'response.failed', 'response.incomplete'):
+                elif kind in ('error', 'response.failed'):
                     if self.completed is not None:
                         raise unavailable()
                     self.failed = True

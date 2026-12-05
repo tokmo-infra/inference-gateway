@@ -30,7 +30,8 @@ def listen_socket(host, port, family):
 
 
 @pytest.mark.parametrize('model', [MODEL, 'kimi-k3.1-pro', 'deepseek-v4.1-flash-1017', 'future-model'])
-def test_two_shims_share_one_copy_and_keep_tool_history(tmp_path, monkeypatch, model):
+@pytest.mark.parametrize('terminal_status', ['completed', 'incomplete'])
+def test_two_shims_share_one_copy_and_keep_tool_history(tmp_path, monkeypatch, model, terminal_status):
     # The global default is under test, regardless of a developer's local overrides.
     monkeypatch.delenv('SHIM_HISTORY_MODELS', raising=False)
     async def test():
@@ -51,13 +52,15 @@ def test_two_shims_share_one_copy_and_keep_tool_history(tmp_path, monkeypatch, m
             assert body['store'] is False and 'previous_response_id' not in body
             assert not any(name.lower().startswith('x-shim-history-') for name in request.headers)
             output = [tool] if len(upstream_requests) == 1 else [answer]
-            final = {'id': 'resp_backend', 'status': 'completed', 'output': output, 'usage': {'input_tokens': 2}}
+            final = {'id': 'resp_backend', 'status': terminal_status, 'output': output, 'usage': {'input_tokens': 2}}
+            if terminal_status == 'incomplete':
+                final['incomplete_details'] = {'reason': 'max_output_tokens'}
             if body.get('stream'):
                 response = web.StreamResponse(headers={'Content-Type': 'text/event-stream'})
                 await response.prepare(request)
                 events = [('response.created', {'response': {'id': 'resp_backend', 'status': 'in_progress'}}),
                           ('response.output_text.delta', {'response_id': 'resp_backend', 'delta': 'OK'}),
-                          ('response.completed', {'response': final})]
+                          ('response.' + terminal_status, {'response': final})]
                 for kind, value in events:
                     wire = ('event: %s\ndata: %s\n\n' % (kind, json.dumps({'type': kind, **value}))).encode()
                     await response.write(wire[:13]); await response.write(wire[13:])
@@ -178,7 +181,8 @@ def test_expiry_renewal_restart_and_capacity(tmp_path):
 
 
 
-def test_success_is_held_until_persist_and_truncated_stream_is_not_saved():
+@pytest.mark.parametrize('terminal_status', ['completed', 'incomplete'])
+def test_success_is_held_until_persist_and_truncated_stream_is_not_saved(terminal_status):
     from uuid import uuid4
 
     class Writer:
@@ -200,7 +204,8 @@ def test_success_is_held_until_persist_and_truncated_stream_is_not_saved():
         assert not writer.writes
 
         event = HistoryEvents(turn)
-        final = b'data: {"type":"response.completed","response":{"status":"completed","output":[]}}\n\n'
+        final = ('data: ' + json.dumps({'type': 'response.' + terminal_status,
+                 'response': {'status': terminal_status, 'output': []}}) + '\n\n').encode()
         assert event.feed(final) == b'' and not writer.writes
         with pytest.raises(HistoryError) as error:
             await event.finish()

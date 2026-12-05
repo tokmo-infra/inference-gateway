@@ -105,7 +105,7 @@ async fn peer(
             .into_response(),
     }
 }
-async fn cross_node_check(prefer_local: bool) {
+async fn cross_node_check(prefer_local: bool, status: &str) {
     let root = tempfile::tempdir().unwrap();
     let a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -191,8 +191,13 @@ async fn cross_node_check(prefer_local: bool) {
     let mut capture = history::events::Events::new(turn);
     let first=capture.feed(b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"backend\",\"status\":\"in_progress\"}}\n\n").unwrap();
     assert!(String::from_utf8(first).unwrap().contains(&parent));
-    let completion=b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"backend\",\"status\":\"completed\",\"output\":[{\"role\":\"assistant\",\"content\":\"OK\"}]}}\n\n";
-    for part in completion.chunks(3) {
+    let completion = format!(
+        "event: response.{status}\ndata: {}\n\n",
+        json!({
+        "type":format!("response.{status}"),"response":{"id":"backend","status":status,
+        "output":[{"role":"assistant","content":"OK"}],"incomplete_details":{"reason":"max_output_tokens"}}})
+    );
+    for part in completion.as_bytes().chunks(3) {
         assert!(capture.feed(part).unwrap().is_empty());
     }
     assert_eq!(
@@ -205,7 +210,7 @@ async fn cross_node_check(prefer_local: bool) {
     assert!(
         String::from_utf8(capture.finish().await.unwrap())
             .unwrap()
-            .contains("response.completed")
+            .contains(&format!("response.{status}"))
     );
     let mut child_body = json!({"input":"repeat","previous_response_id":parent,"store":false});
     let child = Turn::prepare(
@@ -252,9 +257,64 @@ async fn cross_node_check(prefer_local: bool) {
 
 #[tokio::test]
 async fn cross_node_commit_gate_and_stateless_continuation() {
-    cross_node_check(false).await;
+    cross_node_check(false, "completed").await;
+    cross_node_check(false, "incomplete").await;
 }
 #[tokio::test]
 async fn local_placement_keeps_peer_access_and_existing_owner() {
-    cross_node_check(true).await;
+    cross_node_check(true, "completed").await;
+    cross_node_check(true, "incomplete").await;
+}
+
+#[tokio::test]
+async fn incomplete_json_is_continuable_but_failed_or_unfinished_is_not() {
+    let root = tempfile::tempdir().unwrap();
+    let cluster = Cluster::new(
+        root.path().join("local"),
+        "a".into(),
+        vec![b'c'; 32],
+        None,
+        None,
+        None,
+        reqwest::Client::new(),
+        128 * 1024 * 1024,
+        true,
+    )
+    .await
+    .unwrap();
+    let scope = cluster.contract_scope("v1.test");
+    for status in ["incomplete", "failed", "cancelled", "in_progress"] {
+        let mut body = json!({"input":"remember marker","store":true});
+        let turn = Turn::prepare(
+            cluster.clone(),
+            &mut body,
+            "model",
+            &http::HeaderMap::new(),
+            Some(&scope),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        turn.persist(
+            &json!({"status":status,"output":[{"role":"assistant","content":"partial answer"}]}),
+        )
+        .await
+        .unwrap();
+        let mut next = json!({"input":"continue","previous_response_id":turn.id,"store":false});
+        let result = Turn::prepare(
+            cluster.clone(),
+            &mut next,
+            "model",
+            &http::HeaderMap::new(),
+            Some(&scope),
+        )
+        .await;
+        if status == "incomplete" {
+            assert!(result.is_ok());
+            assert!(next["input"].to_string().contains("partial answer"));
+            assert!(next["input"].to_string().contains("remember marker"));
+        } else {
+            assert_eq!(result.err().unwrap().status, 404);
+        }
+    }
 }

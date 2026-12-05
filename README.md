@@ -22,3 +22,14 @@
 2026-12-04：由原私有空仓 `model-gateway` 原地改名，仓库 ID 8 保持。本次只初始化职责说明，现有生产代码尚未迁入，自动构建/部署流水线尚未建立。
 
 AI 署名：OpenAI Codex（按 wynn 授权初始化）。
+
+## 2026-12-05 正式代码版本
+
+`main` 保存仓库职责与组件目录；实现以 `production/<组件>` 长期分支保存原始 Git 历史，每次验收用 `prod/<组件>/YYYYMMDD` 固定标签。每个实现分支可独立 checkout 和构建，不能把组件分支相互合并。
+
+| 组件 | 生产分支 | 固定标签 | 来源提交 | GitHub |
+| --- | --- | --- | --- | --- |
+| Shim | `production/shim` | `prod/shim/20261205` | `72c0214c051c3ea490eecd027c20c8b186936ddc` | https://github.com/tokmo-infra/inference-gateway/tree/main |
+| Router | `production/tokmo-vllm-router` | `prod/router/20261205` | `621b7304a5b5454d6c2978d448b7e1c3a70bacba` | https://github.com/tokmo-infra/router/tree/tokmo-vllm-router |
+
+本次源码与 GitHub 保持同一提交 SHA。参数模板见 `model-runtime-config` 的 `prod/runtime/20261205`，跨组件验收见 `inference-tests` 的 `prod/tests/20261205`。本次按用户要求不向 `prod-config` 推送，正式节点绑定、二进制摘要、部署和回滚回执保存在本机 K31/DS 生产交付目录。没有将本次二进制挂载部署描述成新 Zot 镜像发布。

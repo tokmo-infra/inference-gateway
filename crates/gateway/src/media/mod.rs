@@ -487,6 +487,12 @@ impl Adapter {
         owner: &str,
         scope: Option<&str>,
     ) -> Result<Vec<String>> {
+        // A native legacy binding retains its backend's media capabilities,
+        // including URL inputs. Worker-specific restrictions apply only when
+        // this service owns preprocessing.
+        if owner != "worker" {
+            return Ok(vec![]);
+        }
         let model = body["model"].as_str().unwrap_or("").to_owned();
         if !matches!(
             model.as_str(),
@@ -534,7 +540,7 @@ impl Adapter {
                 }
             }
         }
-        if owner != "worker" || slots.is_empty() {
+        if slots.is_empty() {
             return Ok(vec![]);
         }
         let scope = scope

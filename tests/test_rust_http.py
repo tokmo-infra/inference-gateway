@@ -35,6 +35,23 @@ test_ds_reasoning = ds.test_reasoning_and_answer_remain_separate
 test_ds_tool_selection = ds.test_tool_selection_reaches_native_frontend
 test_kimi_protocols = kimi.test_kimi_three_protocols_official_parameters_and_usage
 test_kimi_stop_boundaries = kimi.test_kimi_stop_boundaries
+@pytest.mark.parametrize('api,key', [('chat/completions','stop'),('messages','stop_sequences')])
+def test_kimi_explicit_backend_stop_capacity(router_http, tmp_path, monkeypatch, api, key):
+    kimi.configure(tmp_path, monkeypatch, router_http)
+    rules=shim.rules()
+    rules['backend_bindings']['kimi-k3.1-pro']['max_stop_sequences']=4
+    monkeypatch.setattr(shim,'rules',lambda:rules)
+    async def run():
+        async with RustClient({}) as client:
+            body=kimi.payload(api,False);body[key]=['s1','s2','s3','s4','s5']
+            response=await client.post('/v1/'+api,json=body)
+            assert response.status==400,await response.text()
+            await response.read()
+            body[key].pop()
+            response=await client.post('/v1/'+api,json=body)
+            assert response.status==200,await response.text()
+            await response.read()
+    asyncio.run(run())
 test_kimi_animations = media_tests.test_kimi_animation_uses_bundled_ffmpeg
 test_kimi_tools = kimi.test_tools_and_history_preserve_ids_schema_and_arguments
 test_kimi_errors = kimi.test_saved_production_errors_keep_semantics_and_recover

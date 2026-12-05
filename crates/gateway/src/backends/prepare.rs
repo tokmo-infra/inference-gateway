@@ -76,9 +76,15 @@ pub async fn request(
     body["model"] = json!(model);
     let mut labels = vec!["backend-contract".into()];
     let dynamo = binding.target == Target::Dynamo;
-    if api == Api::Responses && (binding.target != Target::Legacy || model == "kimi-k3.1-pro") {
+    let glm = models::glm::supports(model) && binding.profile == "official-first-v1";
+    if api == Api::Responses
+        && (binding.target != Target::Legacy || model == "kimi-k3.1-pro" || models::glm::supports(model))
+    {
         responses::normalize(body)?;
         media_wire(body, api, false, false)?;
+    }
+    if glm && api != Api::CountTokens {
+        labels.extend(models::glm::apply(body, api)?);
     }
     if api != Api::CountTokens && binding.target != Target::Legacy {
         match Family::resolve(model, binding.model_family.as_deref()) {
@@ -92,6 +98,24 @@ pub async fn request(
             }
             Family::DeepSeek => models::deepseek::apply(body, api),
             Family::Generic => (),
+        }
+    }
+    if let Some(limit) = binding.max_stop_sequences {
+        let key = match api {
+            Api::Chat => Some("stop"),
+            Api::Messages => Some("stop_sequences"),
+            _ => None,
+        };
+        if let Some(key) = key {
+            if body[key]
+                .as_array()
+                .is_some_and(|values| values.len() > limit)
+            {
+                return Err(ApiError::invalid(
+                    key,
+                    format!("This backend supports at most {limit} stop strings."),
+                ));
+            }
         }
     }
     if api == Api::Responses {

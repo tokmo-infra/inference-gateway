@@ -173,6 +173,8 @@ class MediaAdapter:
 
     async def transform(self, body, *, api='chat/completions', owner='legacy', scope=None):
         """Mutate a private request copy. Owner and scope come from binding and auth."""
+        if owner != 'worker':
+            return []
         model = body.get('model')
         if not isinstance(model, str) or model not in MODEL_NAMES:
             return []

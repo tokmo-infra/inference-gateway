@@ -112,7 +112,8 @@ class ContractGateway:
                     "stateless" if model == "kimi-k3.1-pro" else "backend"),
                 measured_usage=config.get("measured_usage", False),
                 kimi_default_stream_usage=config.get("kimi_stream_include_usage", False),
-                dynamo_chat_video=config.get("dynamo_chat_video", False))
+                dynamo_chat_video=config.get("dynamo_chat_video", False),
+                max_stop_sequences=config.get("max_stop_sequences"))
             if endpoint not in policy.endpoints:
                 error = ProtocolError(None, "This endpoint is not enabled for this model.")
                 error.status = 404

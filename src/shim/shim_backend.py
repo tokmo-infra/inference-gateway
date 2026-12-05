@@ -11,7 +11,7 @@ from typing import Literal
 
 from .shim_binding import BindingConfig, BoundRequest, _opaque_id, bind_request
 from .shim_diagnostics import diagnose_bad_request
-from . import kimi_policy, deepseek_controls
+from . import kimi_policy, deepseek_controls, glm_policy
 from .shim_media_adapter import IMAGE_OR_VIDEO, ShimMediaError, media_parts
 from .shim_protocol import ProtocolError, adapt_ds_sampling, adapt_responses
 from shim_media.media_formats import KIMI_PROCESS_SECONDS
@@ -38,12 +38,15 @@ class BackendPolicy:
     measured_usage: bool = False
     kimi_default_stream_usage: bool | None = None
     dynamo_chat_video: bool = False
+    max_stop_sequences: int | None = None
 
     @property
     def backend_revision(self):
         return {'router-contract': ROUTER_REVISION, 'dynamo-contract': DYNAMO_REVISION}.get(self.target)
 
     def __post_init__(self):
+        if self.max_stop_sequences is not None and (type(self.max_stop_sequences) is not int or self.max_stop_sequences < 1):
+            raise ValueError('max_stop_sequences must be positive')
         dynamo = self.target == 'dynamo-contract'
         if self.target not in ('legacy', 'router-contract', 'dynamo-contract'):
             raise ValueError('unknown backend target')
@@ -80,7 +83,7 @@ class PreparedRequest:
 
 def early_responses(body, endpoint, target):
     """Canonicalize before existing prepare_response_tools; safe to invoke twice."""
-    if endpoint == 'responses' and (target != 'legacy' or body.get('model') == 'kimi-k3.1-pro'):
+    if endpoint == 'responses' and (target != 'legacy' or body.get('model') == 'kimi-k3.1-pro' or body.get('model') in glm_policy.MODELS):
         return adapt_responses(body)
     return body
 
@@ -141,9 +144,12 @@ async def prepare_backend_request(body, endpoint, policy, identity, client_heade
     outbound = deepcopy(body)
     outbound['model'] = bound.binding.model_id
     outbound = early_responses(outbound, endpoint, policy.target)
-    if endpoint == 'responses' and (policy.target != 'legacy' or bound.binding.model_id == 'kimi-k3.1-pro'):
+    if endpoint == 'responses' and (policy.target != 'legacy' or bound.binding.model_id == 'kimi-k3.1-pro' or bound.binding.model_id in glm_policy.MODELS):
         _adapt_responses_media_wire(outbound)
     policy_rewrites = []
+    if (endpoint in _GENERATE and bound.binding.model_id in glm_policy.MODELS
+            and bound.binding.profile == 'official-first-v1'):
+        policy_rewrites.extend(glm_policy.apply(outbound, endpoint))
     if endpoint in _GENERATE:
         if bound.binding.model_id == kimi_policy.MODEL and policy.target != 'legacy':
             policy_rewrites = kimi_policy.apply(outbound, endpoint, policy.kimi_default_stream_usage)
@@ -152,6 +158,11 @@ async def prepare_backend_request(body, endpoint, policy, identity, client_heade
             outbound, policy_rewrites = deepseek_controls.apply(outbound, endpoint)
         elif policy.target != 'legacy':
             outbound = adapt_ds_sampling(outbound, '/v1/' + endpoint)
+
+    stop_key = {'chat/completions': 'stop', 'messages': 'stop_sequences'}.get(endpoint)
+    stops = outbound.get(stop_key)
+    if policy.max_stop_sequences is not None and isinstance(stops, list) and len(stops) > policy.max_stop_sequences:
+        raise ProtocolError(stop_key, f'This backend supports at most {policy.max_stop_sequences} stop strings.')
 
     if endpoint == 'responses' and policy.responses_history == 'shim':
         if not authorized_history_expanded or 'previous_response_id' in outbound or 'previous_input_messages' in outbound:

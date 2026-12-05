@@ -38,6 +38,8 @@ pub struct Binding {
     pub upstream_api_key_env: Option<String>,
     pub responses_tools_compat: Option<bool>,
     pub model_family: Option<String>,
+    /// Explicit deployment capability; model policy may impose a tighter limit.
+    pub max_stop_sequences: Option<usize>,
 }
 
 impl Binding {
@@ -60,6 +62,9 @@ impl Binding {
             })
     }
     pub fn validate(&self, model: &str) -> Result<(), String> {
+        if self.max_stop_sequences == Some(0) {
+            return Err("max_stop_sequences must be positive".into());
+        }
         for (name, value) in [
             ("profile", &self.profile),
             ("version", &self.version),

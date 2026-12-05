@@ -68,6 +68,10 @@ K31 使用 `official-first-v1`：显式固定采样值须合法，effort 为 low
 
 按 [Chat](https://platform.kimi.com/docs/api/chat) 与 [Messages](https://platform.kimi.com/docs/api/messages) 官方规范，`stop` / `stop_sequences` 最多 5 个字符串，每个最多 32 个 UTF-8 字节；非法值在 Shim 转发前拒绝。Router 不再统一按 4 个限制停止词。动图 GIF / WebP 按[官方视觉格式](https://platform.kimi.com/docs/guide/use-kimi-vision-model)转换为视频；Worker 未显式配置 FFmpeg 时使用随包程序，部署条件见[构建说明](build.md)。
 
+Binding 可用 `max_stop_sequences` 声明更小的后端能力上限，Shim 在调度前校验。2026-12-05 的 K31 生产迁移按用户决定保留引擎 4 个停止词限制，binding 显式设为 4；这是已知的官方能力差异，不为第 5 个停止词重启模型或改写客户停止词。
+
+GLM-5.3 / Flash 通过独立 `official-first-v1` 策略接入现有原生后端；不应用 Kimi 固定采样或 DS 性能默认值。具体参数、媒体 owner 和现有接口能力见 [GLM 对齐与迁移](glm-alignment-20261205.md)。
+
 DeepSeek Messages 的 output_config.format JSON Schema 扩展、effort 和 thinking 在 Dynamo 中进入实际共享生成参数；enabled 的 budget_tokens 要求至少 1024 且小于 max_tokens。当前官方 DeepSeek 忽略 budget、Messages 仅支持 output_config.effort 等差异没有在本轮静默替换。详见 [二次复核](backend-parity-audit-20261204.md)。
 
 ## 本地复验

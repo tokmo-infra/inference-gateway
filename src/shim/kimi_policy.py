@@ -41,7 +41,10 @@ def apply(body, endpoint, stream_usage):
         fixed['n'] = 1
     for key, value in fixed.items():
         if key in body and (type(body[key]) not in (int, float) or body[key] != value):
-            raise ProtocolError(key, f'This model requires {key}={value}; omit the field to use its default.')
+            # Preserve deployed fixed-parameter compatibility. Omitted fields
+            # stay absent, and diagnostics never contain the caller's value.
+            body[key] = value
+            rewrites.append(f'force_sampling:{key}={value}')
     if 'thinking' in body:
         raise ProtocolError('thinking', 'This model always reasons; use reasoning effort low, high or max.')
     kwargs = body.get('chat_template_kwargs')

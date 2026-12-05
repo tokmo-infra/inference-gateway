@@ -68,22 +68,23 @@ pub fn apply(
             }
         }
     }
-    let mut fixed = vec![("temperature", 1., "1.0"), ("top_p", 0.95, "0.95")];
+    // Existing clients rely on the deployed Shim's fixed-parameter adapter.
+    // Normalize explicit values before dispatch; absent fields stay absent.
+    let mut fixed = vec![("temperature", json!(1.0)), ("top_p", json!(0.95))];
     if matches!(api, Api::Chat | Api::Responses) {
         fixed.extend([
-            ("frequency_penalty", 0., "0"),
-            ("presence_penalty", 0., "0"),
+            ("frequency_penalty", json!(0)),
+            ("presence_penalty", json!(0)),
         ]);
     }
     if api == Api::Chat {
-        fixed.push(("n", 1., "1"));
+        fixed.push(("n", json!(1)));
     }
-    for (key, number, display) in fixed {
-        if obj.get(key).is_some_and(|v| v.as_f64() != Some(number)) {
-            return Err(ApiError::invalid(
-                key,
-                format!("This model requires {key}={display}; omit the field to use its default."),
-            ));
+    for (key, value) in fixed {
+        if obj.get(key).is_some_and(|v| v.as_f64() != value.as_f64()) {
+            // Do not include the caller's value in diagnostics.
+            rewrites.push(format!("force_sampling:{key}={value}"));
+            obj.insert(key.into(), value);
         }
     }
     if obj.contains_key("thinking") {

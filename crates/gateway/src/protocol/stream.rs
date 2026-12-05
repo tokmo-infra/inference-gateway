@@ -559,7 +559,10 @@ impl Projector {
                 }
             }
             Api::Responses => {
-                if let Some(response) = value.get_mut("response") {
+                if let Some(response) = value.get_mut("response").filter(|v| v.is_object()) {
+                    for (key, metadata) in &self.response_metadata {
+                        response[key] = metadata.clone();
+                    }
                     fix_created(response);
                 }
                 if matches!(kind.as_str(), "response.completed" | "response.incomplete") {

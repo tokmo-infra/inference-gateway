@@ -6,6 +6,22 @@ pub const MAX_BODY_BYTES: usize = 100_000_000;
 pub const IDLE_TIMEOUT_SECONDS: u64 = 900;
 const EFFORTS: &[&str] = &["low", "high", "max"];
 
+/// Public Responses metadata for the explicitly stateless Kimi binding.
+/// Backend defaults (notably tool_choice=none without tools) are execution
+/// details. Do not apply this to a binding with an explicit history owner.
+pub fn stateless_response_metadata() -> serde_json::Map<String, Value> {
+    json!({
+        "tool_choice": "auto",
+        "store": false,
+        "background": false,
+        "previous_response_id": null,
+        "conversation": null
+    })
+    .as_object()
+    .unwrap()
+    .clone()
+}
+
 pub fn apply(
     body: &mut Value,
     api: Api,

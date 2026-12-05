@@ -656,24 +656,31 @@ async fn process_inner(
         .get("content-type")
         .and_then(|s| s.to_str().ok())
         .is_some_and(|s| s.to_ascii_lowercase().starts_with("text/event-stream"));
+    let kimi_stateless = api == Api::Responses
+        && family == Family::Kimi
+        && binding.history_owner(&model) == "stateless";
     if sse {
         if api == Api::CountTokens {
             return Err(ApiError::backend());
         }
         let mut reservation = app.stream_budget.reservation();
         reservation.resize(65536)?;
+        let mut projector = Projector::new(
+            api,
+            binding.target != Target::Dynamo,
+            family == Family::DeepSeek,
+            include,
+        );
+        if kimi_stateless {
+            projector.response_metadata = crate::models::kimi::stateless_response_metadata();
+        }
         return Ok((
             response
                 .body(Body::empty())
                 .map_err(|_| ApiError::backend())?,
             Some(StreamState {
                 upstream,
-                projector: Projector::new(
-                    api,
-                    binding.target != Target::Dynamo,
-                    family == Family::DeepSeek,
-                    include,
-                ),
+                projector,
                 tools: restore.map(ToolStream::new),
                 history: turn.map(history::events::Events::new),
                 reservation,
@@ -702,6 +709,12 @@ async fn process_inner(
         }
         if let Some(adapter) = restore {
             adapter.restore_response(&mut value)?;
+        }
+        if kimi_stateless {
+            value
+                .as_object_mut()
+                .ok_or_else(ApiError::backend)?
+                .extend(crate::models::kimi::stateless_response_metadata());
         }
         Ok(value)
     })

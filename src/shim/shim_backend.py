@@ -39,6 +39,7 @@ class BackendPolicy:
     kimi_default_stream_usage: bool | None = None
     dynamo_chat_video: bool = False
     max_stop_sequences: int | None = None
+    responses_effort_in_template: bool = False
 
     @property
     def backend_revision(self):
@@ -47,6 +48,9 @@ class BackendPolicy:
     def __post_init__(self):
         if self.max_stop_sequences is not None and (type(self.max_stop_sequences) is not int or self.max_stop_sequences < 1):
             raise ValueError('max_stop_sequences must be positive')
+        if type(self.responses_effort_in_template) is not bool or (self.responses_effort_in_template
+                and not (self.target == 'legacy' and self.binding.binding.model_id in glm_policy.MODELS)):
+            raise ValueError('template-only Responses effort requires a native GLM binding')
         dynamo = self.target == 'dynamo-contract'
         if self.target not in ('legacy', 'router-contract', 'dynamo-contract'):
             raise ValueError('unknown backend target')
@@ -150,6 +154,20 @@ async def prepare_backend_request(body, endpoint, policy, identity, client_heade
     if (endpoint in _GENERATE and bound.binding.model_id in glm_policy.MODELS
             and bound.binding.profile == 'official-first-v1'):
         policy_rewrites.extend(glm_policy.apply(outbound, endpoint))
+        if endpoint == 'responses' and policy.responses_effort_in_template:
+            outbound['reasoning'].pop('effort', None)
+    if endpoint == 'chat/completions' and bound.binding.model_id in deepseek_controls.MODELS:
+        messages = outbound.get('messages')
+        for i, message in enumerate(messages if isinstance(messages, list) else []):
+            if not isinstance(message, dict) or message.get('role') != 'assistant':
+                continue
+            if 'reasoning' in message and 'reasoning_content' in message:
+                alias, canonical = message['reasoning'], message['reasoning_content']
+                if alias is not None and canonical is not None and alias != canonical:
+                    raise ProtocolError(f'messages[{i}].reasoning', 'Conflicting reasoning fields.')
+                if canonical is None:
+                    message['reasoning_content'] = alias
+                message.pop('reasoning')
     if endpoint in _GENERATE:
         if bound.binding.model_id == kimi_policy.MODEL and policy.target != 'legacy':
             policy_rewrites = kimi_policy.apply(outbound, endpoint, policy.kimi_default_stream_usage)

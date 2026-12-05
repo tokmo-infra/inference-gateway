@@ -1,9 +1,42 @@
 //! Public DeepSeek controls, preserving the established precedence and errors.
-use crate::protocol::Api;
+use crate::{error::ApiError, protocol::Api};
 use serde_json::{Map, Value, json};
 
 const OPENAI_EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 const MESSAGES_EFFORTS: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
+
+/// Accept an unchanged returned assistant message containing both aliases.
+/// The backend deserializer accepts either spelling, but rejects duplicates.
+pub fn normalize_reasoning_alias(body: &mut Value, api: Api) -> Result<(), ApiError> {
+    if api != Api::Chat {
+        return Ok(());
+    }
+    if let Some(messages) = body["messages"].as_array_mut() {
+        for (index, message) in messages.iter_mut().enumerate() {
+            if message["role"] != "assistant" {
+                continue;
+            }
+            let Some(obj) = message.as_object_mut() else {
+                continue;
+            };
+            if let (Some(alias), Some(canonical)) =
+                (obj.get("reasoning"), obj.get("reasoning_content"))
+            {
+                if !alias.is_null() && !canonical.is_null() && alias != canonical {
+                    return Err(ApiError::invalid(
+                        format!("messages[{index}].reasoning"),
+                        "Conflicting reasoning fields.",
+                    ));
+                }
+                if canonical.is_null() {
+                    obj.insert("reasoning_content".into(), alias.clone());
+                }
+                obj.remove("reasoning");
+            }
+        }
+    }
+    Ok(())
+}
 
 fn object(value: Option<&Value>) -> Option<Map<String, Value>> {
     match value {

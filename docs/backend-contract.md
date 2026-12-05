@@ -72,6 +72,8 @@ Binding 可用 `max_stop_sequences` 声明更小的后端能力上限，Shim 在
 
 GLM-5.3 / Flash 通过独立 `official-first-v1` 策略接入现有原生后端；不应用 Kimi 固定采样或 DS 性能默认值。具体参数、媒体 owner 和现有接口能力见 [GLM 对齐与迁移](glm-alignment-20261205.md)。
 
+DeepSeek Chat 返回的 assistant 消息若同时含等价 `reasoning` / `reasoning_content`，回传时归并为官方 `reasoning_content`，保留原始内容与工具调用，避免 Dynamo 的输入别名解析报 duplicate field。两个非空字段冲突时明确报错，不猜选一个值。依据：[DeepSeek 思考与工具续轮](https://api-docs.deepseek.com/guides/thinking_mode/)。
+
 DeepSeek Messages 的 output_config.format JSON Schema 扩展、effort 和 thinking 在 Dynamo 中进入实际共享生成参数；enabled 的 budget_tokens 要求至少 1024 且小于 max_tokens。当前官方 DeepSeek 忽略 budget、Messages 仅支持 output_config.effort 等差异没有在本轮静默替换。详见 [二次复核](backend-parity-audit-20261204.md)。
 
 ## 本地复验

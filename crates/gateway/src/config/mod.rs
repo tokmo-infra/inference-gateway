@@ -40,6 +40,8 @@ pub struct Binding {
     pub model_family: Option<String>,
     /// Explicit deployment capability; model policy may impose a tighter limit.
     pub max_stop_sequences: Option<usize>,
+    #[serde(default)]
+    pub responses_effort_in_template: bool,
 }
 
 impl Binding {
@@ -64,6 +66,11 @@ impl Binding {
     pub fn validate(&self, model: &str) -> Result<(), String> {
         if self.max_stop_sequences == Some(0) {
             return Err("max_stop_sequences must be positive".into());
+        }
+        if self.responses_effort_in_template
+            && !(self.target == Target::Legacy && crate::models::glm::supports(model))
+        {
+            return Err("template-only Responses effort requires a native GLM binding".into());
         }
         for (name, value) in [
             ("profile", &self.profile),

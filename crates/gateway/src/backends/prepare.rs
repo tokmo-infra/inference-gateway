@@ -78,13 +78,23 @@ pub async fn request(
     let dynamo = binding.target == Target::Dynamo;
     let glm = models::glm::supports(model) && binding.profile == "official-first-v1";
     if api == Api::Responses
-        && (binding.target != Target::Legacy || model == "kimi-k3.1-pro" || models::glm::supports(model))
+        && (binding.target != Target::Legacy
+            || model == "kimi-k3.1-pro"
+            || models::glm::supports(model))
     {
         responses::normalize(body)?;
         media_wire(body, api, false, false)?;
     }
     if glm && api != Api::CountTokens {
         labels.extend(models::glm::apply(body, api)?);
+        // Older native vLLM Responses schemas cannot represent `max`.
+        // GLM policy has already put the exact validated effort in template args.
+        if api == Api::Responses && binding.responses_effort_in_template {
+            body["reasoning"].as_object_mut().unwrap().remove("effort");
+        }
+    }
+    if Family::resolve(model, binding.model_family.as_deref()) == Family::DeepSeek {
+        models::deepseek::normalize_reasoning_alias(body, api)?;
     }
     if api != Api::CountTokens && binding.target != Target::Legacy {
         match Family::resolve(model, binding.model_family.as_deref()) {

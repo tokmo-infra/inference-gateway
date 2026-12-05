@@ -25,7 +25,8 @@ def test_glm_controls_reject_before_dispatch_and_preserve_valid_fields(rust_envi
         async with TestServer(app) as upstream:
             rules={'model_routes':{model:str(upstream.make_url('/')).rstrip('/')},'backend_bindings':{model:{
                 'target':'legacy','namespace':'glm-test','profile':'official-first-v1','version':'1',
-                'endpoints':[api],'media_owner':'backend','responses_history':'stateless'}}}
+                'endpoints':[api],'media_owner':'backend','responses_history':'stateless',
+                'responses_effort_in_template':model=='glm-5.3'}}}
             monkeypatch.setattr(shim,'rules',lambda:rules)
             base={'model':model,'stream':False,'temperature':.7,'top_p':.8}
             if api=='responses':base.update(input=[{'role':'developer','content':'system instruction'},{'role':'user','content':'OK'}],max_output_tokens=64)
@@ -47,7 +48,9 @@ def test_glm_controls_reject_before_dispatch_and_preserve_valid_fields(rust_envi
                     await response.read()
                     assert seen[-1]['chat_template_kwargs']=={'enable_thinking':True,'reasoning_effort':effort or 'max','clear_thinking':False}
                     assert seen[-1]['temperature']==.7 and seen[-1]['top_p']==.8
-                    if api=='responses':assert seen[-1]['input'][0]['role']=='system'
+                    if api=='responses':
+                        assert seen[-1]['input'][0]['role']=='system'
+                        if model=='glm-5.3':assert 'effort' not in seen[-1]['reasoning']
     asyncio.run(run())
 
 

@@ -10,6 +10,8 @@ Linux 离线构建可在联网构建机执行 `cargo vendor --locked /path/to/ve
 
 媒体和回退环境：
 
+`media` extra 包含固定版本的 `imageio-ffmpeg` 及其可执行文件。视频/动图转换在未设置 `SHIM_MEDIA_FFMPEG` 时使用该随包程序，不依赖 systemd 的 PATH 中存在系统 FFmpeg；显式路径仍优先。Kimi 原生视频的 PyAV 路径保持不变。GLM 参考抽帧仍需独立 FFprobe 与其原有运行条件。
+
     python3.12 -m venv .venv
     . .venv/bin/activate
     python -m pip install -e '.[media,test]'

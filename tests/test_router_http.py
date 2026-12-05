@@ -35,6 +35,33 @@ def payload(path, stream=False):
     return body
 
 
+@pytest.mark.parametrize('api,key', [('chat/completions', 'stop'), ('messages', 'stop_sequences')])
+@pytest.mark.parametrize('stops,status', [
+    (['one', 'two', 'three', 'four', 'five'], 200),
+    (['中' * 10 + 'xy'], 200),  # 32 UTF-8 bytes, not 32 characters.
+    (['x' * 33], 400), (['中' * 11], 400),
+    (['one', 'two', 'three', 'four', 'five', 'six'], 400),
+])
+def test_kimi_stop_boundaries(router_http, tmp_path, monkeypatch, api, key, stops, status):
+    configure(tmp_path, monkeypatch, router_http)
+
+    async def run():
+        async with TestClient(TestServer(server.create_app())) as client:
+            body = payload(api)
+            body[key] = stops
+            before = len(router_http.calls)
+            response = await client.post('/v1/' + api, json=body)
+            raw = await response.text()
+            assert response.status == status, raw
+            if status == 400:
+                assert len(router_http.calls) == before
+            else:
+                decode = [call for call in router_http.calls[before:] if call[0] == 'D']
+                assert len(decode) == 1
+                assert decode[0][3][key] == stops
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("path", PATHS)
 @pytest.mark.parametrize("stream", (False, True))
 def test_kimi_three_protocols_official_parameters_and_usage(router_http, tmp_path, monkeypatch, path, stream):

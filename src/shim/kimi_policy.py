@@ -17,6 +17,23 @@ def apply(body, endpoint, stream_usage):
     rewrites = []
     if 'stream' in body and type(body['stream']) is not bool:
         raise ProtocolError('stream', 'Expected a boolean.')
+    stop_key = {'chat/completions': 'stop', 'messages': 'stop_sequences'}.get(endpoint)
+    if stop_key is not None and stop_key in body and not (endpoint == 'chat/completions' and body[stop_key] is None):
+        value = body[stop_key]
+        values = [value] if endpoint == 'chat/completions' and isinstance(value, str) else value
+        if not isinstance(values, list):
+            raise ProtocolError(stop_key, 'Expected an array of stop strings.')
+        if len(values) > 5:
+            raise ProtocolError(stop_key, 'At most 5 stop strings are allowed.')
+        for value in values:
+            if not isinstance(value, str):
+                raise ProtocolError(stop_key, 'Expected stop strings.')
+            try:
+                size = len(value.encode('utf-8'))
+            except UnicodeEncodeError:
+                raise ProtocolError(stop_key, 'Expected valid UTF-8 stop strings.') from None
+            if size > 32:
+                raise ProtocolError(stop_key, 'Each stop string must be at most 32 UTF-8 bytes.')
     fixed = {'temperature': 1.0, 'top_p': .95}
     if endpoint in ('chat/completions', 'responses'):
         fixed.update(frequency_penalty=0, presence_penalty=0)

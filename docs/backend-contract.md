@@ -4,7 +4,7 @@
 
 | 目标 | 联调固定提交 | Shim 负责 | 后端负责 |
 |---|---|---|---|
-| Router `develop/shim-backend-contract` | `2367e58867b5c7233b2f745e564d1154aa5bac78` | 模型别名、DS 采样兼容、Kimi 固定参数、Responses 请求形状、媒体 Worker、公开错误与流终态检查 | P/D、KV、原生渲染/处理器、生成、实际 usage、取消；尚未迁移的历史按原 owner 保留 |
+| Router `develop/shim-backend-contract` | `621b7304a5b5454d6c2978d448b7e1c3a70bacba` | 模型别名、DS 采样兼容、Kimi 固定参数、停止词边界、Responses 请求形状、媒体 Worker、公开错误与流终态检查 | P/D、KV、原生渲染/处理器、生成、实际 usage、取消；尚未迁移的历史按原 owner 保留 |
 | Dynamo `develop/shim-backend-contract` | `a9c2e2270f67363117a3ab1ac42b77e1cd881752` | 上述适配、可信命名空间、历史展开、公开 JSON/SSE 用量投影 | 原生三协议 frontend、sidecar、vLLM 渲染/处理器、停止条件、真实 usage、P/D 和 KV |
 
 ## 配置与可信上下文
@@ -65,6 +65,8 @@ Dynamo 三协议内联图片已做实际 HTTP 联调。当前 Worker 不下载 U
 ## K31 官方优先与 DS 独立策略
 
 K31 使用 `official-first-v1`：显式固定采样值须合法，effort 为 low/high/max、默认 max；不支持关闭思考和指定工具降级。工具选择按三协议分别校验。请求体 100 MB，原生图片保持原字节，非原生图片转 PNG 时不按本轮图片总量缩放。公开规范未规定的媒体内部资源限制沿用线上值。完整来源、变更和各层职责见 [K31 对齐规则](k31-alignment-20261204.md)。旧入口的自动修正属于旧 compat 策略。
+
+按 [Chat](https://platform.kimi.com/docs/api/chat) 与 [Messages](https://platform.kimi.com/docs/api/messages) 官方规范，`stop` / `stop_sequences` 最多 5 个字符串，每个最多 32 个 UTF-8 字节；非法值在 Shim 转发前拒绝。Router 不再统一按 4 个限制停止词。动图 GIF / WebP 按[官方视觉格式](https://platform.kimi.com/docs/guide/use-kimi-vision-model)转换为视频；Worker 未显式配置 FFmpeg 时使用随包程序，部署条件见[构建说明](build.md)。
 
 DeepSeek Messages 的 output_config.format JSON Schema 扩展、effort 和 thinking 在 Dynamo 中进入实际共享生成参数；enabled 的 budget_tokens 要求至少 1024 且小于 max_tokens。当前官方 DeepSeek 忽略 budget、Messages 仅支持 output_config.effort 等差异没有在本轮静默替换。详见 [二次复核](backend-parity-audit-20261204.md)。
 

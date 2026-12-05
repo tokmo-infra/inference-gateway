@@ -20,6 +20,46 @@ from test_dynamo_http import PATHS, configure as ds_configure, payload as ds_pay
 from test_router_http import configure as kimi_configure, payload as kimi_payload
 
 
+@pytest.mark.parametrize('fmt,mime', [('GIF', 'image/gif'), ('WEBP', 'image/webp')])
+@pytest.mark.parametrize('shorthand', (False, True))
+def test_kimi_animation_uses_bundled_ffmpeg(router_http, tmp_path, monkeypatch, fmt, mime, shorthand):
+    kimi_configure(tmp_path, monkeypatch, router_http, media_owner='worker')
+    monkeypatch.setenv('SHIM_MEDIA_ENABLE', '1')
+    monkeypatch.setenv('SHIM_MEDIA_ENABLE_VIDEO', '1')
+    monkeypatch.setenv('SHIM_MEDIA_SINGLE_TENANT', 'isolated-test-tenant')
+    monkeypatch.setenv('SHIM_MEDIA_SCOPE_KEY_FILE', str(tmp_path / 'scope.key'))
+    monkeypatch.delenv('SHIM_MEDIA_FFMPEG', raising=False)
+    empty_path = tmp_path / 'empty-path'
+    empty_path.mkdir()
+    monkeypatch.setenv('PATH', str(empty_path))
+    buffer = io.BytesIO()
+    Image.new('RGB', (64, 64), 'red').save(buffer, fmt, save_all=True,
+        append_images=[Image.new('RGB', (64, 64), 'blue')], duration=[1000, 1000], loop=0)
+    url = 'data:' + mime + ';base64,' + base64.b64encode(buffer.getvalue()).decode()
+
+    async def run():
+        with tempfile.TemporaryDirectory(dir='/tmp') as temp:
+            async with worker(Path(temp)) as sock:
+                monkeypatch.setenv('SHIM_MEDIA_SOCKET', sock)
+                async with TestClient(TestServer(server.create_app())) as client:
+                    body = kimi_payload('chat/completions')
+                    body['messages'] = [{'role': 'user', 'content': [
+                        {'type': 'image_url', 'image_url': url if shorthand else {'url': url}}]}]
+                    response = await client.post('/v1/chat/completions', json=body)
+                    assert response.status == 200, await response.text()
+                    wire = router_http.calls[-1][3]['messages'][0]['content'][0]
+                    assert wire['type'] == 'video_url'
+                    encoded = wire['video_url']['url']
+                    assert encoded.startswith('data:video/mp4;base64,')
+                    import av
+                    with av.open(io.BytesIO(base64.b64decode(encoded.split(',', 1)[1]))) as video:
+                        frames = list(video.decode(video=0))
+                    assert len(frames) > 1
+                    first, last = [f.to_image().getpixel((32, 32)) for f in (frames[0], frames[-1])]
+                    assert first[0] > first[2] + 100 and last[2] > last[0] + 100
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('backend', ('dynamo', 'router'))
 @pytest.mark.parametrize('owner,status', ((None, 503), ('backend', 502)))
 def test_new_binding_cannot_bypass_shim_media_worker(request, tmp_path, monkeypatch, backend, owner, status):

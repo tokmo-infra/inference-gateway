@@ -239,6 +239,11 @@ def moving(mime, src, dst, scratch, ffmpeg, profile='default'):
             return out_mime, False
         dst.write_bytes(normalized)
         return out_mime, True
+    if not ffmpeg:
+        # The media extra ships a pinned executable; systemd may have no
+        # system ffmpeg on PATH. Preserve the explicit deployment override.
+        from imageio_ffmpeg import get_ffmpeg_exe
+        ffmpeg = get_ffmpeg_exe()
     glm = profile == 'glm-video-v1'
     max_bytes = 32*MIB if glm else VIDEO_OUT
     scale = "scale=w='if(gte(iw,ih),min(1920,iw),min(1080,iw))':h='if(gte(iw,ih),min(1080,ih),min(1920,ih))':force_original_aspect_ratio=decrease:force_divisible_by=2"
@@ -351,12 +356,14 @@ def main():
         elif a.kind == 'image':
             mime,changed = still(a.mime, a.src, a.dst, a.profile)
         else:
-            mime,changed = moving(a.mime, a.src, a.dst, a.scratch, os.environ.get('SHIM_MEDIA_FFMPEG', 'ffmpeg'), a.profile)
+            mime,changed = moving(a.mime, a.src, a.dst, a.scratch, os.environ.get('SHIM_MEDIA_FFMPEG'), a.profile)
         print(json.dumps({'mime': mime,'changed':changed}))
     except MediaError as exc:
         print(json.dumps({'error': str(exc)}))
     except (Image.DecompressionBombError, Image.DecompressionBombWarning):
         print(json.dumps({'error': 'media_too_large'}))
+    except FileNotFoundError:
+        print(json.dumps({'error': 'media_codec_unavailable'}))
     except (OSError, EOFError, ValueError, SyntaxError):
         print(json.dumps({'error': 'invalid_media'}))
 

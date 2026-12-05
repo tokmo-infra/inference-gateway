@@ -34,6 +34,40 @@ pub fn apply(
     if obj.get("stream").is_some_and(|v| !v.is_boolean()) {
         return Err(ApiError::invalid("stream", "Expected a boolean."));
     }
+    let stop_key = match api {
+        Api::Chat => Some("stop"),
+        Api::Messages => Some("stop_sequences"),
+        _ => None,
+    };
+    if let Some(key) = stop_key {
+        if let Some(value) = obj.get(key).filter(|v| !(api == Api::Chat && v.is_null())) {
+            let values = if api == Api::Chat && value.is_string() {
+                std::slice::from_ref(value)
+            } else {
+                value
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .ok_or_else(|| ApiError::invalid(key, "Expected an array of stop strings."))?
+            };
+            if values.len() > 5 {
+                return Err(ApiError::invalid(
+                    key,
+                    "At most 5 stop strings are allowed.",
+                ));
+            }
+            for value in values {
+                let stop = value
+                    .as_str()
+                    .ok_or_else(|| ApiError::invalid(key, "Expected stop strings."))?;
+                if stop.len() > 32 {
+                    return Err(ApiError::invalid(
+                        key,
+                        "Each stop string must be at most 32 UTF-8 bytes.",
+                    ));
+                }
+            }
+        }
+    }
     let mut fixed = vec![("temperature", 1., "1.0"), ("top_p", 0.95, "0.95")];
     if matches!(api, Api::Chat | Api::Responses) {
         fixed.extend([

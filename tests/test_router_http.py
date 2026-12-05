@@ -153,6 +153,39 @@ def test_saved_production_errors_keep_semantics_and_recover(router_http, tmp_pat
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("path", PATHS)
+@pytest.mark.parametrize("stream", (False, True))
+@pytest.mark.parametrize("failure", (
+    {"choices": [{"finish_reason": "abort"}]},
+    {"status": "failed"},
+    {"error": {"message": "prefill aborted"}},
+))
+def test_aborted_prefill_never_reaches_decode_and_recovers(router_http, tmp_path, monkeypatch, path, stream, failure):
+    configure(tmp_path, monkeypatch, router_http)
+
+    async def run():
+        async with TestClient(TestServer(server.create_app())) as client:
+            body = payload(path, stream)
+            body["metadata"] = {"fixture_prefill_failure": failure}
+            start = len(router_http.calls)
+            reply = await client.post("/v1/" + path, json=body)
+            raw = await reply.text()
+            assert reply.status == 503, raw
+            # Shim keeps the public 503 contract and sanitizes backend details.
+            error = json.loads(raw)["error"]
+            if path == "messages":
+                assert error["type"] == "api_error"
+            else:
+                assert error["code"] == "service_unavailable"
+            assert [c[0] for c in router_http.calls[start:]] == ["P"]
+            start = len(router_http.calls)
+            recovered = await client.post("/v1/" + path, json=payload(path, stream))
+            raw = await recovered.text()
+            assert recovered.status == 200 and "OK" in raw, raw
+            assert [c[0] for c in router_http.calls[start:]] == ["P", "D"]
+    asyncio.run(run())
+
+
 def test_alias_catalog_unknown_model_and_count_endpoint(router_http, tmp_path, monkeypatch):
     configure(tmp_path, monkeypatch, router_http)
 

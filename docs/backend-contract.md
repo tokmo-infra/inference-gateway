@@ -14,7 +14,7 @@
 - `backend_bindings` 按后端注册模型名配置 `target`、`namespace`、`profile`、`version`、`endpoints` 和 owner。每个 binding 必须有非空的显式 `model_routes`。模型列表包含已配置路由及其别名；新配置中未知模型返回 404，避免误入默认模型。
 - 本实现以进程环境 `SHIM_BINDING_TENANT` 表示**入口已隔离的固定租户**，`SHIM_BINDING_KEY_FILE` 指向 32–4096 字节密钥文件。多租户公开入口的认证上下文注入尚未接入；不能把整个共享入口标成一个租户。公网 TLS、鉴权、客户限流仍由现有入口负责。
 - 客户 `Authorization`、`x-api-key`、租户/请求/会话与 Dynamo 内部头不会原样送入新后端。需要上游认证时，用 binding 的 `upstream_api_key_env` 指定服务凭证环境变量。客户 `nvext`、`cache_salt` 不能覆盖受信策略。Dynamo 收到 HMAC 命名空间；Router 收到受信 `cache_salt`，客户显式 salt 作为租户内子分区参与 HMAC，不能覆盖租户范围。
-- 目前 HTTP 接入不从客户头构造逻辑会话键；不宣称会话亲和已验收。backend owner 的 Router 历史要求固定 Router/原有鉴权作用域；跨租户或跨池历史迁移另行接入。
+- Dynamo binding 可显式配置 `session_affinity_header: "X-Session-ID"`，也支持选择 `Thread-ID` 或 `X-Claude-Code-Session-ID`。缺省关闭。Shim 校验唯一、非空、最多 1024 UTF-8 字节的头值，将其与可信租户及模型 namespace 经 HMAC 派生为 `X-Dynamo-Session-ID`；原始值不传后端。同会话跨轮、跨 Shim 节点保持稳定（须共用绑定密钥/配置），不同租户或 namespace 隔离。该值只表示租户内路由偏好，不授权读取历史、不改变缓存作用域，也不从 request ID 或 previous_response_id 推导。客户的 `X-Dynamo-*` 始终剥离；重复/下划线歧义头返回 400。Router binding 暂不支持此配置，其历史仍要求固定 Router/原有鉴权作用域。
 - `timeout_seconds` 缺省或 null 时不增加整体请求期限，与现役 Shim 一致；需要期限时显式配置正数秒，覆盖媒体处理和后端调用。K31 按官方增加 900 秒首响应/上游读取超时；持续有数据的 SSE 不按总时长截断。连接超时仍为 10 秒。客户端断开取消转发任务并关闭上游；取消和超时均不在生成开始后重试。
 
 ## Dynamo 公开协议投影

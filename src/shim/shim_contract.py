@@ -21,6 +21,7 @@ from .response_history import HistoryError, HistoryEvents, HistoryTurn, is_shim_
 from .shim_media_adapter import ShimMediaError
 from .shim_projection import BackendProtocolError, NativeSSEGuard, SSEProjection, project_response
 from .shim_protocol import ProtocolError
+from .shim_session import logical_session_key
 from . import kimi_policy
 
 try:
@@ -119,7 +120,11 @@ class ContractGateway:
                 raise ValueError("public Dynamo binding requires measured usage")
             if not rules.get("model_routes", {}).get(model):
                 raise ValueError("contract binding requires an explicit model route")
-            identity = TrustedRequestContext(self.tenant, request_id)
+            session_header = config.get('session_affinity_header')
+            if session_header is not None and not dynamo:
+                raise ValueError('session_affinity_header requires a Dynamo binding')
+            identity = TrustedRequestContext(self.tenant, request_id,
+                logical_session_key(request.headers, session_header))
             scope = _opaque_id(self.key, "response-history", self.tenant, selected.namespace,
                                selected.profile, selected.version, selected.binding_id)
             store, previous, history_turn = False, None, None

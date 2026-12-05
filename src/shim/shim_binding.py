@@ -3,7 +3,8 @@
 Build a BindingConfig from server configuration and a TrustedRequestContext
 from the authentication, request ID and history layers. Pass them, with the
 parsed client header pairs, to bind_request(). Never construct either object
-from client-supplied routing, tenant, request ID or session fields. This module
+from raw client-supplied routing, tenant, request ID or session fields. The
+session adapter may admit a tenant-local affinity hint before binding. This module
 does not resolve models, authorize continuation IDs or dispatch requests.
 """
 
@@ -80,8 +81,9 @@ class BindingConfig:
 class TrustedRequestContext:
     """Authenticated tenant, Shim request ID and optional authorized session key.
 
-    The logical key is supplied by trusted session or history code after any
-    ownership checks. Use None when no such key is available. Request IDs and
+    The logical key is supplied by trusted session code after admitting a
+    tenant-local routing hint, or history code after ownership checks. It does
+    not itself authorize reading history. Use None when unavailable. Request IDs and
     public response continuation IDs are not logical session keys.
     """
 

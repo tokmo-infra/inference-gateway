@@ -1,0 +1,456 @@
+"""Bounded image/video conversion jobs over a local Unix socket."""
+import argparse
+import asyncio
+import base64
+from collections import deque
+from contextlib import suppress
+from dataclasses import dataclass, field
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import sys
+import tempfile
+import time
+import warnings
+
+from aiohttp import web
+try:
+    from asyncio import timeout
+except ImportError:  # Python 3.10 uses the aiohttp runtime dependency.
+    from async_timeout import timeout
+from .media_formats import (ANIM_TYPES, IMAGE_PROFILES, IMAGE_TYPES, VIDEO_INPUT, VIDEO_PROFILES,
+                           VIDEO_TYPES, job_digest, upload_digest, KIMI_PROFILE,
+                           KIMI_INPUT, KIMI_PROCESS_SECONDS, DEEPSEEK_INPUT, DEEPSEEK_PIXELS,
+                           DEEPSEEK_PROCESS_SECONDS, DEEPSEEK_QUEUE_SECONDS, DEEPSEEK_DECODE_MEMORY)
+from .video_preprocess import PROFILE as GLM_FRAMES, MAX_INPUT_BYTES as GLM_FRAME_INPUT
+
+MIB = 1 << 20
+# Resident per-instance limits. Spool reservations include outputs/animation scratch.
+DEFAULT = {
+    'image': (16, 8, .2, 3., 40*MIB, 88*MIB, 4*1024*MIB),
+    'video': (4, 2, .5, 20., VIDEO_INPUT, 448*MIB, 8*1024*MIB),
+}
+MIMES = {'image': frozenset(IMAGE_TYPES), 'video': VIDEO_TYPES.keys() | ANIM_TYPES.keys()}
+BAD_REQUEST = {'invalid_media','media_is_animated','unsupported_animation','media_too_large',
+               'unsupported_media_type','invalid_or_oversized_video','video_reference_unsupported'}
+TTL = 60.0
+READ_TIMEOUT = 8.0
+
+
+def error(code, status):
+    return web.json_response({'error': code}, status=status)
+
+
+def deepseek_decode_bytes(path, mime):
+    """Read dimensions only; reserve full-decode memory before starting a codec."""
+    from PIL import Image
+    import pillow_heif
+    pillow_heif.register_heif_opener(thumbnails=False, decode_threads=1)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', Image.DecompressionBombWarning)
+        try:
+            with Image.open(path, formats=[IMAGE_TYPES[mime]]) as im:
+                pixels = im.width * im.height
+                if pixels > DEEPSEEK_PIXELS:
+                    raise ValueError('media_source_pixels_exceeded')
+                # Source, RGB/RGBA conversion, resize scratch, and encoder overhead.
+                return pixels * 16 + 64 * MIB
+        except Image.DecompressionBombError as exc:
+            raise ValueError('media_source_pixels_exceeded') from exc
+
+
+@dataclass
+class Job:
+    key: str
+    mime: str
+    path: Path
+    deadline: float
+    charged: int
+    queued_at: float
+    profile: str
+    scope: str
+    started_at: float = 0.0
+    changed: bool = False
+    queued: bool = True
+    finished: float = 0.0
+    status: int = 202
+    value: str = ''
+    readers: int = 0
+    done: asyncio.Event = field(default_factory=asyncio.Event)
+    lookup_key: str = ''
+    decode_bytes: int = 0
+
+
+class Service:
+    def __init__(self, cfg, spool):
+        self.args = cfg
+        self.spool = spool
+        _, _, self.wait, self.timeout, self.max_input, self.reservation, self.max_spool = DEFAULT[cfg.kind]
+        self.queue = deque()
+        self.available = asyncio.Event()
+        self.jobs = {}
+        self.lookup_jobs = {}
+        self.uploading = self.running = self.reserved = 0
+        self.max_running = self.max_queued = 0
+        self.decode_bytes = self.max_decode_bytes = 0
+        self.counters = {'accepted':0,'reused':0,'lookup_hit':0,'lookup_miss':0,'upload_bytes':0,
+                         'ok':0,'converted':0,'bad':0,'timeout':0,'busy':0}
+        self.workers = []
+
+    def release(self, path, amount):
+        shutil.rmtree(path, ignore_errors=True)
+        self.reserved -= amount
+
+    def forget(self, job):
+        self.jobs.pop(job.key)
+        if job.lookup_key:
+            self.lookup_jobs.pop(job.lookup_key, None)
+        self.release(job.path, job.charged)
+
+    def index(self, job, lookup_key):
+        if lookup_key:
+            job.lookup_key = lookup_key
+            self.lookup_jobs[lookup_key] = job
+
+    def reap(self):
+        now = time.monotonic()
+        for job in list(self.jobs.values()):
+            if job.finished and now - job.finished >= TTL and not job.readers:
+                self.forget(job)
+
+    def make_room(self, reservation):
+        if self.reserved + reservation <= self.max_spool and len(self.jobs) < 2048:
+            return
+        finished = sorted((j for j in self.jobs.values() if j.finished and not j.readers),
+                          key=lambda j: j.finished)
+        for job in finished:
+            self.forget(job)
+            if self.reserved + reservation <= self.max_spool and len(self.jobs) < 2048:
+                break
+
+    async def start(self, app):
+        self.workers = [asyncio.create_task(self.worker()) for _ in range(self.args.workers)]
+        self.workers.append(asyncio.create_task(self.sweeper()))
+
+    async def stop(self, app):
+        for work in self.workers:
+            work.cancel()
+        await asyncio.gather(*self.workers, return_exceptions=True)
+
+    async def sweeper(self):
+        while True:
+            await asyncio.sleep(1)
+            self.reap()
+
+    def finish(self, job, status, value):
+        job.status = status
+        job.value = value
+        job.finished = time.monotonic()
+        job.done.set()
+        self.counters['ok' if status == 200 else 'timeout' if status in (503, 504) else 'bad'] += 1
+
+    def settle_spool(self, job):
+        shutil.rmtree(job.path/'scratch', ignore_errors=True)
+        (job.path/'src').unlink(missing_ok=True)
+        if job.status != 200:
+            (job.path/'out').unlink(missing_ok=True)
+        keep = (job.path/'out').stat().st_size if job.status == 200 else 0
+        self.reserved -= job.charged - keep
+        job.charged = keep
+
+    def expire(self, job):
+        if job.queued:
+            self.queue.remove(job)
+            job.queued = False
+            self.finish(job, 503, 'media_queue_timeout')
+            self.settle_spool(job)
+            self.available.set()
+
+    async def worker(self):
+        while True:
+            while True:
+                job = next((job for job in self.queue
+                            if self.decode_bytes + job.decode_bytes <= DEEPSEEK_DECODE_MEMORY), None)
+                if job is not None:
+                    self.queue.remove(job)
+                    break
+                self.available.clear()
+                await self.available.wait()
+            job.queued = False
+            if time.monotonic() >= job.deadline:
+                self.finish(job, 503, 'media_queue_timeout')
+                self.settle_spool(job)
+                continue
+            self.running += 1
+            self.decode_bytes += job.decode_bytes
+            self.max_decode_bytes = max(self.max_decode_bytes, self.decode_bytes)
+            self.max_running = max(self.max_running, self.running)
+            job.started_at = time.monotonic()
+            try:
+                await self.convert(job)
+            finally:
+                self.running -= 1
+                self.decode_bytes -= job.decode_bytes
+                self.available.set()
+
+    async def convert(self, job):
+        path = job.path
+        proc = None
+        try:
+            cmd = (sys.executable, '-m', 'shim_media.codec', self.args.kind,
+                   job.mime, str(path/'src'), str(path/'out'), str(path/'scratch'), '--profile', job.profile)
+            proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE,
+                                                        stderr=asyncio.subprocess.DEVNULL,
+                                                        start_new_session=True)
+            seconds = (KIMI_PROCESS_SECONDS if job.profile == KIMI_PROFILE else
+                       DEEPSEEK_PROCESS_SECONDS if job.profile == 'deepseek' else self.timeout)
+            out, _ = await asyncio.wait_for(proc.communicate(), seconds)
+            result = json.loads(out) if proc.returncode == 0 else {}
+            if result.get('mime') and (path/'out').is_file():
+                job.changed = bool(result.get('changed'))
+                self.counters['converted'] += job.changed
+                self.finish(job, 200, result['mime'])
+            elif result.get('error') in BAD_REQUEST:
+                self.finish(job, 400, result['error'])
+            elif result.get('error') == 'media_conversion_timeout':
+                self.finish(job, 504, result['error'])
+            else:
+                self.finish(job, 502, 'media_worker_failed')
+        except asyncio.TimeoutError:
+            self.finish(job, 504, 'media_conversion_timeout')
+        except (OSError, ValueError):
+            self.finish(job, 502, 'media_worker_failed')
+        finally:
+            if proc and proc.returncode is None:
+                with suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                await proc.wait()
+            self.settle_spool(job)
+
+    async def submit(self, request):
+        mime = request.headers.get('Content-Type', '').lower()
+        scope = request.headers.get('X-Media-Scope', '')
+        profile = request.headers.get('X-Media-Profile', 'default')
+        reference = (self.args.kind == 'video' and profile == GLM_FRAMES
+                     and getattr(self.args, 'reference_video', False))
+        if not reference and profile not in (IMAGE_PROFILES if self.args.kind == 'image' else VIDEO_PROFILES):
+            return error('invalid_media_profile',400)
+        if reference and mime != 'video/mp4':
+            return error('unsupported_media_type', 400)
+        if mime not in MIMES[self.args.kind]:
+            return error('unsupported_media_type', 400)
+        # Stable opaque scope, never a raw URL, message or authentication token.
+        if not re.fullmatch(r'[a-f0-9]{64}', scope):
+            return error('invalid_media_scope', 400)
+        if request.headers.get('Content-Encoding', 'identity') != 'identity':
+            return error('unsupported_media_encoding', 400)
+        kimi = profile == KIMI_PROFILE
+        deepseek = profile == 'deepseek'
+        input_limit = (KIMI_INPUT if kimi else DEEPSEEK_INPUT if deepseek else
+                       GLM_FRAME_INPUT if reference else self.max_input)
+        reservation = (max(self.reservation, 2*input_limit + 2*KIMI_INPUT) if kimi else
+                       DEEPSEEK_INPUT + 8*MIB if deepseek else self.reservation)
+        busy_status = 429 if kimi else 503
+        # Production K31 admitted three requests per worker and waited for an
+        # active slot without the generic Worker's 0.2/0.5-second queue expiry.
+        admission_limit = self.args.workers * 3 if kimi else self.args.workers + self.args.queue
+        if request.content_length is not None and not 0 < request.content_length <= input_limit:
+            return error('media_too_large', 413)
+        expected = request.headers.get('X-Media-Key')
+        if expected is not None and not re.fullmatch(r'[a-f0-9]{64}',expected):
+            return error('invalid_media_digest',400)
+        self.reap()
+        self.make_room(reservation)
+        if (self.uploading + self.running + len(self.queue) >= admission_limit
+                or self.reserved + reservation > self.max_spool or len(self.jobs) >= 2048):
+            self.counters['busy'] += 1
+            return error('media_queue_full', busy_status)
+        self.uploading += 1
+        self.reserved += reservation
+        path = None
+        owned = False
+        digest = job_digest(self.args.kind, profile, scope, mime)
+        wire_digest = upload_digest(self.args.kind, profile, scope, mime) if expected else None
+        carry = b''
+        try:
+            path = Path(tempfile.mkdtemp(prefix='job-', dir=self.spool))
+            size = 0
+            with (path/'src').open('wb') as f:
+                # One deadline for the upload, without a new asyncio task and
+                # timer for each 64 KiB chunk. Codec inputs and keys are unchanged.
+                async with timeout(KIMI_PROCESS_SECONDS if kimi else DEEPSEEK_PROCESS_SECONDS if deepseek else READ_TIMEOUT):
+                    async for chunk in request.content.iter_chunked(65536):
+                        size += len(chunk)
+                        self.counters['upload_bytes'] += len(chunk)
+                        if size > input_limit:
+                            return error('media_too_large', 413)
+                        digest.update(chunk)
+                        if wire_digest is not None:
+                            enc = carry + chunk
+                            full = len(enc)//3*3
+                            wire_digest.update(base64.b64encode(enc[:full]))
+                            carry = enc[full:]
+                        f.write(chunk)
+            if not size:
+                return error('invalid_media', 400)
+            key = digest.hexdigest()
+            if wire_digest is not None:
+                wire_digest.update(base64.b64encode(carry))
+                if not hmac.compare_digest(wire_digest.hexdigest(),expected):
+                    return error('invalid_media_digest', 400)
+            old = self.jobs.get(key)
+            if old is not None and old.status not in (429, 502, 503, 504):
+                self.index(old,expected)
+                self.counters['reused'] += 1
+                return web.json_response({'id': key}, status=202)
+            if old is not None:
+                self.forget(old)
+            decode_bytes = 0
+            if deepseek:
+                try:
+                    decode_bytes = await asyncio.to_thread(deepseek_decode_bytes, path/'src', mime)
+                except ValueError as exc:
+                    return error('media_source_pixels_exceeded' if str(exc) == 'media_source_pixels_exceeded' else 'invalid_media',
+                                 413 if str(exc) == 'media_source_pixels_exceeded' else 400)
+                except Exception:
+                    return error('invalid_media', 400)
+            if self.running + len(self.queue) >= admission_limit:
+                self.counters['busy'] += 1
+                return error('media_queue_full', busy_status)
+            now = time.monotonic()
+            queue_seconds = DEEPSEEK_QUEUE_SECONDS if deepseek else self.wait
+            job = Job(key, mime, path, float('inf') if kimi else now+queue_seconds,
+                      reservation, now, profile, scope, decode_bytes=decode_bytes)
+            self.jobs[key] = job
+            self.index(job,expected)
+            owned = True
+            self.queue.append(job)
+            self.available.set()
+            if not kimi:
+                asyncio.get_running_loop().call_later(queue_seconds, self.expire, job)
+            self.max_queued = max(self.max_queued, max(0, self.running+len(self.queue)-self.args.workers))
+            self.counters['accepted'] += 1
+            return web.json_response({'id': key}, status=202)
+        except asyncio.TimeoutError:
+            return error('media_upload_timeout', 408)
+        except OSError:
+            return error('media_spool_unavailable', 503)
+        finally:
+            self.uploading -= 1
+            if not owned:
+                if path is not None:
+                    self.release(path, reservation)
+                else:
+                    self.reserved -= reservation
+
+    async def lookup(self, request):
+        # Key lookup is restricted to the same trusted Shim context. In-flight
+        # jobs can be joined; a cached transient error can be retried by POST.
+        job = self.lookup_jobs.get(request.match_info['key'])
+        if (job is None or job.status in (429,502,503,504)
+                or job.finished and time.monotonic()-job.finished >= TTL
+                or not hmac.compare_digest(job.scope.encode(), request.headers.get('X-Media-Scope','').encode())
+                or job.profile != request.headers.get('X-Media-Profile')
+                or job.mime != request.headers.get('X-Media-Type')):
+            self.counters['lookup_miss'] += 1
+            return error('media_job_not_found', 404)
+        self.counters['lookup_hit'] += 1
+        self.counters['reused'] += 1
+        return await self.serve(request, job)
+
+    async def result(self, request):
+        key = request.match_info['key']
+        job = self.jobs.get(key)
+        if job is None or not hmac.compare_digest(job.scope.encode(), request.headers.get('X-Media-Scope', '').encode()):
+            return error('media_job_not_found', 404)
+        return await self.serve(request, job)
+
+    async def serve(self, request, job):
+        job.readers += 1
+        try:
+            if not job.finished and request.query.get('wait') == '1':
+                with suppress(asyncio.TimeoutError):
+                    wait_seconds = (None if job.profile == KIMI_PROFILE else
+                                    DEEPSEEK_QUEUE_SECONDS + DEEPSEEK_PROCESS_SECONDS + .3
+                                    if job.profile == 'deepseek' else self.wait + self.timeout + .3)
+                    async with timeout(wait_seconds):
+                        await job.done.wait()
+            return await self.send_result(request, job)
+        finally:
+            job.readers -= 1
+
+    async def send_result(self, request, job):
+        if not job.finished:
+            return web.json_response({'state':'working'}, status=202)
+        if job.status != 200:
+            return error(job.value, job.status)
+        if not job.changed and request.query.get('skip_unchanged') == '1':
+            return web.Response(status=204, headers={'X-Media-Type':job.value})
+        with (job.path/'out').open('rb') as f:
+            resp = web.StreamResponse(headers={'Content-Type':job.value,
+                'X-Media-Changed':'1' if job.changed else '0',
+                'X-Media-Queue-Ms':f'{(job.started_at-job.queued_at)*1000:.3f}',
+                'X-Media-Convert-Ms':f'{(job.finished-job.started_at)*1000:.3f}',
+                'Content-Length':str(os.fstat(f.fileno()).st_size)})
+            await resp.prepare(request)
+            while data := f.read(65536):
+                await resp.write(data)
+            await resp.write_eof()
+            return resp
+
+    async def health(self, request):
+        return web.json_response({'kind':self.args.kind,'workers':self.args.workers,'queue_limit':self.args.queue,
+            'running':self.running,'queued':max(0,self.running+len(self.queue)-self.args.workers),'uploading':self.uploading,
+            'max_running':self.max_running,'max_queued':self.max_queued,'reserved_bytes':self.reserved,
+            'decode_reserved_bytes':self.decode_bytes,'max_decode_reserved_bytes':self.max_decode_bytes,
+            'decode_budget_bytes':DEEPSEEK_DECODE_MEMORY,
+            **self.counters})
+
+
+def main():
+    arg = argparse.ArgumentParser()
+    arg.add_argument('--socket', required=True, type=Path)
+    arg.add_argument('--spool', required=True, type=Path)
+    arg.add_argument('--reference-video', action='store_true', help='Enable offline GLM artifact jobs on this socket')
+    for kind,(workers,queue,*_) in DEFAULT.items():
+        arg.add_argument('--'+kind+'-workers',type=int,default=workers)
+        arg.add_argument('--'+kind+'-queue',type=int,default=queue)
+    a = arg.parse_args()
+    a.spool.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # The directory belongs to this instance; state must not share a directory with another worker service.
+    import fcntl
+    with (a.spool/'.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        a.socket.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
+        if a.socket.exists():
+            raise RuntimeError('socket path already exists; remove a stale socket after confirming no listener')
+        os.umask(0o007)
+        app = web.Application(client_max_size=VIDEO_INPUT, handler_args={'auto_decompress':False})
+        for kind,(max_workers,max_queue,*_) in DEFAULT.items():
+            workers,queue=getattr(a,kind+'_workers'),getattr(a,kind+'_queue')
+            if not 1<=workers<=max_workers or not 1<=queue<=max_queue:
+                arg.error('worker or queue limit exceeds the validated design cap')
+            spool=a.spool/kind
+            spool.mkdir(mode=0o700,exist_ok=True)
+            for old in spool.glob('job-*'):
+                if old.is_dir() and not old.is_symlink():shutil.rmtree(old)
+            svc=Service(argparse.Namespace(kind=kind,workers=workers,queue=queue,
+                                           reference_video=a.reference_video),spool)
+            app.on_startup.append(svc.start)
+            app.on_cleanup.append(svc.stop)
+            prefix='/'+kind
+            app.add_routes([web.post(prefix+'/v1/jobs',svc.submit),
+                web.get(prefix+'/v1/jobs/{key:[a-f0-9]{64}}',svc.result),
+                web.get(prefix+'/v1/lookup/{key:[a-f0-9]{64}}',svc.lookup),web.get(prefix+'/health',svc.health)])
+        try:
+            web.run_app(app, path=str(a.socket), access_log=None, handler_cancellation=True, print=None)
+        finally:
+            a.socket.unlink(missing_ok=True)
+
+
+if __name__ == '__main__':
+    main()

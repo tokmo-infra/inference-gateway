@@ -1,0 +1,23 @@
+[Unit]
+Description=Tokmo inference gateway (internal HTTP Shim)
+After=network.target
+
+[Service]
+Type=simple
+User=shim
+Group=shim
+WorkingDirectory=/opt/shim
+EnvironmentFile=/etc/shim/shim.env
+ExecStart=/opt/shim/current/scripts/start-shim
+Restart=always
+RestartSec=2s
+KillMode=control-group
+TimeoutStopSec=90s
+LimitNOFILE=131072
+NoNewPrivileges=true
+PrivateTmp=true
+StateDirectory=shim-history
+StateDirectoryMode=0700
+
+[Install]
+WantedBy=multi-user.target

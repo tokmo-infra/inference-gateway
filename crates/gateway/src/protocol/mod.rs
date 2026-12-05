@@ -1,0 +1,33 @@
+pub mod diagnostics;
+pub mod errors;
+pub mod responses;
+pub mod stream;
+pub mod tools;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Api {
+    Chat,
+    Responses,
+    Messages,
+    CountTokens,
+}
+
+impl Api {
+    pub fn from_endpoint(path: &str) -> Option<Self> {
+        match path.trim_start_matches("/v1/") {
+            "chat/completions" => Some(Self::Chat),
+            "responses" => Some(Self::Responses),
+            "messages" => Some(Self::Messages),
+            "messages/count_tokens" => Some(Self::CountTokens),
+            _ => None,
+        }
+    }
+    pub fn endpoint(self) -> &'static str {
+        match self {
+            Self::Chat => "chat/completions",
+            Self::Responses => "responses",
+            Self::Messages => "messages",
+            Self::CountTokens => "messages/count_tokens",
+        }
+    }
+}

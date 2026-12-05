@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+prefix=${SHIM_MEDIA_HOME:-/opt/shim-media/current}
+if [ -z "${SHIM_MEDIA_FFMPEG:-}" ]; then
+    SHIM_MEDIA_FFMPEG=$("$prefix/venv/bin/python" -c 'from imageio_ffmpeg import get_ffmpeg_exe; print(get_ffmpeg_exe())')
+    export SHIM_MEDIA_FFMPEG
+fi
+exec "$prefix/venv/bin/shim-media" --socket "${SHIM_MEDIA_SOCKET:-/run/shim-media/jobs.sock}" --spool "${SHIM_MEDIA_SPOOL:-/var/cache/shim-media}" "$@"

@@ -1,0 +1,1509 @@
+{
+  "source": "outputs/ds41-sampling-audit-20261204/shim-a1.json",
+  "source_sha256": "b6360a253f2bef64b1009cf079612d3a42cdf6b7639fe2d45b75a745505b1de5",
+  "note": "Only control fields and archived HTTP status; prompts, responses, IDs, hosts removed. Both public Shim snapshots agree.",
+  "cases": [
+    {
+      "id": "chat-True-False-omitted",
+      "api": "chat",
+      "controls": {
+        "stream": false,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "enabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-True-False-null",
+      "api": "chat",
+      "controls": {
+        "stream": false,
+        "temperature": null,
+        "top_p": null,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "enabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-True-False-temperature-0",
+      "api": "chat",
+      "controls": {
+        "stream": false,
+        "temperature": 0,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "enabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-True-False-temperature-0.1",
+      "api": "chat",
+      "controls": {
+        "stream": false,
+        "temperature": 0.1,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "enabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-True-False-temperature-0.7",
+      "api": "chat",
+      "controls": {
+        "stream": false,
+        "temperature": 0.7,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "enabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-True-False-temperature-1",
+      "api": "chat",
+      "controls": {
+        "stream": false,
+        "temperature": 1,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "enabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-True-False-temperature-1.5",
+      "api": "chat",
+      "controls": {
+        "stream": false,
+        "temperature": 1.5,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "enabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-True-False-temperature-2",
+      "api": "chat",
+      "controls": {
+        "stream": false,
+        "temperature": 2,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "enabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-True-False-top-p-0.01",
+      "api": "chat",
+      "controls": {
+        "stream": false,
+        "top_p": 0.01,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "enabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-True-False-top-p-0.5",
+      "api": "chat",
+      "controls": {
+        "stream": false,
+        "top_p": 0.5,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "enabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-True-False-top-p-1",
+      "api": "chat",
+      "controls": {
+        "stream": false,
+        "top_p": 1,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "enabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-True-False-combined",
+      "api": "chat",
+      "controls": {
+        "stream": false,
+        "temperature": 0.7,
+        "top_p": 0.9,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "enabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-True-True-omitted",
+      "api": "chat",
+      "controls": {
+        "stream": true,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "enabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-True-True-null",
+      "api": "chat",
+      "controls": {
+        "stream": true,
+        "temperature": null,
+        "top_p": null,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "enabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-True-True-temperature-0",
+      "api": "chat",
+      "controls": {
+        "stream": true,
+        "temperature": 0,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "enabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-True-True-temperature-0.1",
+      "api": "chat",
+      "controls": {
+        "stream": true,
+        "temperature": 0.1,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "enabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-True-True-temperature-0.7",
+      "api": "chat",
+      "controls": {
+        "stream": true,
+        "temperature": 0.7,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "enabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-True-True-temperature-1",
+      "api": "chat",
+      "controls": {
+        "stream": true,
+        "temperature": 1,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "enabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-True-True-temperature-1.5",
+      "api": "chat",
+      "controls": {
+        "stream": true,
+        "temperature": 1.5,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "enabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-True-True-temperature-2",
+      "api": "chat",
+      "controls": {
+        "stream": true,
+        "temperature": 2,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "enabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-True-True-top-p-0.01",
+      "api": "chat",
+      "controls": {
+        "stream": true,
+        "top_p": 0.01,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "enabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-True-True-top-p-0.5",
+      "api": "chat",
+      "controls": {
+        "stream": true,
+        "top_p": 0.5,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "enabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-True-True-top-p-1",
+      "api": "chat",
+      "controls": {
+        "stream": true,
+        "top_p": 1,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "enabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-True-True-combined",
+      "api": "chat",
+      "controls": {
+        "stream": true,
+        "temperature": 0.7,
+        "top_p": 0.9,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "enabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-True-False-negative-temperature",
+      "api": "chat",
+      "controls": {
+        "stream": false,
+        "temperature": -0.1,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "enabled"
+        }
+      },
+      "http": 400
+    },
+    {
+      "id": "chat-True-False-temperature-over-2",
+      "api": "chat",
+      "controls": {
+        "stream": false,
+        "temperature": 2.1,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "enabled"
+        }
+      },
+      "http": 400
+    },
+    {
+      "id": "chat-True-False-top-p-zero",
+      "api": "chat",
+      "controls": {
+        "stream": false,
+        "top_p": 0,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "enabled"
+        }
+      },
+      "http": 400
+    },
+    {
+      "id": "chat-True-False-top-p-over-1",
+      "api": "chat",
+      "controls": {
+        "stream": false,
+        "top_p": 1.1,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "enabled"
+        }
+      },
+      "http": 400
+    },
+    {
+      "id": "chat-False-False-omitted",
+      "api": "chat",
+      "controls": {
+        "stream": false,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-False-False-null",
+      "api": "chat",
+      "controls": {
+        "stream": false,
+        "temperature": null,
+        "top_p": null,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-False-False-temperature-0",
+      "api": "chat",
+      "controls": {
+        "stream": false,
+        "temperature": 0,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-False-False-temperature-0.1",
+      "api": "chat",
+      "controls": {
+        "stream": false,
+        "temperature": 0.1,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-False-False-temperature-0.7",
+      "api": "chat",
+      "controls": {
+        "stream": false,
+        "temperature": 0.7,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-False-False-temperature-1",
+      "api": "chat",
+      "controls": {
+        "stream": false,
+        "temperature": 1,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-False-False-temperature-1.5",
+      "api": "chat",
+      "controls": {
+        "stream": false,
+        "temperature": 1.5,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-False-False-temperature-2",
+      "api": "chat",
+      "controls": {
+        "stream": false,
+        "temperature": 2,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-False-False-top-p-0.01",
+      "api": "chat",
+      "controls": {
+        "stream": false,
+        "top_p": 0.01,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-False-False-top-p-0.5",
+      "api": "chat",
+      "controls": {
+        "stream": false,
+        "top_p": 0.5,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-False-False-top-p-1",
+      "api": "chat",
+      "controls": {
+        "stream": false,
+        "top_p": 1,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-False-False-combined",
+      "api": "chat",
+      "controls": {
+        "stream": false,
+        "temperature": 0.7,
+        "top_p": 0.9,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-False-True-omitted",
+      "api": "chat",
+      "controls": {
+        "stream": true,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-False-True-null",
+      "api": "chat",
+      "controls": {
+        "stream": true,
+        "temperature": null,
+        "top_p": null,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-False-True-temperature-0",
+      "api": "chat",
+      "controls": {
+        "stream": true,
+        "temperature": 0,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-False-True-temperature-0.1",
+      "api": "chat",
+      "controls": {
+        "stream": true,
+        "temperature": 0.1,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-False-True-temperature-0.7",
+      "api": "chat",
+      "controls": {
+        "stream": true,
+        "temperature": 0.7,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-False-True-temperature-1",
+      "api": "chat",
+      "controls": {
+        "stream": true,
+        "temperature": 1,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-False-True-temperature-1.5",
+      "api": "chat",
+      "controls": {
+        "stream": true,
+        "temperature": 1.5,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-False-True-temperature-2",
+      "api": "chat",
+      "controls": {
+        "stream": true,
+        "temperature": 2,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-False-True-top-p-0.01",
+      "api": "chat",
+      "controls": {
+        "stream": true,
+        "top_p": 0.01,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-False-True-top-p-0.5",
+      "api": "chat",
+      "controls": {
+        "stream": true,
+        "top_p": 0.5,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-False-True-top-p-1",
+      "api": "chat",
+      "controls": {
+        "stream": true,
+        "top_p": 1,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-False-True-combined",
+      "api": "chat",
+      "controls": {
+        "stream": true,
+        "temperature": 0.7,
+        "top_p": 0.9,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "chat-False-False-negative-temperature",
+      "api": "chat",
+      "controls": {
+        "stream": false,
+        "temperature": -0.1,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "http": 400
+    },
+    {
+      "id": "chat-False-False-temperature-over-2",
+      "api": "chat",
+      "controls": {
+        "stream": false,
+        "temperature": 2.1,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "http": 400
+    },
+    {
+      "id": "chat-False-False-top-p-zero",
+      "api": "chat",
+      "controls": {
+        "stream": false,
+        "top_p": 0,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "http": 400
+    },
+    {
+      "id": "chat-False-False-top-p-over-1",
+      "api": "chat",
+      "controls": {
+        "stream": false,
+        "top_p": 1.1,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "http": 400
+    },
+    {
+      "id": "responses-True-False-omitted",
+      "api": "responses",
+      "controls": {
+        "stream": false,
+        "max_output_tokens": 2048,
+        "store": false,
+        "reasoning": {
+          "effort": "low"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "responses-True-False-temperature-0",
+      "api": "responses",
+      "controls": {
+        "stream": false,
+        "temperature": 0,
+        "max_output_tokens": 2048,
+        "store": false,
+        "reasoning": {
+          "effort": "low"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "responses-True-False-temperature-2",
+      "api": "responses",
+      "controls": {
+        "stream": false,
+        "temperature": 2,
+        "max_output_tokens": 2048,
+        "store": false,
+        "reasoning": {
+          "effort": "low"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "responses-True-False-top-p-0.01",
+      "api": "responses",
+      "controls": {
+        "stream": false,
+        "top_p": 0.01,
+        "max_output_tokens": 2048,
+        "store": false,
+        "reasoning": {
+          "effort": "low"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "responses-True-False-combined",
+      "api": "responses",
+      "controls": {
+        "stream": false,
+        "temperature": 0.7,
+        "top_p": 0.9,
+        "max_output_tokens": 2048,
+        "store": false,
+        "reasoning": {
+          "effort": "low"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "responses-True-True-omitted",
+      "api": "responses",
+      "controls": {
+        "stream": true,
+        "max_output_tokens": 2048,
+        "store": false,
+        "reasoning": {
+          "effort": "low"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "responses-True-True-temperature-0",
+      "api": "responses",
+      "controls": {
+        "stream": true,
+        "temperature": 0,
+        "max_output_tokens": 2048,
+        "store": false,
+        "reasoning": {
+          "effort": "low"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "responses-True-True-temperature-2",
+      "api": "responses",
+      "controls": {
+        "stream": true,
+        "temperature": 2,
+        "max_output_tokens": 2048,
+        "store": false,
+        "reasoning": {
+          "effort": "low"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "responses-True-True-top-p-0.01",
+      "api": "responses",
+      "controls": {
+        "stream": true,
+        "top_p": 0.01,
+        "max_output_tokens": 2048,
+        "store": false,
+        "reasoning": {
+          "effort": "low"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "responses-True-True-combined",
+      "api": "responses",
+      "controls": {
+        "stream": true,
+        "temperature": 0.7,
+        "top_p": 0.9,
+        "max_output_tokens": 2048,
+        "store": false,
+        "reasoning": {
+          "effort": "low"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "responses-True-False-negative-temperature",
+      "api": "responses",
+      "controls": {
+        "stream": false,
+        "temperature": -0.1,
+        "max_output_tokens": 2048,
+        "store": false,
+        "reasoning": {
+          "effort": "low"
+        }
+      },
+      "http": 400
+    },
+    {
+      "id": "responses-True-False-temperature-over-2",
+      "api": "responses",
+      "controls": {
+        "stream": false,
+        "temperature": 2.1,
+        "max_output_tokens": 2048,
+        "store": false,
+        "reasoning": {
+          "effort": "low"
+        }
+      },
+      "http": 400
+    },
+    {
+      "id": "responses-True-False-top-p-zero",
+      "api": "responses",
+      "controls": {
+        "stream": false,
+        "top_p": 0,
+        "max_output_tokens": 2048,
+        "store": false,
+        "reasoning": {
+          "effort": "low"
+        }
+      },
+      "http": 400
+    },
+    {
+      "id": "responses-True-False-top-p-over-1",
+      "api": "responses",
+      "controls": {
+        "stream": false,
+        "top_p": 1.1,
+        "max_output_tokens": 2048,
+        "store": false,
+        "reasoning": {
+          "effort": "low"
+        }
+      },
+      "http": 400
+    },
+    {
+      "id": "responses-False-False-omitted",
+      "api": "responses",
+      "controls": {
+        "stream": false,
+        "max_output_tokens": 2048,
+        "store": false,
+        "reasoning": {
+          "effort": "none"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "responses-False-False-temperature-0",
+      "api": "responses",
+      "controls": {
+        "stream": false,
+        "temperature": 0,
+        "max_output_tokens": 2048,
+        "store": false,
+        "reasoning": {
+          "effort": "none"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "responses-False-False-temperature-2",
+      "api": "responses",
+      "controls": {
+        "stream": false,
+        "temperature": 2,
+        "max_output_tokens": 2048,
+        "store": false,
+        "reasoning": {
+          "effort": "none"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "responses-False-False-top-p-0.01",
+      "api": "responses",
+      "controls": {
+        "stream": false,
+        "top_p": 0.01,
+        "max_output_tokens": 2048,
+        "store": false,
+        "reasoning": {
+          "effort": "none"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "responses-False-False-combined",
+      "api": "responses",
+      "controls": {
+        "stream": false,
+        "temperature": 0.7,
+        "top_p": 0.9,
+        "max_output_tokens": 2048,
+        "store": false,
+        "reasoning": {
+          "effort": "none"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "responses-False-True-omitted",
+      "api": "responses",
+      "controls": {
+        "stream": true,
+        "max_output_tokens": 2048,
+        "store": false,
+        "reasoning": {
+          "effort": "none"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "responses-False-True-temperature-0",
+      "api": "responses",
+      "controls": {
+        "stream": true,
+        "temperature": 0,
+        "max_output_tokens": 2048,
+        "store": false,
+        "reasoning": {
+          "effort": "none"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "responses-False-True-temperature-2",
+      "api": "responses",
+      "controls": {
+        "stream": true,
+        "temperature": 2,
+        "max_output_tokens": 2048,
+        "store": false,
+        "reasoning": {
+          "effort": "none"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "responses-False-True-top-p-0.01",
+      "api": "responses",
+      "controls": {
+        "stream": true,
+        "top_p": 0.01,
+        "max_output_tokens": 2048,
+        "store": false,
+        "reasoning": {
+          "effort": "none"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "responses-False-True-combined",
+      "api": "responses",
+      "controls": {
+        "stream": true,
+        "temperature": 0.7,
+        "top_p": 0.9,
+        "max_output_tokens": 2048,
+        "store": false,
+        "reasoning": {
+          "effort": "none"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "responses-False-False-negative-temperature",
+      "api": "responses",
+      "controls": {
+        "stream": false,
+        "temperature": -0.1,
+        "max_output_tokens": 2048,
+        "store": false,
+        "reasoning": {
+          "effort": "none"
+        }
+      },
+      "http": 400
+    },
+    {
+      "id": "responses-False-False-temperature-over-2",
+      "api": "responses",
+      "controls": {
+        "stream": false,
+        "temperature": 2.1,
+        "max_output_tokens": 2048,
+        "store": false,
+        "reasoning": {
+          "effort": "none"
+        }
+      },
+      "http": 400
+    },
+    {
+      "id": "responses-False-False-top-p-zero",
+      "api": "responses",
+      "controls": {
+        "stream": false,
+        "top_p": 0,
+        "max_output_tokens": 2048,
+        "store": false,
+        "reasoning": {
+          "effort": "none"
+        }
+      },
+      "http": 400
+    },
+    {
+      "id": "responses-False-False-top-p-over-1",
+      "api": "responses",
+      "controls": {
+        "stream": false,
+        "top_p": 1.1,
+        "max_output_tokens": 2048,
+        "store": false,
+        "reasoning": {
+          "effort": "none"
+        }
+      },
+      "http": 400
+    },
+    {
+      "id": "messages-True-False-omitted",
+      "api": "messages",
+      "controls": {
+        "stream": false,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "enabled",
+          "budget_tokens": 1024
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "messages-True-False-temperature-0",
+      "api": "messages",
+      "controls": {
+        "stream": false,
+        "temperature": 0,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "enabled",
+          "budget_tokens": 1024
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "messages-True-False-temperature-2",
+      "api": "messages",
+      "controls": {
+        "stream": false,
+        "temperature": 2,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "enabled",
+          "budget_tokens": 1024
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "messages-True-False-top-p-0.01",
+      "api": "messages",
+      "controls": {
+        "stream": false,
+        "top_p": 0.01,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "enabled",
+          "budget_tokens": 1024
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "messages-True-False-combined",
+      "api": "messages",
+      "controls": {
+        "stream": false,
+        "temperature": 0.7,
+        "top_p": 0.9,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "enabled",
+          "budget_tokens": 1024
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "messages-True-True-omitted",
+      "api": "messages",
+      "controls": {
+        "stream": true,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "enabled",
+          "budget_tokens": 1024
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "messages-True-True-temperature-0",
+      "api": "messages",
+      "controls": {
+        "stream": true,
+        "temperature": 0,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "enabled",
+          "budget_tokens": 1024
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "messages-True-True-temperature-2",
+      "api": "messages",
+      "controls": {
+        "stream": true,
+        "temperature": 2,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "enabled",
+          "budget_tokens": 1024
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "messages-True-True-top-p-0.01",
+      "api": "messages",
+      "controls": {
+        "stream": true,
+        "top_p": 0.01,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "enabled",
+          "budget_tokens": 1024
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "messages-True-True-combined",
+      "api": "messages",
+      "controls": {
+        "stream": true,
+        "temperature": 0.7,
+        "top_p": 0.9,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "enabled",
+          "budget_tokens": 1024
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "messages-True-False-negative-temperature",
+      "api": "messages",
+      "controls": {
+        "stream": false,
+        "temperature": -0.1,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "enabled",
+          "budget_tokens": 1024
+        }
+      },
+      "http": 400
+    },
+    {
+      "id": "messages-True-False-temperature-over-2",
+      "api": "messages",
+      "controls": {
+        "stream": false,
+        "temperature": 2.1,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "enabled",
+          "budget_tokens": 1024
+        }
+      },
+      "http": 400
+    },
+    {
+      "id": "messages-True-False-top-p-zero",
+      "api": "messages",
+      "controls": {
+        "stream": false,
+        "top_p": 0,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "enabled",
+          "budget_tokens": 1024
+        }
+      },
+      "http": 400
+    },
+    {
+      "id": "messages-True-False-top-p-over-1",
+      "api": "messages",
+      "controls": {
+        "stream": false,
+        "top_p": 1.1,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "enabled",
+          "budget_tokens": 1024
+        }
+      },
+      "http": 400
+    },
+    {
+      "id": "messages-False-False-omitted",
+      "api": "messages",
+      "controls": {
+        "stream": false,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "messages-False-False-temperature-0",
+      "api": "messages",
+      "controls": {
+        "stream": false,
+        "temperature": 0,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "messages-False-False-temperature-2",
+      "api": "messages",
+      "controls": {
+        "stream": false,
+        "temperature": 2,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "messages-False-False-top-p-0.01",
+      "api": "messages",
+      "controls": {
+        "stream": false,
+        "top_p": 0.01,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "messages-False-False-combined",
+      "api": "messages",
+      "controls": {
+        "stream": false,
+        "temperature": 0.7,
+        "top_p": 0.9,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "messages-False-True-omitted",
+      "api": "messages",
+      "controls": {
+        "stream": true,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "messages-False-True-temperature-0",
+      "api": "messages",
+      "controls": {
+        "stream": true,
+        "temperature": 0,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "messages-False-True-temperature-2",
+      "api": "messages",
+      "controls": {
+        "stream": true,
+        "temperature": 2,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "messages-False-True-top-p-0.01",
+      "api": "messages",
+      "controls": {
+        "stream": true,
+        "top_p": 0.01,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "messages-False-True-combined",
+      "api": "messages",
+      "controls": {
+        "stream": true,
+        "temperature": 0.7,
+        "top_p": 0.9,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "http": 200
+    },
+    {
+      "id": "messages-False-False-negative-temperature",
+      "api": "messages",
+      "controls": {
+        "stream": false,
+        "temperature": -0.1,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "http": 400
+    },
+    {
+      "id": "messages-False-False-temperature-over-2",
+      "api": "messages",
+      "controls": {
+        "stream": false,
+        "temperature": 2.1,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "http": 400
+    },
+    {
+      "id": "messages-False-False-top-p-zero",
+      "api": "messages",
+      "controls": {
+        "stream": false,
+        "top_p": 0,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "http": 400
+    },
+    {
+      "id": "messages-False-False-top-p-over-1",
+      "api": "messages",
+      "controls": {
+        "stream": false,
+        "top_p": 1.1,
+        "max_tokens": 2048,
+        "thinking": {
+          "type": "disabled"
+        }
+      },
+      "http": 400
+    }
+  ]
+}

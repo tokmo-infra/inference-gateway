@@ -1,0 +1,36 @@
+# Rust 运行与容量
+
+Rust 核心使用一个进程和多线程 Tokio 运行时。模型配置选择策略，后端绑定选择 Router / Dynamo 契约；HTTP 连接池和资源控制由传输层统一提供。媒体编解码仍在独立 Python Worker，历史 SQLite 在阻塞工作线程执行。
+
+| 参数 | 初始值 | 含义 |
+|---|---|---|
+| `SHIM_RUNTIME_THREADS` | `SHIM_WORKERS`，默认 32 | Tokio 线程与 JSON / SQLite 阻塞线程的各自上限；应与 CPU 配额一起配置 |
+| `SHIM_MAX_INFLIGHT` | 12000 | 活跃推理请求上限；达到时返回 429，不进入无限队列 |
+| `SHIM_MAX_CONNECTIONS` | 24000 | 已接入客户端连接上限，包含空闲 keep-alive；超额连接关闭 |
+| `SHIM_REQUEST_MEMORY_MIB` | 4096 | 读取、解析和准备请求的共享内存预算 |
+| `SHIM_STREAM_MEMORY_MIB` | 4096 | 响应及流式事件缓冲的共享预算 |
+| `SHIM_MEDIA_LINK_BPS` | 未设置则关闭预算 | 填实际链路 bit/s；多媒体处理预算固定为链路的 80%，另留 8% 协议开销余量 |
+
+一万条流式连接通常需要至少两万个转发 FD，再加上监听、空闲连接池、媒体与历史。systemd 示例使用 `LimitNOFILE=131072`；这不代表已验证该数量的持续请求。并发量、请求体长度、每秒事件数、带宽和线程利用率都必须一起测量。
+
+请求使用共享 HTTP 客户端、独立请求头，不保留调用者 cookie，不自动重试生成。连接池只限制空闲连接数量，不设置 100 连接的隐式活跃队列。大 JSON 解析离开 IO 线程，流式读取按可用数据转发，客户端断开会释放上游、许可与缓冲预算。
+
+## 媒体带宽
+
+例如链路为 1 Gb/s，设置 `SHIM_MEDIA_LINK_BPS=1000000000`。80% 是 800 Mb/s；扣除 8% 开销余量后的应用载荷预算约为 92.59 MB/s，令牌桶最大突发 256 KiB。所有模型和线程共享同一个实例预算。识别出媒体请求后，在媒体处理前计入已接收请求体，再按块限制发往后端的媒体请求体；文本请求和输出 SSE 不消耗此额度。取消等待不会留下长时间的预占债务。
+
+这是应用层处理吞吐预算。JSON 完成解析前还不知道请求是否含媒体，因此不能用它承诺网卡入站瞬时流量的硬上限，TCP 接收缓冲也可能提前接收数据。严格的入站链路整形需要发送方或网络设备配合。当前实现不修改生产网卡或系统 tc 配置；排队请求受整体内存和并发预算约束。
+
+## 验证与观测
+
+`/shim_health` 显示运行时、线程数、路由、活跃请求和预算占用。`/metrics` 提供请求读取、解析排队、准备、上游响应头、首字节、首内容及完整请求耗时，以及拒绝、取消、带宽等待和输入输出字节数。首内容时间不以 HTTP 200、SSE 心跳或角色事件代替。
+
+`capacity-probe` 仅允许 loopback 地址与固定合成模型。后端默认尝试每 50 ms 发送一个内容事件，结果需同时记录实际事件率，客户端测量完整的一万条活动 SSE、首内容延迟、终态、错误数及峰值连接；它不能直接指向生产模型。使用独立 CPU 和内存配额，并在测试前后核对生产进程状态。
+
+    cargo build --release --locked --bin capacity-probe
+    capacity-probe --mode backend --listen 127.0.0.1:18082 --hold-seconds 40 --interval-ms 50
+    capacity-probe --mode client --url http://127.0.0.1:18083 --concurrency 10000 --ramp-seconds 5 --input-bytes 1024 --output capacity-result.json
+
+中间的 Rust Shim 必须使用独立配置，把 `capacity-fixture` 绑定到 loopback 后端；禁止复用模型服务配置。先验证 32 核，再依据实测决定是否扩到 48 / 64 核。不能以空连接成功、连接数上限或 CPU 核数代替吞吐验收。
+
+不同带宽、主备部署及新历史就近存储见[双机部署](asymmetric-nodes.md)。

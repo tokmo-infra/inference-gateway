@@ -1,0 +1,180 @@
+//! Backend metadata is derived only from validated configuration and identity.
+pub mod prepare;
+use crate::{
+    config::{Binding, Target},
+    error::ApiError,
+};
+use hmac::{Hmac, Mac};
+use http::{HeaderMap, HeaderName, HeaderValue};
+use serde_json::json;
+use sha2::Sha256;
+
+pub fn opaque_id(key: &[u8], purpose: &str, parts: &[&str]) -> String {
+    let tuple: Vec<&str> = ["shim-binding/v1", purpose]
+        .into_iter()
+        .chain(parts.iter().copied())
+        .collect();
+    let message = serde_json::to_vec(&tuple).expect("string tuple serializes");
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts a key of any size");
+    mac.update(&message);
+    format!("v1.{}", hex::encode(mac.finalize().into_bytes()))
+}
+
+fn normalized(name: &str) -> String {
+    name.to_ascii_lowercase().replace('_', "-")
+}
+
+pub fn logical_session_key(
+    headers: &HeaderMap,
+    configured: Option<&str>,
+) -> Result<Option<String>, ApiError> {
+    let Some(configured) = configured else {
+        return Ok(None);
+    };
+    let name = configured.to_ascii_lowercase();
+    if !matches!(
+        name.as_str(),
+        "x-session-id" | "thread-id" | "x-claude-code-session-id"
+    ) {
+        return Err(ApiError::backend());
+    }
+    if headers
+        .get_all("connection")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|v| normalized(v.trim()) == name)
+    {
+        return Ok(None);
+    }
+    let values: Vec<_> = headers
+        .iter()
+        .filter(|(k, _)| normalized(k.as_str()) == name)
+        .collect();
+    if values.is_empty() {
+        return Ok(None);
+    }
+    if values.len() != 1 || values[0].0.as_str() != name {
+        return Err(ApiError::invalid("", "Ambiguous session affinity header."));
+    }
+    let value = std::str::from_utf8(values[0].1.as_bytes())
+        .map_err(|_| ApiError::invalid("", "Invalid session affinity header."))?;
+    if value.is_empty()
+        || value.trim() != value
+        || value.len() > 1024
+        || value.chars().any(|c| c < ' ' || c == '\u{7f}')
+    {
+        return Err(ApiError::invalid("", "Invalid session affinity header."));
+    }
+    Ok(Some(serde_json::to_string(&json!([name, value])).unwrap()))
+}
+
+pub struct Bound {
+    pub headers: HeaderMap,
+    pub session: Option<String>,
+    pub scope: String,
+}
+
+pub fn bind(
+    binding: &Binding,
+    model: &str,
+    tenant: &str,
+    key: &[u8],
+    request_id: &str,
+    client: &HeaderMap,
+) -> Result<Bound, ApiError> {
+    if tenant.trim().is_empty() || !(32..=4096).contains(&key.len()) {
+        return Err(ApiError::backend());
+    }
+    let nominated: Vec<_> = client
+        .get_all("connection")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(|v| v.trim().to_ascii_lowercase())
+        .collect();
+    let mut headers = HeaderMap::new();
+    for (name, value) in client {
+        let reserved = normalized(name.as_str());
+        if matches!(
+            reserved.as_str(),
+            "host"
+                | "connection"
+                | "keep-alive"
+                | "proxy-authenticate"
+                | "proxy-authorization"
+                | "te"
+                | "trailer"
+                | "trailers"
+                | "transfer-encoding"
+                | "upgrade"
+                | "content-length"
+                | "content-type"
+                | "authorization"
+                | "x-api-key"
+                | "accept-encoding"
+                | "x-tenant-id"
+                | "x-request-id"
+                | "x-claude-code-session-id"
+                | "x-claude-code-agent-id"
+                | "x-claude-code-parent-agent-id"
+                | "thread-id"
+                | "x-codex-parent-thread-id"
+                | "x-session-id"
+                | "x-parent-session-id"
+        ) || reserved.starts_with("x-dynamo-")
+            || reserved.starts_with("x-media-")
+            || reserved.starts_with("x-shim-history-")
+            || nominated.iter().any(|n| n == name.as_str())
+        {
+            continue;
+        }
+        headers.append(name.clone(), value.clone());
+    }
+    headers.insert("accept-encoding", HeaderValue::from_static("identity"));
+    headers.insert(
+        "x-request-id",
+        HeaderValue::from_str(request_id).map_err(|_| ApiError::backend())?,
+    );
+    let mut session = None;
+    if binding.target == Target::Dynamo {
+        let cache = opaque_id(key, "cache-namespace", &[tenant, &binding.namespace]);
+        headers.insert("x-tenant-id", HeaderValue::from_str(&cache).unwrap());
+        if let Some(logical) =
+            logical_session_key(client, binding.session_affinity_header.as_deref())?
+        {
+            let value = opaque_id(key, "session", &[tenant, &binding.namespace, &logical]);
+            headers.insert(
+                "x-dynamo-session-id",
+                HeaderValue::from_str(&value).unwrap(),
+            );
+            session = Some(value);
+        }
+    }
+    if let Some(name) = &binding.upstream_api_key_env {
+        let token = std::env::var(name).map_err(|_| ApiError::backend())?;
+        if token.is_empty() {
+            return Err(ApiError::backend());
+        }
+        headers.insert(
+            HeaderName::from_static("authorization"),
+            HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| ApiError::backend())?,
+        );
+    }
+    let scope = opaque_id(
+        key,
+        "response-history",
+        &[
+            tenant,
+            &binding.namespace,
+            &binding.profile,
+            &binding.version,
+            binding.id.as_deref().unwrap_or(model),
+        ],
+    );
+    Ok(Bound {
+        headers,
+        session,
+        scope,
+    })
+}

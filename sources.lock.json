@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "release": "prod-20261205",
+  "component": "shim",
+  "repository": "https://github.com/tokmo-infra/inference-gateway.git",
+  "branch": "main",
+  "commit": "72c0214c051c3ea490eecd027c20c8b186936ddc",
+  "tree": "6afcc7b2ab57840a1bea61dd5a872bf8104df841",
+  "history_preserved": true,
+  "archive_only_changes": [
+    "README.md",
+    "sources.lock.json"
+  ],
+  "production_binary_sha256": "b7f6c6b5f4195a14b5f87203a1b52951d581f1094265c954b18d1d38b14fdaf7"
+}

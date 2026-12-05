@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+prefix=${SHIM_HOME:-/opt/shim/current}
+case ${SHIM_IMPLEMENTATION:-rust} in
+    rust) exec "$prefix/bin/tokmo-gateway" "$@" ;;
+    python) exec "$prefix/venv/bin/llm-shim" "$@" ;;
+    *) echo "SHIM_IMPLEMENTATION must be rust or python" >&2; exit 2 ;;
+esac

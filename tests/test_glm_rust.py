@@ -4,7 +4,7 @@ import copy
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
-from shim import shim
+from shim import glm_policy, shim
 from test_rust_http import RustClient
 from test_rust_runtime import rust_environment  # noqa: F401
 
@@ -34,20 +34,28 @@ def test_glm_controls_reject_before_dispatch_and_preserve_valid_fields(rust_envi
             async with RustClient({}) as client:
                 controls=[{'thinking':{'type':'disabled'}},{'chat_template_kwargs':{'enable_thinking':False}}]
                 effort_key='reasoning_effort' if api=='chat/completions' else 'reasoning' if api=='responses' else 'output_config'
-                controls.append({effort_key:'none' if api=='chat/completions' else {'effort':'none'}})
+                controls.append({effort_key:'off' if api=='chat/completions' else {'effort':'off'}})
                 for control in controls:
                     response=await client.post('/v1/'+api,json=base|control)
                     assert response.status==400,await response.text()
                     await response.read();assert not seen
-                for effort in [None,'low','high','max']:
+                for effort, expected in [(None,'max'),('none','low'),('low','low'),('high','high'),('max','max')]:
                     body=copy.deepcopy(base)
                     if effort is not None:body[effort_key]=effort if api=='chat/completions' else {'effort':effort}
                     body['thinking']={'type':'enabled','clear_thinking':False}
                     response=await client.post('/v1/'+api,json=body)
                     assert response.status==200,await response.text()
                     await response.read()
-                    assert seen[-1]['chat_template_kwargs']=={'enable_thinking':True,'reasoning_effort':effort or 'max','clear_thinking':False}
+                    assert seen[-1]['chat_template_kwargs']=={'enable_thinking':True,'reasoning_effort':expected,'clear_thinking':False}
                     assert seen[-1]['temperature']==.7 and seen[-1]['top_p']==.8
+                    python_wire = copy.deepcopy(body)
+                    labels = glm_policy.apply(python_wire, api)
+                    assert ('glm:effort:none->low' in labels) == (effort == 'none')
+                    assert python_wire['chat_template_kwargs'] == seen[-1]['chat_template_kwargs']
+                    if api=='chat/completions':
+                        assert seen[-1][effort_key] == expected
+                    elif api!='responses' or model!='glm-5.3':
+                        assert seen[-1][effort_key]['effort'] == expected
                     if api=='responses':
                         assert seen[-1]['input'][0]['role']=='system'
                         if model=='glm-5.3':assert 'effort' not in seen[-1]['reasoning']

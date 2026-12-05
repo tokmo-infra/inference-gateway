@@ -36,7 +36,9 @@ def apply(body, endpoint):
         if not isinstance(parent, dict):
             raise ProtocolError(name, 'Expected an object.')
         key, path = 'effort', name + '.effort'
-    selected = effort(parent[key], path) if key in parent else values[0] if values else 'max'
+    # Older clients send 'none'. GLM 5.3 always thinks; use its lowest native effort.
+    legacy_none = parent.get(key) == 'none'
+    selected = 'low' if legacy_none else effort(parent[key], path) if key in parent else values[0] if values else 'max'
     if any(v != selected for v in values):
         raise ProtocolError('chat_template_kwargs', 'Conflicting reasoning effort controls.')
     parent[key] = selected
@@ -54,4 +56,4 @@ def apply(body, endpoint):
         for message in messages:
             if isinstance(message, dict) and message.get('role') == 'developer':
                 message['role'] = 'system'
-    return ['glm:official-first']
+    return ['glm:official-first', 'glm:effort:none->low'] if legacy_none else ['glm:official-first']

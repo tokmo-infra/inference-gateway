@@ -1,6 +1,6 @@
 # GLM 5.3 模型处理链路
 
-GLM-5.3 与 GLM-5.3-Flash 选择各自的模型 binding、namespace 和 backend URL。`official-first-v1` 在新 Shim 中独立校验：effort 为 low/high/max、缺省 max，显式关闭思考或通过模板参数关闭会在调度前拒绝。`thinking.clear_thinking` 映射到原生模板字段；显式采样参数保留，不套用 Kimi 固定采样值。Responses 与 Chat 的 developer 消息交给后端前映射为 system。
+GLM-5.3 与 GLM-5.3-Flash 选择各自的模型 binding、namespace 和 backend URL。`official-first-v1` 在新 Shim 中独立校验：原生 effort 为 low/high/max、缺省 max。为兼容旧客户端，Chat 的 `reasoning_effort`、Responses 的 `reasoning.effort` 和 Messages 的 `output_config.effort` 可传 `none`，Shim 会将它转成 `low`，仍然保留思考。显式关闭思考或通过模板参数关闭会在调度前拒绝。`thinking.clear_thinking` 映射到原生模板字段；显式采样参数保留，不套用 Kimi 固定采样值。Responses 与 Chat 的 developer 消息交给后端前映射为 system。
 
 依据：[GLM-5.3](https://docs.z.ai/guides/llm/glm-5.3.md)、[GLM-5.3-Flash](https://docs.z.ai/guides/vlm/glm-5.3-flash.md)、[思考模式](https://docs.z.ai/guides/capabilities/thinking-mode)。官方明确两者默认 max，不能关闭思考；GLM-5.3 为纯文本，Flash 支持视觉输入。
 

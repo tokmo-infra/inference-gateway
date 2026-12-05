@@ -12,7 +12,8 @@ import warnings
 from PIL import Image, ImageOps
 import pillow_heif
 from .media_formats import (ANIM_TYPES, IMAGE_LIMIT, IMAGE_PROFILES, IMAGE_TYPES, NATIVE_IMAGES,
-                           VIDEO_PROFILES, VIDEO_TYPES, KIMI_PROFILE, KIMI_PIXELS, KIMI_INPUT)
+                           VIDEO_PROFILES, VIDEO_TYPES, KIMI_PROFILE, KIMI_PIXELS, KIMI_INPUT,
+                           DEEPSEEK_PIXELS, DEEPSEEK_MAX_EDGE)
 from .video_preprocess import PROFILE as GLM_FRAMES, MIME as GLM_FRAMES_MIME, VideoError, preprocess_video
 
 MIB = 1024 * 1024
@@ -66,23 +67,45 @@ def ds_span(w, h):
 
 
 def ds_size(w, h):
-    if ds_span(w, h) <= 1024:
+    if ds_span(w, h) <= 1024 and max(w, h) <= DEEPSEEK_MAX_EDGE:
         return w, h
     ratio = h / w
     cols = math.sqrt(1022 / ratio + .25) - .5
     rows = cols * ratio
-    if cols < 1:
-        return min(w, 42), min(h, 511*42)
-    if rows < 1:
-        return min(w, 1021*42), min(h, 42)
-    scale = min(1, math.floor(cols) * 42 / w, math.floor(rows) * 42 / h)
-    return min(w, max(14, int(w*scale)//14*14)), min(h, max(14, int(h*scale)//14*14))
+    if cols >= 1 and rows >= 1:
+        scale = min(1, math.floor(cols) * 42 / w, math.floor(rows) * 42 / h)
+        target = min(w, max(14, int(w*scale)//14*14)), min(h, max(14, int(h*scale)//14*14))
+        if ds_span(*target) <= 1024 and max(target) <= DEEPSEEK_MAX_EDGE:
+            return target
+    # Very thin images need padding: repeatedly shrinking the same extreme
+    # aspect ratio can exceed the token budget again during minimum-area upscale.
+    edge = DEEPSEEK_MAX_EDGE // 42 * 42
+    return (42, min(h, edge)) if h >= w else (min(w, edge), 42)
+
+
+def ds_output_ok(size, byte_count):
+    return byte_count <= IMAGE_LIMIT and max(size) <= DEEPSEEK_MAX_EDGE and ds_span(*size) <= 1024
+
+
+def ds_pad(pic, target, alpha):
+    color = (0,0,0,0) if alpha else (127,127,127)
+    scale = min(target[0]/pic.width, target[1]/pic.height)
+    size = tuple(round(edge*scale) for edge in pic.size)
+    if min(size) < 1:
+        # Pillow's contain()/pad() can round a very thin axis down to zero.
+        resized = pic.resize(tuple(max(1, edge) for edge in size), Image.Resampling.LANCZOS)
+        canvas = Image.new(pic.mode, target, color)
+        canvas.paste(resized, tuple((target[i]-resized.size[i])//2 for i in (0,1)))
+        return canvas
+    return ImageOps.pad(pic, target, Image.Resampling.LANCZOS, color=color)
 
 
 def still(mime, src, dst, profile='default'):
     if mime not in IMAGE_TYPES:
         raise MediaError('unsupported_media_type')
-    with image_open(src, {IMAGE_TYPES[mime]}, KIMI_PIXELS if profile == KIMI_PROFILE else IMAGE_PIXELS) as im:
+    source_pixels = (KIMI_PIXELS if profile == KIMI_PROFILE else
+                     DEEPSEEK_PIXELS if profile == 'deepseek' else IMAGE_PIXELS)
+    with image_open(src, {IMAGE_TYPES[mime]}, source_pixels) as im:
         if getattr(im, 'is_animated', False) or getattr(im, 'n_frames', 1) > 1:
             raise MediaError('media_is_animated' if mime in ANIM_TYPES else 'unsupported_animation')
         if profile == KIMI_PROFILE and mime in NATIVE_IMAGES:
@@ -117,8 +140,7 @@ def still(mime, src, dst, profile='default'):
         pic.info.clear()
         if target != pic.size:
             if profile=='deepseek':
-                pic = ImageOps.pad(pic, target, Image.Resampling.LANCZOS,
-                                   color=(0,0,0,0) if alpha else (127,127,127))
+                pic = ds_pad(pic, target, alpha)
             else:
                 pic.thumbnail(target, Image.Resampling.LANCZOS)
         for _ in range(12):
@@ -127,11 +149,16 @@ def still(mime, src, dst, profile='default'):
             else:
                 pic.save(dst, 'PNG', compress_level=1 if profile=='glm-image-v1' else 6)
             size=dst.stat().st_size
-            if size <= limit:
+            if size <= limit and (profile != 'deepseek' or ds_output_ok(pic.size, size)):
                 return ('image/jpeg' if out_jpeg else 'image/png'), True
             shrink = (min(.875,.95*math.sqrt(limit/size)) if profile=='glm-image-v1'
                       else .8 if profile=='kimi' else .875)
-            pic = pic.resize(tuple(max(1,int(x*shrink)) for x in pic.size), Image.Resampling.LANCZOS)
+            target = tuple(max(1,int(x*shrink)) for x in pic.size)
+            if profile == 'deepseek':
+                target = ds_size(*target)
+                pic = ds_pad(pic, target, alpha)
+            else:
+                pic = pic.resize(target, Image.Resampling.LANCZOS)
         raise MediaError('media_too_large')
 
 
@@ -304,7 +331,8 @@ def main():
     parser.add_argument('--profile',choices=sorted(IMAGE_PROFILES | VIDEO_PROFILES | {GLM_FRAMES}),default='default')
     a = parser.parse_args()
     pillow_heif.register_heif_opener(thumbnails=False, decode_threads=1)
-    Image.MAX_IMAGE_PIXELS = KIMI_PIXELS if a.profile == KIMI_PROFILE else IMAGE_PIXELS
+    Image.MAX_IMAGE_PIXELS = (KIMI_PIXELS if a.profile == KIMI_PROFILE else
+                              DEEPSEEK_PIXELS if a.profile == 'deepseek' else IMAGE_PIXELS)
     warnings.simplefilter('error', Image.DecompressionBombWarning)
     try:
         if a.kind == 'video' and a.profile == GLM_FRAMES:

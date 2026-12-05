@@ -15,6 +15,7 @@ import signal
 import sys
 import tempfile
 import time
+import warnings
 
 from aiohttp import web
 try:
@@ -23,7 +24,8 @@ except ImportError:  # Python 3.10 uses the aiohttp runtime dependency.
     from async_timeout import timeout
 from .media_formats import (ANIM_TYPES, IMAGE_PROFILES, IMAGE_TYPES, VIDEO_INPUT, VIDEO_PROFILES,
                            VIDEO_TYPES, job_digest, upload_digest, KIMI_PROFILE,
-                           KIMI_INPUT, KIMI_PROCESS_SECONDS)
+                           KIMI_INPUT, KIMI_PROCESS_SECONDS, DEEPSEEK_INPUT, DEEPSEEK_PIXELS,
+                           DEEPSEEK_PROCESS_SECONDS, DEEPSEEK_QUEUE_SECONDS, DEEPSEEK_DECODE_MEMORY)
 from .video_preprocess import PROFILE as GLM_FRAMES, MAX_INPUT_BYTES as GLM_FRAME_INPUT
 
 MIB = 1 << 20
@@ -41,6 +43,24 @@ READ_TIMEOUT = 8.0
 
 def error(code, status):
     return web.json_response({'error': code}, status=status)
+
+
+def deepseek_decode_bytes(path, mime):
+    """Read dimensions only; reserve full-decode memory before starting a codec."""
+    from PIL import Image
+    import pillow_heif
+    pillow_heif.register_heif_opener(thumbnails=False, decode_threads=1)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', Image.DecompressionBombWarning)
+        try:
+            with Image.open(path, formats=[IMAGE_TYPES[mime]]) as im:
+                pixels = im.width * im.height
+                if pixels > DEEPSEEK_PIXELS:
+                    raise ValueError('media_source_pixels_exceeded')
+                # Source, RGB/RGBA conversion, resize scratch, and encoder overhead.
+                return pixels * 16 + 64 * MIB
+        except Image.DecompressionBombError as exc:
+            raise ValueError('media_source_pixels_exceeded') from exc
 
 
 @dataclass
@@ -62,6 +82,7 @@ class Job:
     readers: int = 0
     done: asyncio.Event = field(default_factory=asyncio.Event)
     lookup_key: str = ''
+    decode_bytes: int = 0
 
 
 class Service:
@@ -75,6 +96,7 @@ class Service:
         self.lookup_jobs = {}
         self.uploading = self.running = self.reserved = 0
         self.max_running = self.max_queued = 0
+        self.decode_bytes = self.max_decode_bytes = 0
         self.counters = {'accepted':0,'reused':0,'lookup_hit':0,'lookup_miss':0,'upload_bytes':0,
                          'ok':0,'converted':0,'bad':0,'timeout':0,'busy':0}
         self.workers = []
@@ -146,25 +168,34 @@ class Service:
             job.queued = False
             self.finish(job, 503, 'media_queue_timeout')
             self.settle_spool(job)
+            self.available.set()
 
     async def worker(self):
         while True:
-            while not self.queue:
+            while True:
+                job = next((job for job in self.queue
+                            if self.decode_bytes + job.decode_bytes <= DEEPSEEK_DECODE_MEMORY), None)
+                if job is not None:
+                    self.queue.remove(job)
+                    break
                 self.available.clear()
                 await self.available.wait()
-            job = self.queue.popleft()
             job.queued = False
             if time.monotonic() >= job.deadline:
                 self.finish(job, 503, 'media_queue_timeout')
                 self.settle_spool(job)
                 continue
             self.running += 1
+            self.decode_bytes += job.decode_bytes
+            self.max_decode_bytes = max(self.max_decode_bytes, self.decode_bytes)
             self.max_running = max(self.max_running, self.running)
             job.started_at = time.monotonic()
             try:
                 await self.convert(job)
             finally:
                 self.running -= 1
+                self.decode_bytes -= job.decode_bytes
+                self.available.set()
 
     async def convert(self, job):
         path = job.path
@@ -175,7 +206,8 @@ class Service:
             proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE,
                                                         stderr=asyncio.subprocess.DEVNULL,
                                                         start_new_session=True)
-            seconds = KIMI_PROCESS_SECONDS if job.profile == KIMI_PROFILE else self.timeout
+            seconds = (KIMI_PROCESS_SECONDS if job.profile == KIMI_PROFILE else
+                       DEEPSEEK_PROCESS_SECONDS if job.profile == 'deepseek' else self.timeout)
             out, _ = await asyncio.wait_for(proc.communicate(), seconds)
             result = json.loads(out) if proc.returncode == 0 else {}
             if result.get('mime') and (path/'out').is_file():
@@ -217,8 +249,11 @@ class Service:
         if request.headers.get('Content-Encoding', 'identity') != 'identity':
             return error('unsupported_media_encoding', 400)
         kimi = profile == KIMI_PROFILE
-        input_limit = KIMI_INPUT if kimi else GLM_FRAME_INPUT if reference else self.max_input
-        reservation = max(self.reservation, 2*input_limit + 2*KIMI_INPUT) if kimi else self.reservation
+        deepseek = profile == 'deepseek'
+        input_limit = (KIMI_INPUT if kimi else DEEPSEEK_INPUT if deepseek else
+                       GLM_FRAME_INPUT if reference else self.max_input)
+        reservation = (max(self.reservation, 2*input_limit + 2*KIMI_INPUT) if kimi else
+                       DEEPSEEK_INPUT + 8*MIB if deepseek else self.reservation)
         busy_status = 429 if kimi else 503
         # Production K31 admitted three requests per worker and waited for an
         # active slot without the generic Worker's 0.2/0.5-second queue expiry.
@@ -247,7 +282,7 @@ class Service:
             with (path/'src').open('wb') as f:
                 # One deadline for the upload, without a new asyncio task and
                 # timer for each 64 KiB chunk. Codec inputs and keys are unchanged.
-                async with timeout(KIMI_PROCESS_SECONDS if kimi else READ_TIMEOUT):
+                async with timeout(KIMI_PROCESS_SECONDS if kimi else DEEPSEEK_PROCESS_SECONDS if deepseek else READ_TIMEOUT):
                     async for chunk in request.content.iter_chunked(65536):
                         size += len(chunk)
                         self.counters['upload_bytes'] += len(chunk)
@@ -274,19 +309,29 @@ class Service:
                 return web.json_response({'id': key}, status=202)
             if old is not None:
                 self.forget(old)
+            decode_bytes = 0
+            if deepseek:
+                try:
+                    decode_bytes = await asyncio.to_thread(deepseek_decode_bytes, path/'src', mime)
+                except ValueError as exc:
+                    return error('media_source_pixels_exceeded' if str(exc) == 'media_source_pixels_exceeded' else 'invalid_media',
+                                 413 if str(exc) == 'media_source_pixels_exceeded' else 400)
+                except Exception:
+                    return error('invalid_media', 400)
             if self.running + len(self.queue) >= admission_limit:
                 self.counters['busy'] += 1
                 return error('media_queue_full', busy_status)
             now = time.monotonic()
-            job = Job(key, mime, path, float('inf') if kimi else now+self.wait,
-                      reservation, now, profile, scope)
+            queue_seconds = DEEPSEEK_QUEUE_SECONDS if deepseek else self.wait
+            job = Job(key, mime, path, float('inf') if kimi else now+queue_seconds,
+                      reservation, now, profile, scope, decode_bytes=decode_bytes)
             self.jobs[key] = job
             self.index(job,expected)
             owned = True
             self.queue.append(job)
             self.available.set()
             if not kimi:
-                asyncio.get_running_loop().call_later(self.wait, self.expire, job)
+                asyncio.get_running_loop().call_later(queue_seconds, self.expire, job)
             self.max_queued = max(self.max_queued, max(0, self.running+len(self.queue)-self.args.workers))
             self.counters['accepted'] += 1
             return web.json_response({'id': key}, status=202)
@@ -329,7 +374,10 @@ class Service:
         try:
             if not job.finished and request.query.get('wait') == '1':
                 with suppress(asyncio.TimeoutError):
-                    async with timeout(None if job.profile == KIMI_PROFILE else self.wait + self.timeout + .3):
+                    wait_seconds = (None if job.profile == KIMI_PROFILE else
+                                    DEEPSEEK_QUEUE_SECONDS + DEEPSEEK_PROCESS_SECONDS + .3
+                                    if job.profile == 'deepseek' else self.wait + self.timeout + .3)
+                    async with timeout(wait_seconds):
                         await job.done.wait()
             return await self.send_result(request, job)
         finally:
@@ -358,6 +406,8 @@ class Service:
         return web.json_response({'kind':self.args.kind,'workers':self.args.workers,'queue_limit':self.args.queue,
             'running':self.running,'queued':max(0,self.running+len(self.queue)-self.args.workers),'uploading':self.uploading,
             'max_running':self.max_running,'max_queued':self.max_queued,'reserved_bytes':self.reserved,
+            'decode_reserved_bytes':self.decode_bytes,'max_decode_reserved_bytes':self.max_decode_bytes,
+            'decode_budget_bytes':DEEPSEEK_DECODE_MEMORY,
             **self.counters})
 
 

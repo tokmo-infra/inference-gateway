@@ -3,9 +3,24 @@ import hashlib
 
 POLICY = 'shim-media-v5'
 
+# Source admission is a preprocessing resource budget, not a model image limit.
+# DeepSeek's model-facing image is checked only after per-image normalization.
+DEEPSEEK_INPUT = 128 * 2**20
+DEEPSEEK_PIXELS = 100_000_000
+DEEPSEEK_PROCESS_SECONDS = 60.0
+DEEPSEEK_QUEUE_SECONDS = 30.0
+DEEPSEEK_RESULT_SECONDS = 95.0
+DEEPSEEK_DECODE_MEMORY = 2 * 2**30
+DEEPSEEK_MAX_EDGE = 8192
+
+
+def policy_version(profile):
+    # Do not reuse a cached v5 source-admission failure after this policy update.
+    return 'shim-media-ds-v6' if profile == 'deepseek' else POLICY
+
 
 def job_digest(kind, profile, scope, mime):
-    return hashlib.sha256(f'{POLICY}:{kind}:{profile}:{scope}:{mime}\0'.encode())
+    return hashlib.sha256(f'{policy_version(profile)}:{kind}:{profile}:{scope}:{mime}\0'.encode())
 
 
 def upload_digest(kind, profile, scope, mime):

@@ -11,6 +11,9 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 type Result<T> = std::result::Result<T, ApiError>;
 const KIMI_SECONDS: u64 = 210;
+const DEEPSEEK_INPUT: usize = 128 * 1024 * 1024;
+const DEEPSEEK_UPLOAD_SECONDS: u64 = 60;
+const DEEPSEEK_RESULT_SECONDS: u64 = 95;
 fn error(code: &str, status: u16, path: &str) -> ApiError {
     ApiError {
         status,
@@ -187,8 +190,13 @@ pub fn inline_key(
     }
     let canonical_tail = STANDARD.encode(DECODER.decode(&encoded[tail..]).map_err(|_| failure())?);
     let mut digest = Sha256::new();
+    let policy = if profile == "deepseek" {
+        "shim-media-ds-v6"
+    } else {
+        "shim-media-v5"
+    };
     digest.update(format!(
-        "shim-media-v5:{kind}:{profile}:{scope}:{mime}\0inline-base64-v1\0"
+        "{policy}:{kind}:{profile}:{scope}:{mime}\0inline-base64-v1\0"
     ));
     digest.update(&encoded.as_bytes()[..tail]);
     digest.update(canonical_tail);
@@ -318,8 +326,11 @@ impl Adapter {
             return Err(error("media_conversion_not_enabled", 400, path));
         }
         let kimi = profile == "kimi-live-v1";
+        let deepseek = profile == "deepseek";
         let limit = if kimi {
             256 * 1024 * 1024
+        } else if deepseek {
+            DEEPSEEK_INPUT
         } else if kind == "image" {
             40 * 1024 * 1024
         } else {
@@ -361,7 +372,13 @@ impl Adapter {
             if kimi {
                 request
             } else {
-                request.timeout(Duration::from_secs(if kind == "image" { 4 } else { 21 }))
+                request.timeout(Duration::from_secs(if deepseek {
+                    DEEPSEEK_RESULT_SECONDS
+                } else if kind == "image" {
+                    4
+                } else {
+                    21
+                }))
             }
         };
         let transport = |e: reqwest::Error| {
@@ -413,7 +430,13 @@ impl Adapter {
         let res = client
             .post(format!("{base}jobs"))
             .headers(headers.clone())
-            .timeout(Duration::from_secs(if kimi { KIMI_SECONDS } else { 10 }))
+            .timeout(Duration::from_secs(if kimi {
+                KIMI_SECONDS
+            } else if deepseek {
+                DEEPSEEK_UPLOAD_SECONDS
+            } else {
+                10
+            }))
             .body(reqwest::Body::wrap_stream(chunks))
             .send()
             .await

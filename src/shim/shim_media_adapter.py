@@ -8,7 +8,8 @@ import re
 from aiohttp import ClientError, ClientSession, ClientTimeout, UnixConnector
 from shim_media.media_formats import (ALIASES, GLM_VIDEO, IMAGE_TYPES, NATIVE_IMAGES,
                            VIDEO_INPUT, VIDEO_TYPES, upload_digest, KIMI_PROFILE,
-                           KIMI_INPUT, KIMI_PROCESS_SECONDS)
+                           KIMI_INPUT, KIMI_PROCESS_SECONDS, DEEPSEEK_INPUT,
+                           DEEPSEEK_PROCESS_SECONDS, DEEPSEEK_RESULT_SECONDS)
 
 MODEL_NAMES = frozenset({'kimi-k3.1-pro', 'deepseek-v4.1-flash', 'deepseek-v4.1-flash-1017',
                          'deepseek-4.1-flash', 'glm-5.3-flash'})
@@ -99,7 +100,8 @@ class MediaAdapter:
         if profile == 'deepseek':
             accepted = accepted | {'image/gif'}
         kimi = profile == KIMI_PROFILE
-        limit = KIMI_INPUT if kimi else 40 * 2**20 if kind == 'image' else VIDEO_INPUT
+        deepseek = profile == 'deepseek'
+        limit = KIMI_INPUT if kimi else DEEPSEEK_INPUT if deepseek else 40 * 2**20 if kind == 'image' else VIDEO_INPUT
         if len(url) - offset > ((limit+2)//3)*4:
             raise ShimMediaError('media_too_large', 413, location)
         try:
@@ -116,7 +118,7 @@ class MediaAdapter:
             # K31's admission wait has no independent short expiry. Bound each
             # processing job in Worker; the configured ingress deadline still
             # cancels this await. Do not cap a valid queued job at 4/21 seconds.
-            response_timeout = ClientTimeout(total=None if kimi else 4 if kind == 'image' else 21,
+            response_timeout = ClientTimeout(total=None if kimi else DEEPSEEK_RESULT_SECONDS if deepseek else 4 if kind == 'image' else 21,
                                              sock_read=900 if kimi else None)
             if self.reuse_upload and len(url) - offset >= LOOKUP_MIN:
                 key = await asyncio.to_thread(inline_key, kind, profile, scope, mime, url, offset, limit)
@@ -127,7 +129,8 @@ class MediaAdapter:
                         return await self.read_result(res, url, offset, location, bare, accepted)
                 headers['X-Media-Key'] = key  # Worker verifies against uploaded bytes.
             async with c.post(base+'jobs', headers=headers, data=stream_inline(url, offset),
-                              timeout=ClientTimeout(total=KIMI_PROCESS_SECONDS) if kimi else c.timeout) as res:
+                              timeout=ClientTimeout(total=KIMI_PROCESS_SECONDS if kimi else DEEPSEEK_PROCESS_SECONDS)
+                              if kimi or deepseek else c.timeout) as res:
                 body = await res.json()
                 if res.status != 202:
                     raise ShimMediaError(body.get('error','media_worker_failed'), res.status, location)

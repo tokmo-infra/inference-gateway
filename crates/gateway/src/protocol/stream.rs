@@ -177,6 +177,7 @@ pub struct Projector {
     pub completed_response: Option<Value>,
     pub terminal: bool,
     pub failed: bool,
+    pub failure_reason: Option<Value>,
     pub has_content: bool,
     pub accounting: crate::transport::ledger::Usage,
     pending: Vec<u8>,
@@ -203,6 +204,7 @@ impl Projector {
             completed_response: None,
             terminal: false,
             failed: false,
+            failure_reason: None,
             has_content: false,
             accounting: Default::default(),
             pending: Vec::new(),
@@ -378,6 +380,7 @@ impl Projector {
                 Some("error" | "response.failed")
             )
         {
+            self.failure_reason = Some(super::failure_reason::upstream(&value, self.api));
             sanitize_event(&mut value);
             self.failed = true;
             self.terminal = true;
@@ -532,6 +535,7 @@ impl Projector {
             || matches!(kind.as_str(), "error" | "response.failed")
             || field(field(&value, "response"), "status") == "failed"
         {
+            self.failure_reason = Some(super::failure_reason::upstream(&value, self.api));
             sanitize_event(&mut value);
             self.failed = true;
             self.terminal = true;

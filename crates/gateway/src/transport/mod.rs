@@ -1,6 +1,7 @@
 pub mod bandwidth;
 pub mod budget;
 pub mod failure_log;
+pub mod failure_reason;
 pub mod ingress;
 pub mod ledger;
 pub mod listener;
@@ -199,6 +200,7 @@ pub fn error_response(error: ApiError, api: Api, id: &str) -> Response {
     response
 }
 struct Observation {
+    diagnostic: failure_reason::Context,
     start: Instant,
     stats: Arc<metrics::Metrics>,
     id: String,
@@ -243,6 +245,15 @@ impl Observation {
 impl Drop for Observation {
     fn drop(&mut self) {
         let status = if !self.complete { 499 } else { self.status };
+        if status >= 400 {
+            self.diagnostic.emit(
+                &self.id,
+                &self.path,
+                &self.model,
+                status,
+                self.start.elapsed().as_millis(),
+            );
+        }
         if let (Some(ledger), Some(caller)) = (&self.ledger, &self.caller) {
             let src = if self.usage.seen() {
                 "upstream"
@@ -335,6 +346,7 @@ pub fn management_router(app: Arc<App>) -> Router {
         .with_state(app)
 }
 pub fn public_router(app: Arc<App>, listener: ingress::Listener) -> Router {
+    failure_reason::initialize();
     let mut router = Router::new()
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(handle))
@@ -389,6 +401,7 @@ async fn metrics(State(app): State<Arc<App>>) -> String {
     if let Some(b) = &app.bandwidth {
         text.push_str(&format!("shim_media_budget_payload_bytes_per_second {}\nshim_media_budget_charged_bytes_total {}\nshim_media_budget_wait_seconds_total {}\n",b.payload_bytes_per_second(),b.charged_bytes.load(Ordering::Relaxed),b.wait_us.load(Ordering::Relaxed)as f64/1e6));
     }
+    text.push_str(&failure_reason::metrics());
     if let Some(ledger) = &app.ledger {
         text.push_str(&ledger.metrics());
     }
@@ -453,6 +466,7 @@ async fn handle(
     let start = Instant::now();
     let id = uuid::Uuid::new_v4().simple().to_string();
     let api = Api::from_endpoint(request.uri().path()).unwrap();
+    let mut diagnostic = failure_reason::Context::new(request.headers());
     let mut failure = app.failure_log.as_ref().map(|_| {
         failure_log::Record::new(
             &id,
@@ -464,12 +478,21 @@ async fn handle(
     let caller = match authorized(&app, &request, source, listener) {
         Ok(caller) => caller,
         Err(error) => {
+            diagnostic.stage = "authentication";
             if let (Some(log), Some(mut record)) = (&app.failure_log, failure.take()) {
                 record.stage("authentication");
                 record.put("body_unavailable_reason", json!("authentication_or_policy"));
                 record.error(&error);
                 log.submit(record, error.status, Some(error.status));
             }
+            diagnostic.local(&error);
+            diagnostic.emit(
+                &id,
+                request.uri().path(),
+                "-",
+                error.status,
+                start.elapsed().as_millis(),
+            );
             return error_response(error, api, &id);
         }
     };
@@ -485,6 +508,14 @@ async fn handle(
                 record.error(&error);
                 log.submit(record, error.status, Some(error.status));
             }
+            diagnostic.local(&error);
+            diagnostic.emit(
+                &id,
+                request.uri().path(),
+                "-",
+                error.status,
+                start.elapsed().as_millis(),
+            );
             return error_response(error, api, &id);
         }
     };
@@ -502,11 +533,20 @@ async fn handle(
                 record.error(&error);
                 log.submit(record, error.status, Some(error.status));
             }
+            diagnostic.local(&error);
+            diagnostic.emit(
+                &id,
+                request.uri().path(),
+                "-",
+                error.status,
+                start.elapsed().as_millis(),
+            );
             return error_response(error, api, &id);
         }
     };
     app.metrics.started.fetch_add(1, Ordering::Relaxed);
     let observation = Observation {
+        diagnostic,
         start,
         stats: app.metrics.clone(),
         id: id.clone(),
@@ -615,10 +655,14 @@ async fn process(
 ) -> Result<Response> {
     let result = process_inner(app, request, api, &mut obs).await;
     match result {
-        Ok((response, Some(stream_state))) => Ok(stream_response(response, stream_state, obs)),
+        Ok((response, Some(stream_state))) => {
+            obs.diagnostic.http_status = Some(response.status().as_u16());
+            Ok(stream_response(response, stream_state, obs))
+        }
         Ok((response, None)) => {
             obs.status = response.status().as_u16();
             obs.http_status = Some(obs.status);
+            obs.diagnostic.http_status = Some(obs.status);
             obs.complete = true;
             Ok(response)
         }
@@ -626,6 +670,9 @@ async fn process(
             obs.failure_error(&error);
             obs.status = error.status;
             obs.http_status = Some(error.status);
+            if obs.diagnostic.reason.is_none() {
+                obs.diagnostic.local(&error);
+            }
             obs.complete = true;
             Err(error)
         }
@@ -649,6 +696,7 @@ async fn process_inner(
     let (parts, body) = request.into_parts();
     let rules = app.rules.load_full();
     let mut reservation = app.body_budget.reservation();
+    obs.diagnostic.stage = "request_read";
     obs.stage("read_request");
     let caller = obs.caller.clone();
     let cap = caller
@@ -686,12 +734,14 @@ async fn process_inner(
         .input_bytes
         .fetch_add(raw.len() as u64, Ordering::Relaxed);
     app.metrics.observe(0, obs.start.elapsed());
+    obs.diagnostic.stage = "json_parse";
     obs.stage("validate_request");
     let mut body: Value = cpu(&app, move || {
         serde_json::from_slice(&raw)
             .map_err(|_| ApiError::invalid("", "Invalid JSON request body."))
     })
     .await?;
+    obs.diagnostic.stage = "request_validation";
     if !body.is_object() {
         return Err(ApiError::invalid("", "Request body must be an object."));
     }
@@ -761,6 +811,7 @@ async fn process_inner(
         (d, _) => d,
     };
     let bound = backends::bind(binding, &model, tenant, &app.key, &obs.id, &parts.headers)?;
+    obs.diagnostic.stage = "request_prepare";
     let (mut body, labels, restore, turn, up) = wait(preparation_deadline, async {
         // Media type is known only after JSON parsing. Charge its received payload
         // before processing, then pace its outgoing body; never throttle text-only input.
@@ -906,6 +957,7 @@ async fn process_inner(
     } else {
         reqwest::Body::from(payload)
     };
+    obs.diagnostic.stage = "upstream_send";
     obs.stage("upstream_send");
     let mut upstream = wait(preparation_deadline, async {
         app.client
@@ -922,6 +974,8 @@ async fn process_inner(
     drop(reservation);
     app.metrics.observe(3, sent.elapsed());
     let status = upstream.status();
+    obs.diagnostic
+        .upstream_headers(status.as_u16(), upstream.headers());
     obs.usage.up_id = upstream
         .headers()
         .get("x-request-id")
@@ -973,6 +1027,7 @@ async fn process_inner(
         headers.insert("x-shim-route", header(&up));
     }
     if !status.is_success() {
+        obs.diagnostic.stage = "upstream_http_error";
         let raw = read_response(
             &mut upstream,
             &obs.id,
@@ -982,6 +1037,7 @@ async fn process_inner(
             None,
         )
         .await?;
+        obs.diagnostic.upstream_body(&raw, api);
         let error = errors::from_body(status.as_u16(), &raw).error;
         obs.error_code = Some(error.code.clone());
         if let Some((_, record)) = &mut obs.failure {
@@ -1052,6 +1108,7 @@ async fn process_inner(
         ));
     }
     let mut reservation = app.stream_budget.reservation();
+    obs.diagnostic.stage = "upstream_read";
     let raw = read_response(
         &mut upstream,
         &obs.id,
@@ -1063,6 +1120,7 @@ async fn process_inner(
     .await?;
     let dynamo = binding.target == Target::Dynamo;
     let shim_history = binding.history_owner(&model) == "shim";
+    obs.diagnostic.stage = "response_projection";
     let mut value: Value = cpu(&app, move || {
         let mut value: Value = serde_json::from_slice(&raw).map_err(|_| ApiError::backend())?;
         if dynamo {
@@ -1158,6 +1216,7 @@ fn stream_response(
     mut state: StreamState,
     mut obs: Observation,
 ) -> Response {
+    obs.diagnostic.stage = "stream";
     let http_status = response.status().as_u16();
     obs.http_status = Some(http_status);
     response
@@ -1177,7 +1236,7 @@ fn stream_response(
                 let buffered=state.projector.buffered()+state.tools.as_ref().map_or(0,ToolStream::buffered)+state.history.as_ref().map_or(0,history::events::Events::buffered);
                 state.reservation.resize((buffered+chunk.len()).saturating_mul(8)+65536)?;
                 let data=if let Some(tools)=&mut state.tools{tools.feed(&chunk,final_chunk)?}else{chunk.to_vec()};
-                let result=state.projector.feed(&data,final_chunk).map_err(|_|ApiError::backend());
+                let result=state.projector.feed(&data,final_chunk).map_err(|error|{ obs.diagnostic.reason=Some(json!({"code":"stream_protocol_error","message":error.0})); ApiError::backend() });
                 let mut measured = state.projector.accounting.clone();
                 measured.up_id = measured.up_id.or_else(|| obs.usage.up_id.clone());
                 obs.usage = measured;
@@ -1195,8 +1254,10 @@ fn stream_response(
             tokio::task::yield_now().await;
         }
         if let Some(error)=failure {
+            if obs.diagnostic.reason.is_none(){obs.diagnostic.local(&error);}
             obs.status=error.status;obs.failure_error(&error);obs.complete=true;let api=state.projector.api;let data=crate::protocol::stream::encode_event(if api==Api::Chat{""}else{"error"},&errors::neutral_stream_error(api));yield Ok(Bytes::from(data));
         }else if state.projector.failed {
+            obs.diagnostic.reason=state.projector.failure_reason.take();
             obs.status=502;obs.stage("upstream_sse_error");obs.failure_error(&ApiError::backend());
         }else{obs.status=http_status;}
         obs.complete=true;

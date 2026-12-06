@@ -354,6 +354,16 @@ pub fn router(app: Arc<App>) -> Router {
         router.merge(management_router(app))
     }
 }
+pub fn with_owner_probe(router: Router) -> Router {
+    router.route("/shim_health", get(owner_probe))
+}
+async fn owner_probe(ConnectInfo(listener::Peer(peer)): ConnectInfo<listener::Peer>) -> Response {
+    if peer.ip().is_loopback() {
+        Json(json!({"ok": true})).into_response()
+    } else {
+        StatusCode::NOT_FOUND.into_response()
+    }
+}
 pub fn management_router(app: Arc<App>) -> Router {
     Router::new()
         .route("/shim_health", get(health))

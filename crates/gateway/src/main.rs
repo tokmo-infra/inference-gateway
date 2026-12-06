@@ -585,15 +585,21 @@ async fn run(workers: usize, arg: Option<&str>, extra_args: bool) -> Result<(), 
             router
         }
     };
-    let router = guarded(transport::router(app.clone()));
+    let router = transport::router(app.clone());
     for listener in http {
+        let local_probe = candidate.is_some()
+            && app.callers.is_some()
+            && listener.local_addr()?.ip() == std::net::Ipv4Addr::LOCALHOST;
+        let router = guarded(if local_probe {
+            transport::with_owner_probe(router.clone())
+        } else {
+            router.clone()
+        });
         let mut changed = shutdown.subscribe();
         listeners.spawn(
             axum::serve(
                 transport::listener::LimitedListener::shared(listener, connections.clone()),
-                router
-                    .clone()
-                    .into_make_service_with_connect_info::<transport::listener::Peer>(),
+                router.into_make_service_with_connect_info::<transport::listener::Peer>(),
             )
             .with_graceful_shutdown(async move {
                 let _ = changed.wait_for(|closing| *closing).await;

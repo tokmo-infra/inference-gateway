@@ -52,9 +52,14 @@ impl AsyncEngine<SingleIn<NvCreateChatCompletionRequest>,
         let cached = case.get("cached").cloned().unwrap_or(json!(3));
         let usage = json!({"prompt_tokens":10,"completion_tokens":2,"total_tokens":12,
             "prompt_tokens_details":{"cached_tokens":cached}});
-        let matched_stop = case.get("stop_reason").cloned().unwrap_or(Value::Null);
+        let matched_stop = request.nvext.as_ref().and_then(|ext| ext.extra_fields.as_ref())
+            .filter(|fields| fields.iter().any(|field| field == "stop_reason"))
+            .and_then(|_| case.get("stop_reason"))
+            .filter(|reason| !reason.is_null()).cloned();
         let frame = move |delta: Value, finish: Value, usage: Value, empty: bool| {
-            let metadata = if finish.is_null() {Value::Null} else {json!({"stop_reason": matched_stop})};
+            let metadata = if finish.is_null() { None } else {
+                matched_stop.as_ref().map(|reason| json!({"stop_reason": reason}))
+            };
             Annotated::from_data(serde_json::from_value(json!({
                 "id":"chatcmpl-fixture","object":"chat.completion.chunk","created":1,
                 "model":MODEL,"choices":if empty {json!([])} else {json!([

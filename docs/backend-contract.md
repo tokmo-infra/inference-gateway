@@ -5,7 +5,7 @@
 | 目标 | 联调固定提交 | Shim 负责 | 后端负责 |
 |---|---|---|---|
 | Router `develop/shim-backend-contract` | `621b7304a5b5454d6c2978d448b7e1c3a70bacba` | 模型别名、DS 采样兼容、Kimi 固定参数、停止词边界、Responses 请求形状、媒体 Worker、公开错误与流终态检查 | P/D、KV、原生渲染/处理器、生成、实际 usage、取消；尚未迁移的历史按原 owner 保留 |
-| Dynamo `develop/shim-backend-contract` | `a9c2e2270f67363117a3ab1ac42b77e1cd881752` | 上述适配、可信命名空间、历史展开、公开 JSON/SSE 用量投影 | 原生三协议 frontend、sidecar、vLLM 渲染/处理器、停止条件、真实 usage、P/D 和 KV |
+| Dynamo `develop/shim-backend-contract` | `c3341d9fc10b3e3c3b755ecd243e58e0a5ea87c7` | 上述适配、可信命名空间、历史展开、公开 JSON/SSE 用量投影 | 原生三协议 frontend、sidecar、vLLM 渲染/处理器、停止条件、真实 usage、P/D 和 KV |
 
 ## 配置与可信上下文
 
@@ -32,6 +32,7 @@ Rust 共用 HTTP 客户端在 Linux 显式关闭 reqwest 0.12.28 默认设置的
 - Messages 等到首个真实用量后再公开 `message_start`，不会合成输出零。中间内容块的内部用量扩展去掉，`message_delta` 使用真实累计用量；未知缓存写入不补造。工具调用使用返回的公开 ID 回填。
 - 保留正常流式增量；只等待尚缺真实用量的首块或成功末块。事件缓冲与非流式响应各限 64 MiB。缺失终态、非法帧和超时均走公开错误，不制造成功末块。
 - 正文 stop 的思考阶段门控仍由 Dynamo frontend 与 sidecar 执行，需配置 `--answer-stop-sequence '</think>'`；Shim 不吞掉 stop。该参数只适用于实际渲染模板的对应结束标记。
+- DeepSeek Messages 有 `stop_sequences` 时，Rust Shim 在受信 `nvext.extra_fields` 请求 `stop_reason`，且保留已有的实际用量设置。Dynamo 负责在 JSON 与 SSE 中报告已匹配的字符串；EOS 或 token ID 不等于字符串匹配。旧 frontend 若丢掉匹配信息，Shim 无法从请求中的候选字符串恢复它。
 
 Router 的原生流另经 `NativeSSEGuard`：Chat 必须在各已出现的 choice 完成后收到 `[DONE]`；Responses 完成事件须与 response.status 一致；Messages 必须先有 message_start 和带 stop_reason 的 message_delta，再有 message_stop。提前 EOF、非法终态或解析错误会产生公开错误事件，不制造成功结束。它保留 Router 的字段、增量和用量位置，不要求 Kimi 缺省关闭的 usage-only 块，也不套用 Dynamo 的计量投影。额外的事件解析开销尚未做 GPU/吞吐压测。
 
@@ -83,7 +84,14 @@ DeepSeek Messages 的 output_config.format JSON Schema 扩展、effort 和 think
 ```sh
 python -B -m pytest -q
 DYNAMO_SOURCE=/path/to/dynamo python -B -m pytest -q tests/test_dynamo_http.py
-VLLM_ROUTER_SOURCE=/path/to/router VLLM_ROUTER_BINARY=/path/to/vllm-router python -B -m pytest -q tests/test_router_http.py tests/test_router_branch.py
+# 用同一固定提交构建 Router 和提供模拟 P/D；版本号 0.1.16 不能区别这些构建。
+router_tmp=$(mktemp -d)
+git -C /path/to/router worktree add --detach "$router_tmp/src" 621b7304a5b5454d6c2978d448b7e1c3a70bacba
+(cd "$router_tmp/src" && cargo build --locked --bin vllm-router --target-dir "$router_tmp/build")
+export VLLM_ROUTER_SOURCE="$router_tmp/src" VLLM_ROUTER_BINARY="$router_tmp/build/debug/vllm-router"
+python -B -m pytest -q tests/test_router_http.py tests/test_router_branch.py
+# Rust 入口的 Kimi、Router 媒体和跨轮用例（先构建本机 tokmo-gateway）
+RUST_SHIM_BINARY="$PWD/target/debug/tokmo-gateway" python -B -m pytest -q tests/test_rust_http.py -k 'kimi or (media_images and router) or media_prefix_stability'
 # 同时提供上述三个变量后可运行全部测试，包括媒体和历史 owner 联调。
 ```
 

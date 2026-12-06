@@ -1,6 +1,7 @@
 """Real launcher/gateway candidate tests; loopback sockets and synthetic inventory only."""
 import contextlib
 import copy
+import fcntl
 import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -308,6 +309,75 @@ class PrimaryStandby(unittest.TestCase):
         with socket.socket(socket.AF_INET6 if ':' in address else socket.AF_INET) as s:
             s.settimeout(.25)
             return s.connect_ex((address, port)) == 0
+
+    def failure_log_fixture(self, name):
+        directory = self.root/name
+        directory.mkdir(mode=0o700)
+        segment = directory/'failures.jsonl.1'
+        segment.write_bytes(b'{"request_id":"old-fixture"}\n')
+        segment.chmod(0o600)
+        expired = time.time() - 8 * 24 * 3600
+        os.utime(segment, (expired, expired))
+        marker = directory/'keep-marker'
+        marker.write_text('fixture marker')
+        return directory
+
+    def log_snapshot(self, directory):
+        return {p.name: (p.read_bytes(), p.stat().st_ino, p.stat().st_mode, p.stat().st_mtime_ns)
+                for p in directory.iterdir()}
+
+    def test_preflight_does_not_start_failure_log(self):
+        old = self.failure_log_fixture('old')
+        snapshot = self.log_snapshot(old)
+        env = dict(self.env, SHIM_FAILURE_LOG_ENABLE='1', SHIM_FAILURE_LOG_DIR=str(old))
+        self.command('--check-primary-standby', ok=True, env=env)
+        self.assertEqual(self.log_snapshot(old), snapshot)
+        self.write('reviewed-destinations', {})
+        self.command('--check-primary-standby', env=env)
+        self.assertEqual(self.log_snapshot(old), snapshot)
+
+    def test_late_bind_failure_does_not_start_failure_log(self):
+        self.serving_fixture()
+        self.write('addresses', self.interfaces[0])
+        # A candidate pointed at an unlocked old directory must not create a
+        # lock or expire old records when its last bind fails.
+        old = self.failure_log_fixture('old')
+        snapshot = self.log_snapshot(old)
+        env = dict(self.serving_env(0), SHIM_FAILURE_LOG_ENABLE='1', SHIM_FAILURE_LOG_DIR=str(old))
+        with socket.create_server((self.anchor, self.mgmt)):
+            self.failed_start(env, 'cannot bind management listener')
+        self.assertEqual(self.log_snapshot(old), snapshot)
+        self.assertFalse(self.reachable(self.anchor, self.http))
+        self.assertFalse(self.reachable(self.wg, self.tls))
+
+    def test_failure_log_lock_blocks_readiness_but_live_write_error_degrades(self):
+        self.serving_fixture()
+        self.write('addresses', self.interfaces[0])
+        directory = self.failure_log_fixture('raw')
+        lock_path = directory/'failures.lock'
+        lock_path.touch(mode=0o600)
+        snapshot = self.log_snapshot(directory)
+        env = dict(self.serving_env(0), SHIM_FAILURE_LOG_ENABLE='1', SHIM_FAILURE_LOG_DIR=str(directory))
+        with lock_path.open('r+b') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.failed_start(env, 'primary-standby failure capture unavailable')
+            self.assertEqual(self.log_snapshot(directory), snapshot)
+            for host, ports in [(self.anchor, (self.http, self.tls, self.mgmt)),
+                                (self.wg, (self.http, self.tls))]:
+                for port in ports:
+                    self.assertFalse(self.reachable(host, port))
+
+        with self.listening(env) as proc:
+            self.wait_until(lambda: not (directory/'failures.jsonl.1').exists(), proc)
+            (directory/'failures.jsonl').chmod(0o644)  # Reject the next append without stopping ingress.
+            self.assertEqual(self.get(self.tls, '/missing', address=self.wg)[0], 404)
+            def metrics():
+                return self.get(self.mgmt, '/metrics')[1].splitlines()
+            self.wait_until(lambda: b'shim_failure_log_write_errors_total 1' in metrics(), proc)
+            self.assertIn(b'shim_failure_log_unavailable 0', metrics())
+            self.assertEqual(self.get(self.http)[0], 200)
+            proc.terminate()
+            self.assertEqual(proc.wait(timeout=8), 0)
 
     def test_multi_owner_handoff_and_retry_after_partial_bind(self):
         self.serving_fixture()

@@ -23,7 +23,7 @@ try:
 except ImportError:  # Python 3.10 uses the aiohttp runtime dependency.
     from async_timeout import timeout
 from .media_formats import (ANIM_TYPES, IMAGE_PROFILES, IMAGE_TYPES, VIDEO_INPUT, VIDEO_PROFILES,
-                           VIDEO_TYPES, job_digest, upload_digest, KIMI_PROFILE,
+                           VIDEO_TYPES, NATIVE_IMAGES, job_digest, upload_digest, KIMI_PROFILE,
                            KIMI_INPUT, KIMI_PROCESS_SECONDS, DEEPSEEK_INPUT, DEEPSEEK_PIXELS,
                            DEEPSEEK_PROCESS_SECONDS, DEEPSEEK_QUEUE_SECONDS, DEEPSEEK_DECODE_MEMORY)
 from .video_preprocess import PROFILE as GLM_FRAMES, MAX_INPUT_BYTES as GLM_FRAME_INPUT
@@ -83,6 +83,7 @@ class Job:
     done: asyncio.Event = field(default_factory=asyncio.Event)
     lookup_key: str = ''
     decode_bytes: int = 0
+    expiry: asyncio.TimerHandle | None = None
 
 
 class Service:
@@ -94,22 +95,39 @@ class Service:
         self.available = asyncio.Event()
         self.jobs = {}
         self.lookup_jobs = {}
+        self.pending_cleanup = {}  # failed unlinks still own their spool reservation
         self.uploading = self.running = self.reserved = 0
         self.max_running = self.max_queued = 0
         self.decode_bytes = self.max_decode_bytes = 0
         self.counters = {'accepted':0,'reused':0,'lookup_hit':0,'lookup_miss':0,'upload_bytes':0,
-                         'ok':0,'converted':0,'bad':0,'timeout':0,'busy':0}
+                         'ok':0,'converted':0,'bad':0,'timeout':0,'busy':0,
+                         'busy_admission':0,'busy_spool':0,'busy_jobs':0,'busy_queue_timeout':0}
         self.workers = []
 
+    def busy(self, reason, status):
+        self.counters['busy'] += 1
+        self.counters['busy_' + reason] += 1
+        return error('media_queue_full', status)
+
     def release(self, path, amount):
-        shutil.rmtree(path, ignore_errors=True)
+        # Failed jobs have no directory. Never reclaim a charge for files we
+        # failed to remove (including a transient filesystem error).
+        try:
+            shutil.rmtree(path)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            self.pending_cleanup[path] = amount
+            return
+        self.pending_cleanup.pop(path, None)
         self.reserved -= amount
 
     def forget(self, job):
+        assert job.finished and not job.readers
+        self.release(job.path, job.charged)
         self.jobs.pop(job.key)
         if job.lookup_key:
             self.lookup_jobs.pop(job.lookup_key, None)
-        self.release(job.path, job.charged)
 
     def index(self, job, lookup_key):
         if lookup_key:
@@ -119,7 +137,7 @@ class Service:
     def reap(self):
         now = time.monotonic()
         for job in list(self.jobs.values()):
-            if job.finished and now - job.finished >= TTL and not job.readers:
+            if job.finished and not job.readers and (now - job.finished >= TTL or job.value == 'media_spool_unavailable'):
                 self.forget(job)
 
     def make_room(self, reservation):
@@ -140,10 +158,26 @@ class Service:
         for work in self.workers:
             work.cancel()
         await asyncio.gather(*self.workers, return_exceptions=True)
+        for job in list(self.queue):
+            self.queue.popleft()
+            job.queued = False
+            if job.expiry:
+                job.expiry.cancel()
+            self.complete(job, 503, 'media_worker_unavailable')
+        for job in list(self.jobs.values()):
+            if job.finished and not job.readers:
+                self.forget(job)
+
+        self.retry_cleanup()
+
+    def retry_cleanup(self):
+        for path, amount in list(self.pending_cleanup.items()):
+            self.release(path, amount)
 
     async def sweeper(self):
         while True:
             await asyncio.sleep(1)
+            self.retry_cleanup()
             self.reap()
 
     def finish(self, job, status, value):
@@ -151,23 +185,51 @@ class Service:
         job.value = value
         job.finished = time.monotonic()
         job.done.set()
-        self.counters['ok' if status == 200 else 'timeout' if status in (503, 504) else 'bad'] += 1
+        self.counters['ok' if status == 200 else 'timeout' if status in (429, 503, 504) else 'bad'] += 1
 
-    def settle_spool(self, job):
-        shutil.rmtree(job.path/'scratch', ignore_errors=True)
-        (job.path/'src').unlink(missing_ok=True)
-        if job.status != 200:
-            (job.path/'out').unlink(missing_ok=True)
-        keep = (job.path/'out').stat().st_size if job.status == 200 else 0
+    def settle_spool(self, job, status):
+        if status == 200:
+            out = job.path/'out'
+            keep = out.stat().st_size
+            assert keep <= job.charged
+            for child in job.path.iterdir():
+                if child != out:
+                    if child.is_dir() and not child.is_symlink():
+                        shutil.rmtree(child)
+                    else:
+                        child.unlink()
+        else:
+            # A killed codec may leave other temporary directories next to src
+            # (video normalization, for example). Error responses need no files.
+            shutil.rmtree(job.path)
+            keep = 0
         self.reserved -= job.charged - keep
         job.charged = keep
+
+    def complete(self, job, status, value):
+        # A published terminal job may immediately be retried/evicted. Reap the
+        # codec first, then settle the files and publish without an intervening await.
+        try:
+            self.settle_spool(job, status)
+        except OSError:
+            # Keep the entire charge until a retry/eviction really removes it.
+            status, value = 503, 'media_spool_unavailable'
+        self.finish(job, status, value)
+
+    def queue_timeout(self, job):
+        kimi = job.profile == KIMI_PROFILE
+        if kimi:
+            self.counters['busy'] += 1
+            self.counters['busy_queue_timeout'] += 1
+        self.complete(job, 429 if kimi else 503, 'media_queue_timeout')
 
     def expire(self, job):
         if job.queued:
             self.queue.remove(job)
             job.queued = False
-            self.finish(job, 503, 'media_queue_timeout')
-            self.settle_spool(job)
+            if job.expiry:
+                job.expiry.cancel()
+            self.queue_timeout(job)
             self.available.set()
 
     async def worker(self):
@@ -181,9 +243,10 @@ class Service:
                 self.available.clear()
                 await self.available.wait()
             job.queued = False
+            if job.expiry:
+                job.expiry.cancel()
             if time.monotonic() >= job.deadline:
-                self.finish(job, 503, 'media_queue_timeout')
-                self.settle_spool(job)
+                self.queue_timeout(job)
                 continue
             self.running += 1
             self.decode_bytes += job.decode_bytes
@@ -200,6 +263,7 @@ class Service:
     async def convert(self, job):
         path = job.path
         proc = None
+        status, value = 503, 'media_worker_unavailable'  # cancellation/shutdown
         try:
             cmd = (sys.executable, '-m', 'shim_media.codec', self.args.kind,
                    job.mime, str(path/'src'), str(path/'out'), str(path/'scratch'), '--profile', job.profile)
@@ -213,23 +277,31 @@ class Service:
             if result.get('mime') and (path/'out').is_file():
                 job.changed = bool(result.get('changed'))
                 self.counters['converted'] += job.changed
-                self.finish(job, 200, result['mime'])
+                status, value = 200, result['mime']
             elif result.get('error') in BAD_REQUEST:
-                self.finish(job, 400, result['error'])
+                status, value = 400, result['error']
             elif result.get('error') == 'media_conversion_timeout':
-                self.finish(job, 504, result['error'])
+                status, value = 504, result['error']
             else:
-                self.finish(job, 502, 'media_worker_failed')
+                status, value = 502, 'media_worker_failed'
         except asyncio.TimeoutError:
-            self.finish(job, 504, 'media_conversion_timeout')
+            status, value = 504, 'media_conversion_timeout'
         except (OSError, ValueError):
-            self.finish(job, 502, 'media_worker_failed')
+            status, value = 502, 'media_worker_failed'
         finally:
             if proc and proc.returncode is None:
                 with suppress(ProcessLookupError):
                     os.killpg(proc.pid, signal.SIGKILL)
-                await proc.wait()
-            self.settle_spool(job)
+                # Shutdown may cancel the worker during timeout cleanup. A live
+                # child must not outlast its files, memory charge or result.
+                reaped = asyncio.create_task(proc.wait())
+                try:
+                    await asyncio.shield(reaped)
+                finally:
+                    await reaped
+                    self.complete(job, status, value)
+            else:
+                self.complete(job, status, value)
 
     async def submit(self, request):
         mime = request.headers.get('Content-Type', '').lower()
@@ -249,10 +321,15 @@ class Service:
         if request.headers.get('Content-Encoding', 'identity') != 'identity':
             return error('unsupported_media_encoding', 400)
         kimi = profile == KIMI_PROFILE
+        kimi_image = kimi and self.args.kind == 'image'
         deepseek = profile == 'deepseek'
         input_limit = (KIMI_INPUT if kimi else DEEPSEEK_INPUT if deepseek else
                        GLM_FRAME_INPUT if reference else self.max_input)
-        reservation = (max(self.reservation, 2*input_limit + 2*KIMI_INPUT) if kimi else
+        kimi_workspace = max(self.reservation, 2*input_limit + 2*KIMI_INPUT)
+        # Upload owns only src. Unknown length must reserve its ceiling before
+        # the first write; the HTTP length is also enforced on every chunk.
+        upload_limit = input_limit if request.content_length is None else request.content_length
+        reservation = (upload_limit if kimi_image else kimi_workspace if kimi else
                        DEEPSEEK_INPUT + 8*MIB if deepseek else self.reservation)
         busy_status = 429 if kimi else 503
         # Production K31 admitted three requests per worker and waited for an
@@ -263,12 +340,18 @@ class Service:
         expected = request.headers.get('X-Media-Key')
         if expected is not None and not re.fullmatch(r'[a-f0-9]{64}',expected):
             return error('invalid_media_digest',400)
+        if self.pending_cleanup:
+            return error('media_spool_unavailable', 503)
         self.reap()
         self.make_room(reservation)
-        if (self.uploading + self.running + len(self.queue) >= admission_limit
-                or self.reserved + reservation > self.max_spool or len(self.jobs) >= 2048):
-            self.counters['busy'] += 1
-            return error('media_queue_full', busy_status)
+        if self.uploading + self.running + len(self.queue) >= admission_limit:
+            return self.busy('admission', busy_status)
+        if self.reserved + reservation > self.max_spool:
+            return self.busy('spool', busy_status)
+        if len(self.jobs) >= 2048:
+            return self.busy('jobs', busy_status)
+        if self.pending_cleanup:
+            return error('media_spool_unavailable', 503)
         self.uploading += 1
         self.reserved += reservation
         path = None
@@ -286,7 +369,7 @@ class Service:
                     async for chunk in request.content.iter_chunked(65536):
                         size += len(chunk)
                         self.counters['upload_bytes'] += len(chunk)
-                        if size > input_limit:
+                        if size > upload_limit:
                             return error('media_too_large', 413)
                         digest.update(chunk)
                         if wire_digest is not None:
@@ -297,18 +380,13 @@ class Service:
                         f.write(chunk)
             if not size:
                 return error('invalid_media', 400)
+            if request.content_length is not None and size != upload_limit:
+                return error('invalid_media', 400)
             key = digest.hexdigest()
             if wire_digest is not None:
                 wire_digest.update(base64.b64encode(carry))
                 if not hmac.compare_digest(wire_digest.hexdigest(),expected):
                     return error('invalid_media_digest', 400)
-            old = self.jobs.get(key)
-            if old is not None and old.status not in (429, 502, 503, 504):
-                self.index(old,expected)
-                self.counters['reused'] += 1
-                return web.json_response({'id': key}, status=202)
-            if old is not None:
-                self.forget(old)
             decode_bytes = 0
             if deepseek:
                 try:
@@ -318,20 +396,52 @@ class Service:
                                  413 if str(exc) == 'media_source_pixels_exceeded' else 400)
                 except Exception:
                     return error('invalid_media', 400)
+            # Final deduplication and all admission/ownership changes must be
+            # atomic with respect to other uploads, including header probes.
+            old = self.jobs.get(key)
+            if old is not None and old.status not in (429, 502, 503, 504):
+                self.index(old,expected)
+                self.counters['reused'] += 1
+                return web.json_response({'id': key}, status=202)
+            if old is not None:
+                if old.readers:
+                    return self.busy('jobs', busy_status)
+                self.forget(old)
             if self.running + len(self.queue) >= admission_limit:
-                self.counters['busy'] += 1
-                return error('media_queue_full', busy_status)
+                return self.busy('admission', busy_status)
+            self.make_room(0)
+            if len(self.jobs) >= 2048:
+                return self.busy('jobs', busy_status)
+            if kimi_image:
+                # still() restricts PIL to the declared format. On native MIME
+                # it either rejects (including animation) or verifies and links
+                # src to out. It must NEVER copy/encode on this low-charge path.
+                native = mime in NATIVE_IMAGES
+                needed = size if native else kimi_workspace
+                delta = needed - reservation
+                if delta > 0:
+                    self.make_room(delta)
+                    if self.reserved + delta > self.max_spool:
+                        return self.busy('spool', busy_status)
+                self.reserved += delta
+                reservation = needed
+                # Do not turn disk savings into extra concurrent decoders. The
+                # old pool allowed at most four Kimi image codecs. Share the
+                # existing decode gate with DeepSeek; large or non-native images
+                # run alone in that budget. No full decode in the submit handler.
+                decode_bytes = (DEEPSEEK_DECODE_MEMORY // 4 if native and size <= self.max_input
+                                else DEEPSEEK_DECODE_MEMORY)
             now = time.monotonic()
-            queue_seconds = DEEPSEEK_QUEUE_SECONDS if deepseek else self.wait
-            job = Job(key, mime, path, float('inf') if kimi else now+queue_seconds,
+            queue_seconds = KIMI_PROCESS_SECONDS if kimi_image else DEEPSEEK_QUEUE_SECONDS if deepseek else self.wait
+            job = Job(key, mime, path, float('inf') if kimi and not kimi_image else now+queue_seconds,
                       reservation, now, profile, scope, decode_bytes=decode_bytes)
             self.jobs[key] = job
             self.index(job,expected)
             owned = True
             self.queue.append(job)
             self.available.set()
-            if not kimi:
-                asyncio.get_running_loop().call_later(queue_seconds, self.expire, job)
+            if not kimi or kimi_image:
+                job.expiry = asyncio.get_running_loop().call_later(queue_seconds, self.expire, job)
             self.max_queued = max(self.max_queued, max(0, self.running+len(self.queue)-self.args.workers))
             self.counters['accepted'] += 1
             return web.json_response({'id': key}, status=202)
@@ -404,7 +514,7 @@ class Service:
 
     async def health(self, request):
         return web.json_response({'kind':self.args.kind,'workers':self.args.workers,'queue_limit':self.args.queue,
-            'running':self.running,'queued':max(0,self.running+len(self.queue)-self.args.workers),'uploading':self.uploading,
+            'cleanup_pending':len(self.pending_cleanup), 'running':self.running,'queued':max(0,self.running+len(self.queue)-self.args.workers),'uploading':self.uploading,
             'max_running':self.max_running,'max_queued':self.max_queued,'reserved_bytes':self.reserved,
             'decode_reserved_bytes':self.decode_bytes,'max_decode_reserved_bytes':self.max_decode_bytes,
             'decode_budget_bytes':DEEPSEEK_DECODE_MEMORY,

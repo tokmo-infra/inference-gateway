@@ -2,7 +2,12 @@
 //! input item references) return the same 404 before any store, worker or model
 //! access. Explicit persistence/background work returns 400. Full replay with
 //! inline tool calls/results is valid even when the items carry their original IDs.
-use crate::{config::Target, error::ApiError, history, protocol::Api};
+use crate::{
+    config::{Binding, Target},
+    error::ApiError,
+    history,
+    protocol::Api,
+};
 use serde_json::{Map, Value, json};
 
 /// This is a query on an already authorized, fixed POST endpoint. Inspect
@@ -90,6 +95,43 @@ fn reserved_query_key(name: &str) -> bool {
     ]
     .iter()
     .any(|p| name.starts_with(p))
+}
+
+/// Return true only for a legacy Chat no-op that we converted into an explicit
+/// non-storage request. Caller must still run the stateless control checks.
+/// See docs/chat-store-compat.md before adding a backend or version here.
+pub(super) fn normalize_chat_store(body: &mut Value, model: &str, binding: &Binding) -> bool {
+    let Some(store @ (Value::Bool(true) | Value::Null)) = body.get_mut("store") else {
+        return false;
+    };
+    let reviewed = matches!(
+        (
+            model,
+            binding.target,
+            binding.profile.as_str(),
+            binding.version.as_str()
+        ),
+        (
+            "deepseek-v4.1-flash-1017",
+            Target::Dynamo,
+            "performance-default-v1",
+            "20261205-t01"
+        ) | (
+            "kimi-k3.1-pro",
+            Target::Router,
+            "official-first-v1",
+            "621b730-72c0214"
+        ) | (
+            "glm-5.3-flash",
+            Target::Legacy,
+            "official-first-v1",
+            "72c0214"
+        )
+    );
+    if reviewed {
+        *store = Value::Bool(false);
+    }
+    reviewed
 }
 
 /// Prefix sharing never opts in to resuming a backend session or importing someone else's KV.
@@ -282,6 +324,73 @@ pub(super) fn stateless_metadata(obj: &mut Map<String, Value>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn chat_store_exception_requires_a_reviewed_contract() {
+        let binding: Binding = serde_json::from_value(json!({
+            "target":"legacy", "profile":"official-first-v1", "version":"72c0214",
+            "namespace":"test", "endpoints":["chat/completions"]
+        }))
+        .unwrap();
+        for (model, target, profile, version, allow) in [
+            (
+                "glm-5.3-flash",
+                Target::Legacy,
+                "official-first-v1",
+                "72c0214",
+                true,
+            ),
+            (
+                "glm-5.3",
+                Target::Legacy,
+                "official-first-v1",
+                "72c0214",
+                false,
+            ),
+            (
+                "glm-5.3-flash",
+                Target::Router,
+                "official-first-v1",
+                "72c0214",
+                false,
+            ),
+            ("glm-5.3-flash", Target::Legacy, "other", "72c0214", false),
+            (
+                "glm-5.3-flash",
+                Target::Legacy,
+                "official-first-v1",
+                "next",
+                false,
+            ),
+        ] {
+            let variant = Binding {
+                target,
+                profile: profile.into(),
+                version: version.into(),
+                ..binding.clone()
+            };
+            for mut body in [
+                json!({}),
+                json!({"store":false}),
+                json!({"store":true}),
+                json!({"store":null}),
+                json!({"store":"true"}),
+            ] {
+                let original = body.clone();
+                let normalize =
+                    allow && matches!(body.get("store"), Some(Value::Null | Value::Bool(true)));
+                assert_eq!(normalize_chat_store(&mut body, model, &variant), normalize);
+                assert_eq!(
+                    body,
+                    if normalize {
+                        json!({"store":false})
+                    } else {
+                        original
+                    }
+                );
+            }
+        }
+    }
+
     #[test]
     fn prefix_compat_accepts_complete_replay_and_keeps_only_cache_fields() {
         let input = json!([{"type":"function_call_output","call_id":"c1","output":"complete"}]);

@@ -1116,7 +1116,10 @@ async fn process_inner(
         .as_ref()
         .is_some_and(ingress::VerifiedCaller::legacy_binding_cache)
         && backends::LegacyBindingCache::supports(&model, binding.target);
-    if legacy_cache || wg_channel.is_some() {
+    let chat_store_noop = anonymous
+        && api == Api::Chat
+        && plain_compat::normalize_chat_store(&mut body, &model, binding);
+    if legacy_cache || wg_channel.is_some() || chat_store_noop {
         plain_compat::cache_only_input(&mut body, api)?;
     }
     if wg_channel.is_some() {

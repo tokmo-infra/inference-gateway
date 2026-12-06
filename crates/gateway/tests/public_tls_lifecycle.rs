@@ -1,5 +1,5 @@
-//! Separate test binary: OpenSSL process creation can temporarily retain file
-//! descriptions locked by parallel ledger tests in the same process on macOS.
+//! Run the openssl subprocess in its own test binary, isolated from the
+//! ledger unit tests' short-lived, nonblocking file locks.
 use axum::{Router, body::Body, http::header, routing::get};
 use axum_server::tls_rustls::RustlsConfig;
 use bytes::Bytes;
@@ -11,7 +11,7 @@ use tokio::{
 };
 use tokmo_gateway::transport::{
     listener::TlsLimit,
-    tls::{Timeouts, serve},
+    tls::{ListenerCount, Timeouts, serve},
 };
 
 #[tokio::test]
@@ -115,21 +115,41 @@ async fn check_connection_failure(during_drain: bool) {
     let address = socket.local_addr().unwrap();
     let base = format!("https://{address}");
     let (shutdown, watch) = watch::channel(false);
-    let mut listener = tokio::spawn(serve(
-        socket,
-        tls,
-        TlsLimit::new(8, 8),
-        Timeouts {
-            handshake: limit,
-            first_request: None,
-            keepalive: limit,
-        },
-        router,
-        watch,
-    ));
+    let listening = ListenerCount::default();
+    let start = |socket| {
+        tokio::spawn(serve(
+            socket,
+            tls.clone(),
+            TlsLimit::new(8, 8),
+            Timeouts {
+                handshake: limit,
+                first_request: None,
+                keepalive: limit,
+            },
+            router.clone(),
+            watch.clone(),
+            listening.clone(),
+        ))
+    };
+    assert!(!listening.all_up(0));
+    let mut listener = start(socket);
     let mut sse = client.get(format!("{base}/sse")).send().await.unwrap();
     assert_eq!(sse.status(), 200);
     assert_eq!(sse.chunk().await.unwrap().unwrap(), "data: first\n\n");
+    assert!(listening.all_up(1));
+    assert!(!listening.all_up(2));
+
+    // A bound but unserved socket does not count. Cancellation must release
+    // just this listener's count while the original SSE keeps streaming.
+    let second = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let second_url = format!("https://{}/ok", second.local_addr().unwrap());
+    assert!(!listening.all_up(2));
+    let second = start(second);
+    assert_eq!(client.get(second_url).send().await.unwrap().status(), 200);
+    assert!(listening.all_up(2));
+    second.abort();
+    assert!(second.await.unwrap_err().is_cancelled());
+    assert!(listening.all_up(1));
 
     let failure = tokio::spawn(client.get(format!("{base}/failure")).send());
     timeout(limit, entered_failure.notified()).await.unwrap();
@@ -149,6 +169,10 @@ async fn check_connection_failure(during_drain: bool) {
     assert!(!err.is_timeout(), "panicked connection should be closed");
     if during_drain {
         assert!(
+            !listening.all_up(1),
+            "no listener accepting during SSE drain"
+        );
+        assert!(
             timeout(Duration::from_millis(100), &mut listener)
                 .await
                 .is_err(),
@@ -158,9 +182,11 @@ async fn check_connection_failure(during_drain: bool) {
         // A fresh connection must still get service after the panic.
         let health = client.get(format!("{base}/ok")).send().await.unwrap();
         assert_eq!(health.text().await.unwrap(), "ok");
+        assert!(listening.all_up(1));
     }
     release_sse.notify_one();
     assert_eq!(sse.text().await.unwrap(), "data: [DONE]\n\n");
     shutdown.send_replace(true);
     timeout(limit, listener).await.unwrap().unwrap().unwrap();
+    assert!(!listening.all_up(1));
 }

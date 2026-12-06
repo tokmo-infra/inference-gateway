@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+der = { version = "0.7.10", features = ["std"] }
 serde.workspace = true
 serde_json.workspace = true
 http.workspace = true
@@ -39,5 +40,6 @@ arc-swap = "1.8"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 [dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
 flate2 = "1.1"
 tempfile = "3"

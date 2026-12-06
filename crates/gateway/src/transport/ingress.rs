@@ -89,6 +89,15 @@ impl Policy {
     fn listeners(&self) -> &[Listener] {
         self.listeners.as_deref().unwrap_or(&[Listener::Plain])
     }
+    fn pending_limit(&self) -> usize {
+        self.max_pending.unwrap_or_else(|| {
+            if self.max_concurrency == 0 || (self.max_queue == 0 && self.max_wait_s > 0.) {
+                0
+            } else {
+                2 * self.max_concurrency + self.max_queue
+            }
+        })
+    }
     fn valid_auth(&self) -> bool {
         if !self.plain_source_compat {
             return self.allow_keyless_src
@@ -167,6 +176,21 @@ fn deny(status: u16, code: &str) -> ApiError {
     )
 }
 impl Registry {
+    pub fn caller_count(&self) -> usize {
+        self.by_name.len()
+    }
+    pub fn tls_limits(&self) -> impl Iterator<Item = (&str, usize, usize)> {
+        self.by_name
+            .values()
+            .filter(|c| c.policy.listeners().contains(&Listener::Tls))
+            .map(|c| {
+                (
+                    c.name.as_str(),
+                    c.policy.max_concurrency,
+                    c.policy.pending_limit(),
+                )
+            })
+    }
     pub fn load(path: &Path, previous: Option<&Self>) -> Result<Self, &'static str> {
         let data = std::fs::read(path).map_err(|_| "cannot read caller configuration")?;
         Self::parse(&data, previous)
@@ -225,20 +249,7 @@ impl Registry {
             }
             let gate = |n| (n != 0).then(|| Arc::new(Semaphore::new(n)));
             let caller = Arc::new(Caller {
-                pending: old.map_or_else(
-                    || {
-                        gate(policy.max_pending.unwrap_or_else(|| {
-                            if policy.max_concurrency == 0
-                                || (policy.max_queue == 0 && policy.max_wait_s > 0.)
-                            {
-                                0
-                            } else {
-                                2 * policy.max_concurrency + policy.max_queue
-                            }
-                        }))
-                    },
-                    |c| c.pending.clone(),
-                ),
+                pending: old.map_or_else(|| gate(policy.pending_limit()), |c| c.pending.clone()),
                 queue: old.map_or_else(|| gate(policy.max_queue), |c| c.queue.clone()),
                 running: old.map_or_else(|| gate(policy.max_concurrency), |c| c.running.clone()),
                 name: name.clone(),

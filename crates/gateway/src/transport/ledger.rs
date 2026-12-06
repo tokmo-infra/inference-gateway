@@ -71,6 +71,8 @@ impl Usage {
 struct Counters {
     pending: AtomicU64,
     written: AtomicU64,
+    tls_written: AtomicU64,
+    tls_errors: AtomicU64,
     errors: AtomicU64,
     dropped: AtomicU64,
 }
@@ -88,11 +90,18 @@ impl Ledger {
             .name("shim-usage-ledger".into())
             .spawn(move || {
                 while let Ok(v) = receiver.recv() {
+                    let tls = v.get("listener").and_then(Value::as_str) == Some("tls");
                     match append(&dir, &v) {
                         Ok(()) => {
+                            if tls {
+                                worker.tls_written.fetch_add(1, Relaxed);
+                            }
                             worker.written.fetch_add(1, Relaxed);
                         }
                         Err(_) => {
+                            if tls {
+                                worker.tls_errors.fetch_add(1, Relaxed);
+                            }
                             worker.errors.fetch_add(1, Relaxed);
                         }
                     }
@@ -111,6 +120,12 @@ impl Ledger {
             self.counters.dropped.fetch_add(1, Relaxed);
             self.counters.pending.fetch_sub(1, Release);
         }
+    }
+    pub fn tls_writes(&self) -> (u64, u64) {
+        (
+            self.counters.tls_written.load(Relaxed),
+            self.counters.tls_errors.load(Relaxed),
+        )
     }
     pub fn metrics(&self) -> String {
         format!(
@@ -215,5 +230,40 @@ mod drain_tests {
             );
             assert_eq!(counters.dropped.load(Relaxed), 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tls_monitor_tests {
+    use super::*;
+    #[test]
+    fn count_actual_writes_and_errors_for_tls_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("ledger");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let ledger = Ledger::start(dir.clone()).unwrap();
+        let until = |expected| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while ledger.counters.pending.load(Acquire) != 0 || ledger.tls_writes() != expected {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let send = || {
+            for listener in ["plain", "tls"] {
+                ledger.submit(serde_json::json!({"listener":listener}));
+            }
+        };
+        send();
+        until((1, 0));
+        fs::rename(&dir, tmp.path().join("detached")).unwrap();
+        send();
+        until((1, 1));
+        assert!(
+            ledger
+                .metrics()
+                .contains("tokmo_shim_ledger_write_errors_total 2\n")
+        );
     }
 }

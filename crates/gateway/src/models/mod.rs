@@ -1,6 +1,7 @@
 //! Model profiles never select a Router/Dynamo or render an engine prompt.
 pub mod deepseek;
 pub mod deepseek_controls;
+pub mod effort;
 pub mod glm;
 pub mod kimi;
 

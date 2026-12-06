@@ -64,16 +64,15 @@ def test_local_and_upstream_reasons_are_preserved_privately(api, persistent, tmp
                 client.reason_directory = directory
                 body = {'model': 'kimi-k3.1-pro', 'stream': False}
                 if api == 'responses':
-                    body.update(input='private-prompt', store=False, reasoning={'effort': 'low'})
-                    bad = {**body, 'reasoning': {'effort': 'medium'}}
+                    body.update(input='private-prompt', store=False, reasoning={'effort': 'medium'})
                 else:
                     body['messages'] = [{'role': 'user', 'content': 'private-prompt'}]
                     if api == 'messages':
-                        body.update(max_tokens=128, output_config={'effort': 'low'})
-                        bad = {**body, 'output_config': {'effort': 'medium'}}
+                        body.update(max_tokens=128, output_config={'effort': 'medium'})
                     else:
-                        body['reasoning_effort'] = 'low'
-                        bad = {**body, 'reasoning_effort': 'medium'}
+                        body['reasoning_effort'] = 'medium'
+                # Unknown effort is normalized; disabling Kimi thinking still fails locally.
+                bad = {**body, 'thinking': {'type': 'disabled'}}
                 headers = {'Authorization': 'Bearer private-client-key', 'X-New-Api-Request-Id': 'outer-123'}
                 denied = await client.post('/v1/' + api, json=bad, headers=headers)
                 assert denied.status == 400
@@ -81,7 +80,7 @@ def test_local_and_upstream_reasons_are_preserved_privately(api, persistent, tmp
                 assert not reached
                 first, text = await records(client, 1)
                 assert first[0]['stage'] == 'request_prepare'
-                assert first[0]['error']['param']
+                assert first[0]['error']['param'] == 'thinking'
                 assert first[0]['request_id'] == denied.headers['x-request-id']
                 assert first[0]['correlation_ids']['x-new-api-request-id'] == 'outer-123'
                 assert first[0]['request_shape']['api'] == api
@@ -107,6 +106,14 @@ def test_local_and_upstream_reasons_are_preserved_privately(api, persistent, tmp
                 streamed = await client.post('/v1/' + api, json={**body, 'stream': True}, headers=headers)
                 public = await streamed.text()
                 assert streamed.status == 200 and 'must be positive' not in public
+                assert [wire['stream'] for wire in reached] == [False, True]
+                for wire in reached:
+                    if api == 'chat/completions':
+                        assert wire['reasoning_effort'] == 'max'
+                    elif api == 'responses':
+                        assert wire['reasoning']['effort'] == 'max'
+                    else:
+                        assert wire['output_config']['effort'] == 'max'
                 actual, text = await records(client, 3)
                 row = actual[-1]
                 assert row['stage'] == 'stream' and row['status'] == 502 and row['upstream_status'] == 200

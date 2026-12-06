@@ -1,8 +1,18 @@
-use super::*;
-use axum::{http::header, routing::get};
+//! Separate test binary: OpenSSL process creation can temporarily retain file
+//! descriptions locked by parallel ledger tests in the same process on macOS.
+use axum::{Router, body::Body, http::header, routing::get};
+use axum_server::tls_rustls::RustlsConfig;
 use bytes::Bytes;
-use std::{convert::Infallible, process::Command, sync::Arc};
-use tokio::{net::TcpStream, sync::Notify, time::timeout};
+use std::{convert::Infallible, process::Command, sync::Arc, time::Duration};
+use tokio::{
+    net::TcpStream,
+    sync::{Notify, watch},
+    time::timeout,
+};
+use tokmo_gateway::transport::{
+    listener::TlsLimit,
+    tls::{Timeouts, serve},
+};
 
 #[tokio::test]
 async fn failed_connection_does_not_drop_listener_or_sse() {

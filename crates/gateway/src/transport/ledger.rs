@@ -1,0 +1,160 @@
+//! V1 usage ledger; the inference path never waits for disk.
+use serde_json::Value;
+use std::{
+    fs::{self, OpenOptions},
+    io::{self, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+        mpsc,
+    },
+};
+
+#[derive(Clone, Default)]
+pub struct Usage {
+    pub prompt: Option<u64>,
+    pub cached: Option<u64>,
+    pub completion: Option<u64>,
+    pub reasoning: Option<u64>,
+    pub up_id: Option<String>,
+}
+impl Usage {
+    pub fn observe(&mut self, event: &Value) {
+        let value = event
+            .get("response")
+            .or_else(|| event.get("message"))
+            .unwrap_or(event);
+        if let Some(id) = value["id"].as_str().filter(|s| {
+            !s.is_empty()
+                && s.len() <= 256
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+        }) {
+            self.up_id = Some(id.into());
+        }
+        let u = &value["usage"];
+        let count = |keys: &[&str]| keys.iter().find_map(|key| u[*key].as_u64());
+        let cache_read = count(&["cache_read_input_tokens"]);
+        let cache_created = count(&["cache_creation_input_tokens"]);
+        let prompt = count(&["prompt_tokens", "input_tokens"]).map(|n| {
+            n.saturating_add(cache_read.unwrap_or(0))
+                .saturating_add(cache_created.unwrap_or(0))
+        });
+        self.prompt = prompt.or(self.prompt);
+        self.cached = u
+            .pointer("/prompt_tokens_details/cached_tokens")
+            .or_else(|| u.pointer("/input_tokens_details/cached_tokens"))
+            .and_then(Value::as_u64)
+            .or_else(|| count(&["prompt_cache_hit_tokens", "cached_tokens"]))
+            .or(cache_read)
+            .or(self.cached);
+        self.completion = count(&["completion_tokens", "output_tokens"]).or(self.completion);
+        self.reasoning = u
+            .pointer("/completion_tokens_details/reasoning_tokens")
+            .or_else(|| u.pointer("/output_tokens_details/reasoning_tokens"))
+            .and_then(Value::as_u64)
+            .or_else(|| count(&["reasoning_tokens"]))
+            .or(self.reasoning);
+    }
+    pub fn seen(&self) -> bool {
+        [self.prompt, self.cached, self.completion, self.reasoning]
+            .iter()
+            .any(Option::is_some)
+    }
+}
+#[derive(Default)]
+struct Counters {
+    written: AtomicU64,
+    errors: AtomicU64,
+    dropped: AtomicU64,
+}
+pub struct Ledger {
+    sender: Option<mpsc::SyncSender<Value>>,
+    counters: Arc<Counters>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+impl Ledger {
+    pub fn start(dir: PathBuf) -> io::Result<Self> {
+        let (sender, receiver) = mpsc::sync_channel::<Value>(8192);
+        let counters = Arc::new(Counters::default());
+        let worker = counters.clone();
+        let thread = std::thread::Builder::new()
+            .name("shim-usage-ledger".into())
+            .spawn(move || {
+                while let Ok(v) = receiver.recv() {
+                    match append(&dir, &v) {
+                        Ok(()) => {
+                            worker.written.fetch_add(1, Relaxed);
+                        }
+                        Err(_) => {
+                            worker.errors.fetch_add(1, Relaxed);
+                        }
+                    }
+                }
+            })?;
+        Ok(Self {
+            sender: Some(sender),
+            counters,
+            thread: Some(thread),
+        })
+    }
+    pub fn submit(&self, v: Value) {
+        if self.sender.as_ref().unwrap().try_send(v).is_err() {
+            self.counters.dropped.fetch_add(1, Relaxed);
+        }
+    }
+    pub fn metrics(&self) -> String {
+        format!(
+            "tokmo_shim_ledger_records_total {}\ntokmo_shim_ledger_write_errors_total {}\nshim_ledger_dropped_total {}\n",
+            self.counters.written.load(Relaxed),
+            self.counters.errors.load(Relaxed),
+            self.counters.dropped.load(Relaxed)
+        )
+    }
+}
+impl Drop for Ledger {
+    fn drop(&mut self) {
+        drop(self.sender.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+pub fn timestamp() -> f64 {
+    chrono::Utc::now().timestamp_millis() as f64 / 1000.
+}
+fn append(dir: &Path, v: &Value) -> io::Result<()> {
+    let meta = fs::symlink_metadata(dir)?;
+    if !meta.is_dir()
+        || meta.uid() != unsafe { libc::geteuid() }
+        || meta.permissions().mode() & 0o027 != 0
+    {
+        return Err(io::Error::other("unsafe ledger directory"));
+    }
+    let day = (chrono::Utc::now() + chrono::Duration::hours(8)).format("%Y%m%d");
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o640)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(dir.join(format!("usage-{day}.jsonl")))?;
+    let meta = file.metadata()?;
+    if !meta.is_file()
+        || meta.uid() != unsafe { libc::geteuid() }
+        || meta.nlink() != 1
+        || meta.permissions().mode() & 0o037 != 0
+    {
+        return Err(io::Error::other("unsafe ledger file"));
+    }
+    fs2::FileExt::try_lock_exclusive(&file)?;
+    let end = file.metadata()?.len();
+    let mut line = serde_json::to_vec(v)?;
+    line.push(b'\n');
+    if let Err(e) = file.write_all(&line) {
+        let _ = file.set_len(end);
+        return Err(e);
+    }
+    Ok(())
+}

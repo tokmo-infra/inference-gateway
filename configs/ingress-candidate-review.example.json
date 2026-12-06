@@ -1,0 +1,24 @@
+{
+  "kimi-k3": {
+    "evidence": "fixture-only: K3 wire capture and backend owner review",
+    "route_source": "model_routes",
+    "destination": "http://127.0.0.1:28003",
+    "namespace": "fixture-k3-legacy",
+    "profile": "fixture-k3-native",
+    "version": "fixture-1",
+    "endpoints": ["chat/completions"],
+    "responses_history": "backend"
+  },
+  "callers": {
+    "old-plain": {
+      "evidence": "fixture-only: caller owner approved this peer, credential and scope",
+      "complete": {
+        "src_cidrs": ["127.0.0.1/32"],
+        "paths": ["/v1/models", "/v1/chat/completions"],
+        "models": ["kimi-k3"]
+      }
+    },
+    "existing-tls": {"evidence": "fixture-only: explicit TLS policy reviewed unchanged"},
+    "unresolved": {"evidence": "fixture-only: keep on old ingress pending owner review", "hold": true}
+  }
+}

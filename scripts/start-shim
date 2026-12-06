@@ -1,11 +1,20 @@
 #!/bin/sh
 set -eu
 prefix=${SHIM_HOME:-/opt/shim/current}
+# An explicit candidate invocation must never fall back to a legacy or wildcard launcher.
+case ${1:-} in
+    --primary-standby|--check-primary-standby) exec "$prefix/bin/tokmo-gateway" "$@" ;;
+esac
+if [ -n "${SHIM_PRIMARY_STANDBY_CONFIG+x}${SHIM_PRIMARY_STANDBY_NODE+x}${SHIM_PRIMARY_STANDBY_MODE+x}" ] &&
+   [ "${SHIM_INGRESS_IMPLEMENTATION:-}" != primary-standby ]; then
+    echo 'primary-standby inputs require SHIM_INGRESS_IMPLEMENTATION=primary-standby' >&2; exit 2
+fi
 if [ -n "${SHIM_INGRESS_IMPLEMENTATION:-}" ] || [ -z "${SHIM_IMPLEMENTATION:-}" ]; then
     case ${SHIM_INGRESS_IMPLEMENTATION:-rust} in
+        primary-standby) SHIM_REQUIRE_UNIFIED_INGRESS=1 exec "$prefix/bin/tokmo-gateway" "$@" ;;
         rust) SHIM_REQUIRE_UNIFIED_INGRESS=1 exec "$prefix/bin/tokmo-gateway" "$@" ;;
         legacy) exec "${SHIM_LEGACY_ENTRYPOINT:?set the preserved legacy ingress launcher}" "$@" ;;
-        *) echo 'SHIM_INGRESS_IMPLEMENTATION must be rust or legacy' >&2; exit 2 ;;
+        *) echo 'SHIM_INGRESS_IMPLEMENTATION must be rust, primary-standby or legacy' >&2; exit 2 ;;
     esac
 fi
 # Existing internal binding-only unit and Python tooling remain explicit modes.

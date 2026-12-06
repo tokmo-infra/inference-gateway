@@ -1,3 +1,5 @@
+mod primary_standby;
+use primary_standby::Candidate;
 use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -30,7 +32,7 @@ fn key(name: &str) -> Result<Vec<u8>, Error> {
     }
     Ok(data)
 }
-fn load_rules(path: &Path) -> Result<Rules, Error> {
+fn load_rules(path: &Path, candidate: Option<&Candidate>) -> Result<Rules, Error> {
     let data = std::fs::read(path)?;
     let rules: Rules = serde_json::from_slice(&data)?;
     rules.validate()?;
@@ -44,6 +46,9 @@ fn load_rules(path: &Path) -> Result<Rules, Error> {
         return Err(
             "Rust gateway requires an explicit validated binding for every model route".into(),
         );
+    }
+    if let Some(candidate) = candidate {
+        candidate.rules(&rules)?;
     }
     Ok(rules)
 }
@@ -170,8 +175,16 @@ fn main() -> Result<(), Error> {
     runtime.block_on(run(workers))
 }
 async fn run(workers: usize) -> Result<(), Error> {
+    let arg = std::env::args().nth(1);
+    let check = arg.as_deref() == Some("--check-primary-standby");
+    let explicit = check || arg.as_deref() == Some("--primary-standby");
+    let candidate = Candidate::from_env(explicit)?.map(Arc::new);
+    if candidate.is_some() && std::env::args().len() != (if explicit { 2 } else { 1 }) {
+        return Err("unexpected primary-standby arguments".into());
+    }
+    let binds = candidate.as_ref().map(|c| c.binds());
     let path = PathBuf::from(env("SHIM_RULES_PATH", "/opt/shim/shim_rules.json"));
-    let rules = load_rules(&path)?;
+    let rules = load_rules(&path, candidate.as_deref())?;
     let tenant = std::env::var("SHIM_BINDING_TENANT")?;
     if tenant.trim().is_empty() {
         return Err("empty trusted tenant".into());
@@ -192,6 +205,24 @@ async fn run(workers: usize) -> Result<(), Error> {
     );
     if unified && placement != "strict-local" {
         return Err("unified ingress requires strict-local history placement".into());
+    }
+    if let Some(c) = &candidate {
+        if !unified {
+            return Err("primary-standby requires caller policies".into());
+        }
+        if check {
+            load_tls(
+                Path::new(&std::env::var("SHIM_TLS_CERT")?),
+                Path::new(&std::env::var("SHIM_TLS_KEY")?),
+            )
+            .await?;
+            let (http, tls, management) = c.binds();
+            println!(
+                "candidate checked: http={http} tls={tls} management={management}; no sockets opened; external ownership not verified"
+            );
+            return Ok(());
+        }
+        c.before_bind()?;
     }
     let cluster = if env("SHIM_HISTORY_ENABLE", "0") == "1" {
         let identity = match env("SHIM_HISTORY_IDENTITY", "signed").as_str() {
@@ -346,7 +377,8 @@ async fn run(workers: usize) -> Result<(), Error> {
                 continue;
             }
             previous = stamp;
-            match tokio::task::spawn_blocking(move || load_rules(&path)).await {
+            let policy = candidate.clone();
+            match tokio::task::spawn_blocking(move || load_rules(&path, policy.as_deref())).await {
                 Ok(Ok(rules)) => {
                     reload.rules.store(Arc::new(rules));
                     eprintln!("rules reloaded and validated");
@@ -396,7 +428,10 @@ async fn run(workers: usize) -> Result<(), Error> {
         });
     }
     let host = env("SHIM_HOST", "0.0.0.0");
-    let address: SocketAddr = format!("{host}:{}", number("SHIM_PORT", 8080, 1, 65535)?).parse()?;
+    let address: SocketAddr = match binds {
+        Some((http, _, _)) => http,
+        None => format!("{host}:{}", number("SHIM_PORT", 8080, 1, 65535)?).parse()?,
+    };
     let socket = if address.is_ipv4() {
         tokio::net::TcpSocket::new_v4()?
     } else {
@@ -413,12 +448,15 @@ async fn run(workers: usize) -> Result<(), Error> {
     let mut management = None;
     let connections = number("SHIM_MAX_CONNECTIONS", 24000, 1, 1000000)?;
     if unified {
-        let tls_addr: SocketAddr = format!(
-            "{}:{}",
-            env("SHIM_TLS_BIND", &host),
-            number("SHIM_TLS_PORT", 18443, 1, 65535)?
-        )
-        .parse()?;
+        let tls_addr: SocketAddr = match binds {
+            Some((_, tls, _)) => tls,
+            None => format!(
+                "{}:{}",
+                env("SHIM_TLS_BIND", &host),
+                number("SHIM_TLS_PORT", 18443, 1, 65535)?
+            )
+            .parse()?,
+        };
         let cert = PathBuf::from(std::env::var("SHIM_TLS_CERT")?);
         let key = PathBuf::from(std::env::var("SHIM_TLS_KEY")?);
         let tls = load_tls(&cert, &key).await?;
@@ -443,13 +481,14 @@ async fn run(workers: usize) -> Result<(), Error> {
         let tls_listener = std::net::TcpListener::bind(tls_addr)?;
         tls_listener.set_nonblocking(true)?;
         server = Some((tls_listener, tls));
-        management = Some(
-            tokio::net::TcpListener::bind((
+        let management_addr = match binds {
+            Some((_, _, addr)) => addr,
+            None => SocketAddr::from((
                 std::net::Ipv4Addr::LOCALHOST,
                 number("SHIM_MANAGEMENT_PORT", 18081, 1, 65535)? as u16,
-            ))
-            .await?,
-        );
+            )),
+        };
+        management = Some(tokio::net::TcpListener::bind(management_addr).await?);
     }
     let peer = if let Ok(port) = std::env::var("SHIM_PEER_PORT") {
         if unified {

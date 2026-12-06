@@ -24,7 +24,7 @@ use axum::{
     body::{Body, Bytes},
     extract::{ConnectInfo, Request, State},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{any, get, post},
 };
 use budget::{Budget, Reservation};
 use futures_util::StreamExt;
@@ -366,14 +366,16 @@ pub fn public_router(app: Arc<App>, listener: ingress::Listener) -> Router {
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(handle))
         .route("/v1/responses", post(handle));
-    if listener == ingress::Listener::Plain {
-        router = router
-            .route("/v1/messages", post(handle))
-            .route("/v1/messages/count_tokens", post(handle));
+    let messages = if listener == ingress::Listener::Plain {
+        post(handle)
     } else {
         router = router.route("/shim_health", get(|| async { Json(json!({"ok":true})) }));
-    }
+        // Preserve the old TLS 404 (including no Allow header) for non-POST methods.
+        any(unmatched).post(handle)
+    };
     router
+        .route("/v1/messages", messages.clone())
+        .route("/v1/messages/count_tokens", messages)
         .fallback(unmatched)
         .method_not_allowed_fallback(wrong_method)
         .layer(Extension(listener))
@@ -562,8 +564,15 @@ async fn handle(
     request: Request,
 ) -> Response {
     let start = Instant::now();
-    let id = uuid::Uuid::new_v4().simple().to_string();
     let api = Api::from_endpoint(request.uri().path()).unwrap();
+    let authorization = authorized(&app, &request, source, listener);
+    if listener == ingress::Listener::Tls
+        && matches!(api, Api::Messages | Api::CountTokens)
+        && !matches!(authorization, Ok(Some(_)))
+    {
+        return unmatched(State(app), request).await;
+    }
+    let id = uuid::Uuid::new_v4().simple().to_string();
     let mut diagnostic = failure_reason::Context::new(request.headers());
     let mut failure = app.failure_log.as_ref().map(|log| {
         log.record(
@@ -573,7 +582,7 @@ async fn handle(
             &request,
         )
     });
-    let caller = match authorized(&app, &request, source, listener) {
+    let caller = match authorization {
         Ok(caller) => caller,
         Err(error) => {
             diagnostic.stage = "authentication";
@@ -923,8 +932,8 @@ async fn process_inner(
         .as_ref()
         .is_some_and(|c| c.listener == ingress::Listener::Tls);
     if public_tls {
-        // Match the legacy public TLS request headers; bind has already rebuilt
-        // upstream authentication and the scoped identity and session headers.
+        // Keep the legacy TLS allowlist, plus protocol headers for native Messages.
+        // bind has already rebuilt upstream auth and the scoped identity headers.
         bound.headers.retain(|name, _| {
             matches!(
                 name.as_str(),
@@ -935,7 +944,8 @@ async fn process_inner(
                     | "x-request-id"
                     | "x-tenant-id"
                     | "x-dynamo-session-id"
-            )
+            ) || matches!(api, Api::Messages | Api::CountTokens)
+                && matches!(name.as_str(), "anthropic-version" | "anthropic-beta")
         });
     }
     obs.diagnostic.stage = "request_prepare";

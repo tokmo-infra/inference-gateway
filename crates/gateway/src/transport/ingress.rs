@@ -29,12 +29,6 @@ impl Listener {
             Self::Tls => "tls",
         }
     }
-    pub fn exposes(self, path: &str) -> bool {
-        matches!(
-            path,
-            "/v1/models" | "/v1/chat/completions" | "/v1/responses"
-        ) || self == Self::Plain && matches!(path, "/v1/messages" | "/v1/messages/count_tokens")
-    }
 }
 #[derive(Deserialize)]
 struct File {
@@ -304,13 +298,20 @@ impl VerifiedCaller {
         opaque_id(key, "ingress-channel/v1", &[deployment, self.name()])
     }
     pub fn path_allowed(&self, path: &str) -> bool {
-        self.listener.exposes(path)
-            && self
-                .caller
-                .policy
-                .paths
-                .as_ref()
-                .is_none_or(|v| v.iter().any(|s| s == path))
+        let listed = self
+            .caller
+            .policy
+            .paths
+            .as_ref()
+            .map(|v| v.iter().any(|s| s == path));
+        match path {
+            "/v1/models" | "/v1/chat/completions" | "/v1/responses" => listed.unwrap_or(true),
+            // Each TLS Messages endpoint requires its own exact ACL entry.
+            "/v1/messages" | "/v1/messages/count_tokens" => {
+                listed.unwrap_or(self.listener == Listener::Plain)
+            }
+            _ => false,
+        }
     }
     pub fn model_allowed(&self, model: &str) -> bool {
         self.caller

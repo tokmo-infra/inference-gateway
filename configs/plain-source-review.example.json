@@ -1,0 +1,24 @@
+{
+  "callers": {
+    "fixture-prod-source": {
+      "evidence": "fixture only: owner reviewed the production TCP peer, Chat scope and limits",
+      "plain_source_compat": true,
+      "listeners": ["plain"],
+      "src_cidrs": ["192.0.2.41/32"],
+      "paths": ["/v1/chat/completions"],
+      "models": ["kimi-k3"],
+      "max_concurrency": 4,
+      "max_pending": 6
+    },
+    "fixture-test-source": {
+      "evidence": "fixture only: owner reviewed the separate test TCP peer, Responses scope and limits",
+      "plain_source_compat": true,
+      "listeners": ["plain"],
+      "src_cidrs": ["2001:db8::42/128"],
+      "paths": ["/v1/responses"],
+      "models": ["deepseek-v4.1-flash-1017"],
+      "max_concurrency": 1,
+      "max_pending": 2
+    }
+  }
+}

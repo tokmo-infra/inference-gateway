@@ -169,7 +169,74 @@ def prepare_rules(base, old, review):
     return rules
 
 
-def prepare_callers(old, reviews, rules):
+def source_network(cidr, name):
+    try:
+        net = ipaddress.ip_network(cidr, strict=True)
+    except ValueError:
+        raise ValueError(f"{name}: invalid source CIDR") from None
+    require("/" in cidr and "%" not in cidr and cidr.split("/")[-1].isdigit(), f"{name}: expected CIDR prefix length")
+    return net
+
+
+def check_acl_and_limits(row, name, rules, aliases):
+    paths = strings(row.get("paths"), f"{name}: paths", empty=True)
+    models = strings(row.get("models"), f"{name}: models", empty=True)
+    require(set(paths) <= PATHS, f"{name}: unsupported path")
+    require(all(m in rules["backend_bindings"] and aliases.get(m.lower(), m) == m for m in models),
+            f"{name}: model ACL must use bound canonical names")
+    for field in FLAGS & row.keys():
+        require(type(row[field]) is bool, f"{name}: invalid {field}")
+    for field in (COUNTS | {"max_body_bytes"}) & row.keys():
+        limit = 192 << 20 if field == "max_body_bytes" else 1_000_000
+        require(type(row[field]) is int and 0 <= row[field] <= limit, f"{name}: invalid {field}")
+    wait = row.get("max_wait_s", 0)
+    require(type(wait) in (int, float) and 0 <= wait <= 3600, f"{name}: invalid max_wait_s")
+
+
+def add_plain_sources(document, old, result, rules, aliases, sources):
+    grants = obj(obj(document, "plain source review", {"callers"}).get("callers"), "reviewed sources")
+    require(grants, "plain source review has no grants")
+    reserved = {name.lower() for name in old}
+    occupied = [net for _, net, listeners, _ in sources if "plain" in listeners]
+    # Hold removes a caller from the output, not its name or its source from the inventory.
+    for name in old.keys() - result.keys():
+        row = old[name]
+        listeners = strings(row.get("listeners", ["plain"]), f"{name}: held listeners")
+        require(set(listeners) <= {"plain", "tls"}, f"{name}: unknown held listener")
+        if "plain" in listeners:
+            for cidr in strings(row.get("src_cidrs"), f"{name}: held plain sources needed to exclude overlap"):
+                occupied.append(source_network(cidr, name))
+
+    allowed = {"evidence", "plain_source_compat", "listeners", "src_cidrs", "paths", "models",
+               "max_wait_s", "max_body_bytes"} | COUNTS
+    for name, grant in grants.items():
+        require(re.fullmatch(r"[A-Za-z0-9._-]{1,64}", name), "invalid plain source caller ID")
+        require(name.lower() not in reserved, f"{name}: caller name already reserved")
+        row = dict(obj(grant, name, allowed))
+        evidence(row, name)
+        del row["evidence"]
+        require(row.get("plain_source_compat") is True and row.get("listeners") == ["plain"],
+                f"{name}: explicit plain-only compatibility policy required")
+        cidrs = strings(row.get("src_cidrs"), f"{name}: src_cidrs")
+        require(len(cidrs) == 1, f"{name}: exactly one source required")
+        net = source_network(cidrs[0], name)
+        ip = net.network_address
+        require(net.prefixlen == net.max_prefixlen and not (ip.is_multicast or ip.is_unspecified)
+                and (ip.version == 4 or ip.ipv4_mapped is None) and str(ip) != "255.255.255.255",
+                f"{name}: expected a single unicast /32 or /128 source")
+        row["src_cidrs"] = [str(net)]
+        require(not any(net.overlaps(prev) for prev in occupied), f"{name}: overlapping plain source")
+        check_acl_and_limits(row, name, rules, aliases)
+        require(row["paths"] and row["models"] and all("*" not in m for m in row["models"]),
+                f"{name}: explicit nonempty paths and model names required")
+        require(row.get("max_concurrency", 0) > 0 and row.get("max_pending", 0) > 0,
+                f"{name}: explicit positive max_concurrency and max_pending required")
+        result[name] = row
+        reserved.add(name.lower())
+        occupied.append(net)
+
+
+def prepare_callers(old, reviews, rules, plain_source_review=None):
     obj(old, "old callers", {"callers", "auth_fail_status"})
     entries = obj(old.get("callers"), "old callers")
     status = old.get("auth_fail_status", 403)
@@ -204,18 +271,7 @@ def prepare_callers(old, reviews, rules):
             require(k not in row or (k in ("src_cidrs", "key_sha256") and row[k] == []),
                     f"{name}: completion would replace existing {k}")
             row[k] = v
-        paths = strings(row.get("paths"), f"{name}: paths", empty=True)
-        models = strings(row.get("models"), f"{name}: models", empty=True)
-        require(set(paths) <= PATHS, f"{name}: unsupported path")
-        require(all(m in rules["backend_bindings"] and aliases.get(m.lower(), m) == m for m in models),
-                f"{name}: model ACL must use bound canonical names")
-        for field in FLAGS & row.keys():
-            require(type(row[field]) is bool, f"{name}: invalid {field}")
-        for field in (COUNTS | {"max_body_bytes"}) & row.keys():
-            limit = 192 << 20 if field == "max_body_bytes" else 1_000_000
-            require(type(row[field]) is int and 0 <= row[field] <= limit, f"{name}: invalid {field}")
-        wait = row.get("max_wait_s", 0)
-        require(type(wait) in (int, float) and 0 <= wait <= 3600, f"{name}: invalid max_wait_s")
+        check_acl_and_limits(row, name, rules, aliases)
         hashes = strings(row.get("key_sha256", []), f"{name}: key_sha256", empty=True)
         require(hashes or row.get("allow_keyless_src") is True, f"{name}: no approved authentication")
         for digest in hashes:
@@ -223,11 +279,7 @@ def prepare_callers(old, reviews, rules):
                     f"{name}: invalid or duplicate credential hash")
             digests.add(digest.lower())
         for cidr in strings(row.get("src_cidrs"), f"{name}: src_cidrs"):
-            try:
-                net = ipaddress.ip_network(cidr, strict=True)
-            except ValueError:
-                raise ValueError(f"{name}: invalid source CIDR") from None
-            require("/" in cidr and "%" not in cidr and cidr.split("/")[-1].isdigit(), f"{name}: expected CIDR prefix length")
+            net = source_network(cidr, name)
             keyless = row.get("allow_keyless_src", False)
             if keyless:
                 require(net.prefixlen > 0, f"{name}: unrestricted keyless source")
@@ -236,6 +288,8 @@ def prepare_callers(old, reviews, rules):
                     require(not net.overlaps(previous), f"{name}: overlapping keyless sources")
             sources.append((name, net, listeners, keyless))
         result[name] = row
+    if plain_source_review is not None:
+        add_plain_sources(plain_source_review, entries, result, rules, aliases, sources)
     require(result, "all callers held; no usable candidate")
     return {"auth_fail_status": status, "callers": result}
 
@@ -243,7 +297,8 @@ def prepare_callers(old, reviews, rules):
 def prepare(args):
     review = obj(read(args.review), "review", {K3, "callers"})
     rules = prepare_rules(read(args.base_rules), read(args.legacy_rules), review.get(K3))
-    callers = prepare_callers(read(args.old_callers), review.get("callers"), rules)
+    source_review = read(args.plain_source_review) if args.plain_source_review is not None else None
+    callers = prepare_callers(read(args.old_callers), review.get("callers"), rules, source_review)
     # Refuse even an empty existing directory. Validate both files before writing either.
     args.out_dir.mkdir(mode=0o700)
     created = []
@@ -259,7 +314,8 @@ def prepare(args):
             path.unlink()
         args.out_dir.rmdir()
         raise
-    print(f"candidate only: {len(callers['callers'])} callers, {len(review['callers']) - len(callers['callers'])} held; "
+    held = sum(d.get("hold") is True for d in review["callers"].values())
+    print(f"candidate only: {len(callers['callers'])} callers, {held} held; "
           "rules.json and callers.json prepared")
 
 
@@ -267,6 +323,7 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     for option in ("base-rules", "legacy-rules", "old-callers", "review", "out-dir"):
         cli.add_argument("--" + option, required=True, type=Path)
+    cli.add_argument("--plain-source-review", type=Path, help="separately approved new single-source plain callers")
     try:
         prepare(cli.parse_args())
     except (ValueError, OSError) as e:

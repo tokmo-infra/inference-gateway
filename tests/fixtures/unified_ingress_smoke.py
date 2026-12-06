@@ -245,13 +245,15 @@ def suite(binary, migrate, large=False, drain=0, log_failure=False, media_worker
             try:
                 assert wrong_method.status == 405 and wrong_method.getheader("Allow") == "POST"
                 rid = wrong_method.getheader("X-Tokmo-Request-Id")
-                assert wrong_method.read() == b""
+                assert json.loads(wrong_method.read())["error"]["code"] == "method_not_allowed"
             finally:
                 client.close()
             if not log_failure:
-                assert until(lambda: row(failure_dir, "failures.jsonl*", rid))["status"] == 405
+                logged = until(lambda: row(failure_dir, "failures.jsonl*", rid))
+                assert logged["status"] == 405
+                assert list(map(base64.b64decode, logged["response_headers_b64"]["allow"])) == [b"POST"]
             status, rid, body = http("/missing?literal=1")
-            assert status == 404 and body == b""
+            assert status == 404 and json.loads(body)["error"]["code"] == "path_not_allowed"
             if not log_failure:
                 unmatched = until(lambda: row(failure_dir, "failures.jsonl*", rid))
                 assert unmatched["request_uri"] == "/missing?literal=1" and unmatched["path"] == "(unmatched)"

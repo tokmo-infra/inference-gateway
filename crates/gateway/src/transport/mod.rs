@@ -374,24 +374,100 @@ pub fn management_router(app: Arc<App>) -> Router {
 }
 pub fn public_router(app: Arc<App>, listener: ingress::Listener) -> Router {
     failure_reason::initialize();
-    let mut router = Router::new()
-        .route("/v1/models", get(models))
-        .route("/v1/chat/completions", post(handle))
-        .route("/v1/responses", post(handle));
-    let messages = if listener == ingress::Listener::Plain {
-        post(handle)
+    let router = if listener == ingress::Listener::Tls {
+        // any() suppresses Axum's automatic Allow, which can disclose a path
+        // before the caller ACL. Register HEAD explicitly to avoid GET fallback.
+        let models = any(tls_route_rejection)
+            .get(models)
+            .head(tls_route_rejection);
+        let post = any(tls_route_rejection).post(handle);
+        let hidden = any(unmatched).post(handle);
+        Router::new()
+            .route(
+                "/shim_health",
+                any(tls_route_rejection)
+                    .get(tls_health)
+                    .head(tls_route_rejection),
+            )
+            .route("/v1/models", models)
+            .route("/v1/chat/completions", post.clone())
+            .route("/v1/responses", post)
+            .route("/v1/messages", hidden.clone())
+            .route("/v1/messages/count_tokens", hidden)
+            .fallback(tls_route_rejection)
     } else {
-        router = router.route("/shim_health", get(|| async { Json(json!({"ok":true})) }));
-        // Preserve the old TLS 404 (including no Allow header) for non-POST methods.
-        any(unmatched).post(handle)
+        Router::new()
+            .route("/v1/models", get(models))
+            .route("/v1/chat/completions", post(handle))
+            .route("/v1/responses", post(handle))
+            .route("/v1/messages", post(handle))
+            .route("/v1/messages/count_tokens", post(handle))
+            .fallback(unmatched)
+            .method_not_allowed_fallback(wrong_method)
     };
-    router
-        .route("/v1/messages", messages.clone())
-        .route("/v1/messages/count_tokens", messages)
-        .fallback(unmatched)
-        .method_not_allowed_fallback(wrong_method)
-        .layer(Extension(listener))
-        .with_state(app)
+    router.layer(Extension(listener)).with_state(app)
+}
+async fn tls_health(
+    State(app): State<Arc<App>>,
+    peer: ConnectInfo<listener::Peer>,
+    request: Request,
+) -> Response {
+    if request.uri().authority().is_some() && request.version() != http::Version::HTTP_2 {
+        return tls_route_rejection(State(app), peer, request).await;
+    }
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    (
+        [("x-request-id", id.clone()), ("x-tokmo-request-id", id)],
+        Json(json!({"ok":true})),
+    )
+        .into_response()
+}
+async fn tls_route_rejection(
+    State(app): State<Arc<App>>,
+    ConnectInfo(listener::Peer(source)): ConnectInfo<listener::Peer>,
+    request: Request,
+) -> Response {
+    let path = routing_label(&request);
+    let (error, allow) = match authorized(&app, &request, source, ingress::Listener::Tls) {
+        Err(e) => (e, None),
+        Ok(Some(_)) => {
+            // authorized() only admits exact business paths. The two Messages
+            // routes have their own hidden fallback and never reach this arm.
+            let method = if path == "/v1/models" { "GET" } else { "POST" };
+            (
+                ApiError {
+                    status: 405,
+                    code: "method_not_allowed".into(),
+                    message: "Method is not allowed.".into(),
+                    param: None,
+                },
+                Some(method),
+            )
+        }
+        Ok(None) => (
+            ApiError {
+                status: 503,
+                code: "caller_config_unavailable".into(),
+                message: "Caller configuration is unavailable.".into(),
+                param: None,
+            },
+            None,
+        ),
+    };
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let status = error.status;
+    let mut record = rejected(&app, &request, &id, path, "routing", &error);
+    let mut response = error_response(error, Api::Chat, &id, record.as_mut());
+    if let Some(method) = allow {
+        response
+            .headers_mut()
+            .insert(http::header::ALLOW, HeaderValue::from_static(method));
+        if let Some(record) = &mut record {
+            record.response_headers(response.headers());
+        }
+    }
+    submit_rejection(&app, record, status);
+    response
 }
 // Routing rejections have no accepted request body. Keep the wire response
 // unchanged and never persist arbitrary URI text, which may contain secrets.
@@ -406,14 +482,8 @@ async fn wrong_method(State(app): State<Arc<App>>, request: Request) -> Response
         "method_not_allowed",
     )
 }
-fn routing_rejection(
-    app: &App,
-    request: Request,
-    status: StatusCode,
-    code: &'static str,
-) -> Response {
-    let id = uuid::Uuid::new_v4().simple().to_string();
-    let path = match request.uri().path() {
+fn routing_label(request: &Request) -> &str {
+    match request.uri().path() {
         path @ ("/v1/models"
         | "/v1/chat/completions"
         | "/v1/responses"
@@ -421,7 +491,16 @@ fn routing_rejection(
         | "/v1/messages/count_tokens"
         | "/shim_health") => path,
         _ => "(unmatched)",
-    };
+    }
+}
+fn routing_rejection(
+    app: &App,
+    request: Request,
+    status: StatusCode,
+    code: &'static str,
+) -> Response {
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let path = routing_label(&request);
     let error = ApiError {
         status: status.as_u16(),
         code: code.into(),

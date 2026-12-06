@@ -184,6 +184,141 @@ async fn hidden(response: Response) {
 }
 
 #[tokio::test]
+async fn legacy_tls_auth_then_path_then_method() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = tls_client(dir.path());
+    let (_gateway, _, tls) = start(dir.path(), "http://127.0.0.1:1", &client).await;
+    let mut ids = std::collections::HashSet::new();
+    for (method, path, key, status, code, allow) in [
+        ("GET", "/unknown", "", 403, "missing_caller_key", None),
+        (
+            "GET",
+            "/v1/chat/completions",
+            "invalid",
+            403,
+            "invalid_caller_key",
+            None,
+        ),
+        (
+            "OPTIONS",
+            "/unknown",
+            "source",
+            403,
+            "source_not_allowed",
+            None,
+        ),
+        ("HEAD", "/v1/models", "", 403, "missing_caller_key", None),
+        (
+            "POST",
+            "/v1/models",
+            "plain",
+            403,
+            "listener_not_allowed",
+            None,
+        ),
+        (
+            "GET",
+            "/v1/chat/completions",
+            "empty",
+            404,
+            "path_not_allowed",
+            None,
+        ),
+        ("HEAD", "/v1/models", "chat", 404, "path_not_allowed", None),
+        (
+            "OPTIONS",
+            "/v1/responses",
+            "chat",
+            404,
+            "path_not_allowed",
+            None,
+        ),
+        ("GET", "/missing?x=1", "old", 404, "path_not_allowed", None),
+        ("POST", "/v1/models/", "old", 404, "path_not_allowed", None),
+        ("POST", "/shim_health", "", 403, "missing_caller_key", None),
+        ("HEAD", "/shim_health", "old", 404, "path_not_allowed", None),
+        (
+            "GET",
+            "/v1/chat/completions",
+            "chat",
+            405,
+            "method_not_allowed",
+            Some("POST"),
+        ),
+        (
+            "OPTIONS",
+            "/v1/responses",
+            "old",
+            405,
+            "method_not_allowed",
+            Some("POST"),
+        ),
+        (
+            "HEAD",
+            "/v1/models?x=1",
+            "old",
+            405,
+            "method_not_allowed",
+            Some("GET"),
+        ),
+        (
+            "POST",
+            "/v1/models",
+            "old",
+            405,
+            "method_not_allowed",
+            Some("GET"),
+        ),
+    ] {
+        let mut req = client.request(
+            Method::from_bytes(method.as_bytes()).unwrap(),
+            format!("{tls}{path}"),
+        );
+        if !key.is_empty() {
+            req = req.bearer_auth(key);
+        }
+        let res = req.send().await.unwrap();
+        assert_eq!(res.status(), status, "{method} {path}");
+        assert_eq!(
+            res.headers().get("allow").map(|v| v.to_str().unwrap()),
+            allow
+        );
+        let id = &res.headers()["x-tokmo-request-id"];
+        assert_eq!(*id, res.headers()["x-request-id"]);
+        assert!(uuid::Uuid::parse_str(id.to_str().unwrap()).is_ok());
+        assert!(ids.insert(id.clone()));
+        if method == "HEAD" {
+            assert!(res.bytes().await.unwrap().is_empty());
+        } else {
+            let error = &res.json::<Value>().await.unwrap()["error"];
+            assert_eq!(error["code"], code);
+            assert_eq!(error["type"], "invalid_request_error");
+        }
+    }
+    let health = client
+        .get(format!("{tls}/shim_health"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(health.status(), 200);
+    assert_eq!(
+        health.headers()["x-request-id"],
+        health.headers()["x-tokmo-request-id"]
+    );
+    assert_eq!(health.json::<Value>().await.unwrap(), json!({"ok":true}));
+    assert_eq!(
+        client
+            .get(format!("{tls}/v1/models"))
+            .bearer_auth("old")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+}
+
+#[tokio::test]
 async fn only_explicit_tls_paths_dispatch_to_native_messages() {
     let dir = tempfile::tempdir().unwrap();
     let client = tls_client(dir.path());
@@ -208,10 +343,15 @@ async fn only_explicit_tls_paths_dispatch_to_native_messages() {
         ] {
             hidden(send(&client, &https, path, key, &body).await).await;
         }
-        for method in [Method::GET, Method::OPTIONS] {
+        for (method, key) in [
+            (Method::GET, ""),
+            (Method::OPTIONS, allowed),
+            (Method::HEAD, other),
+        ] {
             hidden(
                 client
                     .request(method, format!("{https}{path}"))
+                    .bearer_auth(key)
                     .send()
                     .await
                     .unwrap(),

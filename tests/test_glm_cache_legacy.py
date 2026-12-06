@@ -47,9 +47,15 @@ def child(args, root, env, listen, trust=None):
 
 @pytest.fixture
 def legacy(candidate, tmp_path, monkeypatch):
+    origins, _, _, trust = candidate
+    with delegated_edges(tmp_path, origins, trust, monkeypatch) as listen:
+        yield listen
+
+
+@contextmanager
+def delegated_edges(tmp_path, models, trust, monkeypatch, *, default_port=None, standalone_port=None):
     snap, binary = os.getenv('SHIM_GLM_EDGE_SNAPSHOT'), os.getenv('OLD_RUST_SHIM_BINARY')
     if not (snap and binary): pytest.skip('requires both historical artifacts')
-    origins, _, _, trust = candidate
     monkeypatch.syspath_prepend(str(HOOK))
     from patch import patch
     helper = (HOOK/'delegation.py').read_bytes()
@@ -70,7 +76,13 @@ def legacy(candidate, tmp_path, monkeypatch):
             (dest/'edge.py').write_bytes(code); (dest/'delegation.py').write_bytes(helper)
             for name in ('responses_tools.py','apply_patch_grammar.py'): shutil.copyfile(src/name,dest/name)
             cfg = dest/'shim_rules.json'
-            cfg.write_text(json.dumps(dict(canonical_models=list(origins), default_route=url, model_routes=dict.fromkeys(origins,url), delegated_models=list(origins))))
+            routes = dict.fromkeys(models,url)
+            fallback = url
+            if kind == 'http' and default_port is not None:
+                fallback = f'http://127.0.0.1:{default_port}'
+            if kind == 'http' and standalone_port is not None:
+                routes['kimi-k3'] = f'http://127.0.0.1:{standalone_port}'
+            cfg.write_text(json.dumps(dict(canonical_models=list(routes), default_route=fallback, model_routes=routes, delegated_models=list(models))))
             addr = port()
             env = dict(SHIM_UPSTREAM=url, SHIM_DELEGATION_IDENTITY_KEY_FILE=str(tmp_path/'binding-key'))
             if kind == 'http':

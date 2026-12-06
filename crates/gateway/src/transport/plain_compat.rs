@@ -5,6 +5,93 @@
 use crate::{config::Target, error::ApiError, history, protocol::Api};
 use serde_json::{Map, Value, json};
 
+/// This is a query on an already authorized, fixed POST endpoint. Inspect
+/// decoded names only for policy checks; never rebuild the forwarded query.
+pub(super) fn inference_target(uri: &http::Uri) -> Result<&str, ApiError> {
+    let Some(target) = uri.path_and_query() else {
+        return Ok(uri.path());
+    };
+    let Some(query) = target.query() else {
+        return Ok(uri.path());
+    };
+    validate_query_names(query, 0)?;
+    Ok(target.as_str())
+}
+
+fn validate_query_names(query: &str, depth: usize) -> Result<(), ApiError> {
+    let invalid = || {
+        ApiError::invalid(
+            "query",
+            "This query conflicts with private ingress controls.",
+        )
+    };
+    for part in query.split(['&', ';']) {
+        let Some((key, value)) = url::form_urlencoded::parse(part.as_bytes()).next() else {
+            continue;
+        };
+        let root = key
+            .split(['[', '.', '\0', '=', '&', ';'])
+            .next()
+            .unwrap_or_default();
+        let name = root.to_ascii_lowercase().replace('-', "_");
+        if matches!(
+            name.as_str(),
+            "previous_response_id" | "previous_input_messages" | "conversation"
+        ) {
+            return Err(history::missing());
+        }
+        if depth == 0
+            && matches!(name.as_str(), "store" | "background")
+            && root == key
+            && value == "false"
+        {
+            continue;
+        }
+        if reserved_query_key(&name) {
+            return Err(invalid());
+        }
+        // Different form parsers can expose another name after decoding. Only
+        // inspect that name, never fields embedded in an ordinary query value.
+        if key.contains(['&', ';', '='])
+            || key
+                .as_bytes()
+                .windows(3)
+                .any(|w| w[0] == b'%' && w[1..].iter().all(u8::is_ascii_hexdigit))
+        {
+            if depth == 2 {
+                return Err(invalid());
+            }
+            validate_query_names(&key, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
+fn reserved_query_key(name: &str) -> bool {
+    matches!(
+        name,
+        // Stateless history and backend session controls.
+        "store" | "background" | "prompt" | "session_id" | "session_params" | "session_control"
+        | "parent_session_id" | "agent_id" | "agent_session_id" | "agent_session" | "agent_hint"
+        | "agent_context" | "kv_transfer_params" | "vllm_xargs" | "nvext"
+        // Registry, target binding, and cache scope are chosen by ingress.
+        | "model" | "deployment" | "model_routes" | "default_route" | "upstream" | "upstream_url"
+        | "base_url" | "routing_key" | "cache_salt" | "prompt_cache_key" | "prompt_cache_retention"
+        // No alternate credentials, trusted peer, or tenant through the query.
+        | "authorization" | "proxy_authorization" | "api_key" | "x_api_key" | "access_token" | "cookie"
+        | "tenant_id" | "x_tenant_id" | "forwarded" | "x_forwarded_for" | "x_real_ip" | "x_session_id"
+        | "thread_id" | "x_parent_session_id" | "x_claude_code_session_id" | "x_codex_parent_thread_id"
+    ) || [
+        "x_shim_",
+        "x_dynamo_",
+        "x_media_",
+        "x_tokmo_caller_",
+        "x_tokmo_billing_",
+    ]
+    .iter()
+    .any(|p| name.starts_with(p))
+}
+
 /// Prefix sharing never opts in to resuming a backend session or importing someone else's KV.
 /// Drop backend-only control envelopes before any worker or model sees the request.
 pub(super) fn cache_only_input(body: &mut Value, api: Api) -> Result<(), ApiError> {

@@ -105,7 +105,7 @@ pub struct Candidate {
     origins: HashSet<(String, IpAddr, u16)>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BindPlan {
     pub http: Vec<SocketAddr>,
     pub tls: Vec<SocketAddr>,
@@ -526,14 +526,27 @@ impl Candidate {
         }
     }
     fn verify_local(&self, addresses: &LocalAddresses, plan: &BindPlan) -> Result<(), String> {
+        self.verify_plan_addresses(addresses, plan, true)
+    }
+
+    fn verify_plan_addresses(
+        &self,
+        addresses: &LocalAddresses,
+        plan: &BindPlan,
+        require_anchor: bool,
+    ) -> Result<(), String> {
         let (mine, peer) = self.identities(self.node);
-        if !addresses.usable(self.inventory.service_ip)
+        let anchor = self.inventory.service_ip;
+        if ((require_anchor || addresses.0.contains_key(&anchor)) && !addresses.usable(anchor))
             || !mine.iter().any(|ip| addresses.usable(*ip))
             || peer.iter().any(|ip| addresses.0.contains_key(ip))
         {
             return Err("refusing public bind: exclusive service_ip anchor and declared node identity must have unique assignments on local up interfaces; peer identity must not be local".into());
         }
         for addr in plan.http.iter().chain(&plan.tls) {
+            if !require_anchor && addr.ip() == anchor {
+                continue;
+            }
             if !addresses.usable(addr.ip()) {
                 return Err(format!(
                     "refusing public bind: reviewed destination {addr} is not on a local up interface with a unique assignment"
@@ -543,6 +556,13 @@ impl Candidate {
         Ok(())
     }
     pub fn verify_interfaces(&self, plan: &BindPlan) -> Result<(), String> {
+        let local = self.checked_addresses()?;
+        if self.is_serving() {
+            self.verify_local(&local, plan)?;
+        }
+        Ok(())
+    }
+    fn checked_addresses(&self) -> Result<LocalAddresses, String> {
         let local = local_addresses()?;
         if self
             .origins
@@ -551,10 +571,7 @@ impl Candidate {
         {
             return Err("a direct backend origin is assigned to the local Shim host".into());
         }
-        if self.is_serving() {
-            self.verify_local(&local, plan)?;
-        }
-        Ok(())
+        Ok(local)
     }
     pub fn monitor_bind_allowed(&self, ip: IpAddr) -> bool {
         if !self.is_serving() {
@@ -565,6 +582,21 @@ impl Candidate {
     }
     pub fn is_serving(&self) -> bool {
         self.mode != Mode::Stage
+    }
+
+    /// The only missing address a standby may tolerate is the unassigned VIP.
+    /// A down or duplicate VIP is not the same as an absent VIP.
+    pub fn standby_readiness(&self, plan: &BindPlan) -> Result<bool, String> {
+        if !self.is_serving() {
+            return Err(
+                "standby probe requires the node's intended serving mode, not stage".into(),
+            );
+        }
+        let local = self.checked_addresses()?;
+        let anchor = self.inventory.service_ip;
+        let present = local.0.contains_key(&anchor);
+        self.verify_plan_addresses(&local, plan, false)?;
+        Ok(present)
     }
 }
 
@@ -704,12 +736,22 @@ mod tests {
                         .is_err()
                 );
             }
-            let mut down: LocalAddresses = [ip(mine)].into_iter().collect();
+            let mut down: LocalAddresses = [ip(mine), shared].into_iter().collect();
             down.record(vip, false);
             assert!(candidate.verify_local(&down, &plan).is_err());
+            assert!(
+                candidate
+                    .verify_plan_addresses(&down, &plan, false)
+                    .is_err()
+            );
             let mut peer_down = local;
             peer_down.record(ip(peer), false);
             assert!(candidate.verify_local(&peer_down, &plan).is_err());
+            assert!(
+                candidate
+                    .verify_plan_addresses(&peer_down, &plan, false)
+                    .is_err()
+            );
         }
         assert!(local_addresses().unwrap().usable(ip("127.0.0.1")));
     }

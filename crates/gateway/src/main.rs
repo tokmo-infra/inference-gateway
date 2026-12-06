@@ -1,3 +1,4 @@
+mod keepalived;
 mod legacy_monitor;
 mod monitor_health;
 mod primary_standby;
@@ -200,7 +201,9 @@ fn main() -> Result<(), Error> {
 #[test]
 fn primary_standby_test_server() {
     if std::env::var_os("SHIM_TEST_LOCAL_ADDRESSES").is_some() {
-        if let Err(err) = gateway(Some("--primary-standby"), false) {
+        let action =
+            std::env::var("SHIM_TEST_PS_ACTION").unwrap_or_else(|_| "--primary-standby".into());
+        if let Err(err) = gateway(Some(&action), false) {
             eprintln!("{err}");
             std::process::exit(1);
         }
@@ -227,16 +230,23 @@ fn gateway(arg: Option<&str>, extra_args: bool) -> Result<(), Error> {
         .build()?;
     runtime.block_on(run(workers, arg, extra_args))
 }
-async fn run(workers: usize, arg: Option<&str>, extra_args: bool) -> Result<(), Error> {
-    let check = arg == Some("--check-primary-standby");
-    let explicit = check || arg == Some("--primary-standby");
-    let candidate = Candidate::from_env(explicit)?.map(Arc::new);
-    if candidate.is_some() && (extra_args || (!explicit && arg.is_some())) {
-        return Err("unexpected primary-standby arguments".into());
-    }
-    let plan = candidate.as_ref().map(|c| c.plan(check)).transpose()?;
+struct IngressInputs {
+    legacy_monitor: Option<legacy_monitor::Config>,
+    path: PathBuf,
+    rules: Rules,
+    tenant: String,
+    binding_key: Vec<u8>,
+    callers_path: Option<PathBuf>,
+    callers: Option<transport::ingress::Registry>,
+    placement: String,
+    tls_policy: Option<(transport::listener::TlsLimit, transport::tls::Timeouts)>,
+}
+fn ingress_inputs(
+    candidate: Option<&Candidate>,
+    plan: Option<&primary_standby::BindPlan>,
+) -> Result<IngressInputs, Error> {
     let path = PathBuf::from(env("SHIM_RULES_PATH", "/opt/shim/shim_rules.json"));
-    let rules = load_rules(&path, candidate.as_deref())?;
+    let rules = load_rules(&path, candidate)?;
     let tenant = std::env::var("SHIM_BINDING_TENANT")?;
     if tenant.trim().is_empty() {
         return Err("empty trusted tenant".into());
@@ -277,6 +287,95 @@ async fn run(workers: usize, arg: Option<&str>, extra_args: bool) -> Result<(), 
         return Err("unified ingress requires strict-local history placement".into());
     }
     let tls_policy = unified.then(tls_limits).transpose()?;
+    Ok(IngressInputs {
+        legacy_monitor,
+        path,
+        rules,
+        tenant,
+        binding_key,
+        callers_path,
+        callers,
+        placement,
+        tls_policy,
+    })
+}
+
+async fn check_standby_inputs(
+    c: &Candidate,
+    plan: &primary_standby::BindPlan,
+) -> Result<(), Error> {
+    let inputs = ingress_inputs(Some(c), Some(plan))?;
+    if inputs.callers.is_none() {
+        return Err("primary-standby requires caller policies".into());
+    }
+    monitor_health::load_files(
+        Path::new(&std::env::var("SHIM_TLS_CERT")?),
+        Path::new(&std::env::var("SHIM_TLS_KEY")?),
+        inputs.legacy_monitor.is_some(),
+    )
+    .await?;
+    if env("SHIM_HISTORY_ENABLE", "0") == "1" {
+        if !tokmo_gateway::history::valid_node(&std::env::var("SHIM_HISTORY_NODE")?) {
+            return Err("invalid history node".into());
+        }
+        key("SHIM_HISTORY_CLUSTER_KEY_FILE")?;
+        match env("SHIM_HISTORY_IDENTITY", "signed").as_str() {
+            "signed" => {
+                key("SHIM_HISTORY_IDENTITY_KEY_FILE")?;
+            }
+            "tenant-bearer" | "bearer" => (),
+            _ => return Err("invalid history identity mode".into()),
+        }
+    }
+    Ok(())
+}
+async fn run(workers: usize, arg: Option<&str>, extra_args: bool) -> Result<(), Error> {
+    let check = arg == Some("--check-primary-standby");
+    let waiting = arg == Some("--wait-primary-standby");
+    let standby = arg == Some("--standby-ready");
+    let explicit = check || waiting || standby || arg == Some("--primary-standby");
+    let candidate = Candidate::from_env(explicit)?.map(Arc::new);
+    if candidate.is_some() && (extra_args || (!explicit && arg.is_some())) {
+        return Err("unexpected primary-standby arguments".into());
+    }
+    let plan = candidate.as_ref().map(|c| c.plan(check)).transpose()?;
+    let mut tracker = None;
+    if waiting || standby {
+        let c = candidate.as_ref().ok_or("missing serving topology")?;
+        let plan = plan.as_ref().ok_or("missing serving plan")?;
+        let present = c.standby_readiness(plan)?;
+        let address = plan
+            .http
+            .iter()
+            .find(|a| a.ip() == std::net::Ipv4Addr::LOCALHOST)
+            .ok_or("reviewed IPv4 loopback business HTTP required")?;
+        check_standby_inputs(c, plan).await?;
+        if standby {
+            if present || c.standby_readiness(plan)? {
+                return Err("standby-only check requires an absent VIP".into());
+            }
+            println!("standby inputs and local addresses ready; no VIP, no business listeners");
+            return Ok(());
+        }
+        let status = keepalived::Tracker::start(c.clone(), plan.clone(), *address)?;
+        while !c.standby_readiness(plan)? {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        status.phase(keepalived::Phase::Starting);
+        tracker = Some(status);
+    }
+    let IngressInputs {
+        legacy_monitor,
+        path,
+        rules,
+        tenant,
+        binding_key,
+        callers_path,
+        callers,
+        placement,
+        tls_policy,
+    } = ingress_inputs(candidate.as_deref(), plan.as_ref())?;
+    let unified = callers.is_some();
     if let Some((c, plan)) = candidate.as_deref().zip(plan.as_ref()) {
         if !unified {
             return Err("primary-standby requires caller policies".into());
@@ -732,6 +831,9 @@ async fn run(workers: usize, arg: Option<&str>, extra_args: bool) -> Result<(), 
         "Rust Shim ready address={address}{socket_names} threads={workers} max_inflight={max_inflight} commit={}",
         option_env!("SHIM_GIT_COMMIT").unwrap_or("development")
     );
+    if let Some(status) = &tracker {
+        status.phase(keepalived::Phase::Serving);
+    }
     let signal = async {
         tokio::select! {_=tokio::signal::ctrl_c()=>(),_=term.recv()=>()}
     };
@@ -762,6 +864,9 @@ async fn run(workers: usize, arg: Option<&str>, extra_args: bool) -> Result<(), 
             _ => Err("gateway listener stopped".into()),
         },
     };
+    if let Some(status) = &tracker {
+        status.phase(keepalived::Phase::Closing);
+    }
     shutdown.send_replace(true);
     if let Err(err) = &outcome {
         eprintln!("Rust Shim closing all listeners: {err}");

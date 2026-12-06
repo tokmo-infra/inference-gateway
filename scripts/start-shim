@@ -3,7 +3,7 @@ set -eu
 prefix=${SHIM_HOME:-/opt/shim/current}
 # An explicit candidate invocation must never fall back to a legacy or wildcard launcher.
 case ${1:-} in
-    --primary-standby|--check-primary-standby) exec "$prefix/bin/tokmo-gateway" "$@" ;;
+    --primary-standby|--check-primary-standby|--wait-primary-standby|--standby-ready) exec "$prefix/bin/tokmo-gateway" "$@" ;;
 esac
 if [ -n "${SHIM_PRIMARY_STANDBY_CONFIG+x}${SHIM_PRIMARY_STANDBY_NODE+x}${SHIM_PRIMARY_STANDBY_MODE+x}${SHIM_PRIMARY_STANDBY_REVIEWED_DESTINATIONS_PATH+x}" ] &&
    [ "${SHIM_INGRESS_IMPLEMENTATION:-}" != primary-standby ]; then

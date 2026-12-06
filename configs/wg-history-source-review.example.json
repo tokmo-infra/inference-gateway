@@ -1,0 +1,18 @@
+{
+  "callers": {
+    "fixture-wg-source": {
+      "evidence": "Offline example only. Replace both fixture digests with separately verified, exclusive channel bearer digests before review.",
+      "plain_source_compat": true,
+      "listeners": ["plain"],
+      "src_cidrs": ["192.0.2.45/32"],
+      "paths": ["/v1/responses"],
+      "models": ["deepseek-v4.1-flash-1017", "kimi-k3.1-pro"],
+      "max_concurrency": 4,
+      "max_pending": 8,
+      "wg_history_channels": {
+        "example-a": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+        "example-b": ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]
+      }
+    }
+  }
+}

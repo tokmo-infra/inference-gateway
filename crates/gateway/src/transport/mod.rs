@@ -1045,7 +1045,7 @@ async fn process_inner(
     let anonymous = caller
         .as_ref()
         .is_some_and(ingress::VerifiedCaller::ephemeral);
-    let anonymous_response = anonymous && api == Api::Responses;
+
     let model = rules.resolve(
         body["model"]
             .as_str()
@@ -1075,14 +1075,41 @@ async fn process_inner(
         });
     }
     let family = Family::resolve(&model, binding.model_family.as_deref());
+    let wg_channel = caller
+        .as_ref()
+        .and_then(|c| c.history_channel())
+        .filter(|_| {
+            api == Api::Responses
+                && matches!(
+                    (model.as_str(), binding.target),
+                    ("deepseek-v4.1-flash-1017", Target::Dynamo)
+                        | ("kimi-k3.1-pro", Target::Router)
+                )
+        });
+    let anonymous_response = anonymous && api == Api::Responses && wg_channel.is_none();
+    if wg_channel.is_some() && binding.history_owner(&model) != "shim" {
+        // A reviewed channel must never silently lose a requested or default store.
+        return Err(
+            if body
+                .get("previous_response_id")
+                .is_some_and(|v| !v.is_null())
+            {
+                history::missing()
+            } else {
+                history::unavailable()
+            },
+        );
+    }
     let legacy_cache = caller
         .as_ref()
         .is_some_and(ingress::VerifiedCaller::legacy_binding_cache)
         && backends::LegacyBindingCache::supports(&model, binding.target);
-    if legacy_cache {
+    if legacy_cache || wg_channel.is_some() {
         plain_compat::cache_only_input(&mut body, api)?;
     }
-    if anonymous_response {
+    if wg_channel.is_some() {
+        plain_compat::responses_input(&mut body, true)?;
+    } else if anonymous_response {
         plain_compat::stateless_input(&mut body)?;
     } else if anonymous && api == Api::Chat && body.get("store").is_some_and(|v| v != false) {
         // Chat backends need not support store. Validate it only when supplied.
@@ -1191,7 +1218,7 @@ async fn process_inner(
             }
         }
         let mut turn = None;
-        if api == Api::Responses && !anonymous {
+        if api == Api::Responses && !anonymous_response {
             // Native backends may use a shared history. Only public Shim-owned
             // history has a verified per-channel authorization boundary.
             if caller.is_some() && binding.history_owner(&model) == "backend" {
@@ -1225,7 +1252,32 @@ async fn process_inner(
                 }) {
                     // Unified ingress already includes its authenticated caller
                     // in bound.scope; legacy delegation supplies a signed proof.
-                    let scope = if binding.history_require_identity
+                    let scope = if let Some(channel) = wg_channel {
+                        if body
+                            .get("previous_response_id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|id| {
+                                history::parse_id(id).is_none_or(|(owner, _)| owner != cluster.node)
+                            })
+                        {
+                            return Err(history::missing());
+                        }
+                        let partition = backends::opaque_id(
+                            &app.key,
+                            "wg-local-history/v1",
+                            &[
+                                &app.tenant,
+                                caller.as_ref().unwrap().name(),
+                                channel,
+                                &model,
+                                &binding.namespace,
+                                &binding.profile,
+                                &binding.version,
+                                binding.id.as_deref().unwrap_or(&model),
+                            ],
+                        );
+                        cluster.contract_scope(&partition)
+                    } else if binding.history_require_identity
                         && caller.is_none()
                         && (body["store"] != false || !body["previous_response_id"].is_null())
                     {

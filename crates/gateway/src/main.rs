@@ -3,6 +3,7 @@ mod legacy_monitor;
 mod monitor_health;
 mod primary_standby;
 mod process_monitor;
+mod wg_history_domain;
 use primary_standby::Candidate;
 use std::{
     net::SocketAddr,
@@ -234,6 +235,7 @@ fn gateway(arg: Option<&str>, extra_args: bool) -> Result<(), Error> {
     runtime.block_on(run(workers, arg, extra_args, started))
 }
 struct IngressInputs {
+    wg_history_domain: Option<wg_history_domain::Domain>,
     rules_loaded: process_monitor::Loaded,
     callers_loaded: Option<process_monitor::Loaded>,
     tls_callers: Option<Arc<transport::tls_callers::Metrics>>,
@@ -287,6 +289,10 @@ fn ingress_inputs(
         .transpose()?
         .unzip();
     let unified = callers.is_some();
+    let wg_history_domain = wg_history_domain::Domain::from_env(unified)?;
+    if let Some(c) = &callers {
+        c.validate_wg_history(wg_history_domain.is_some())?;
+    }
     let legacy_monitor = legacy_monitor::Config::from_env()?;
     if let Some(config) = legacy_monitor {
         let owner = candidate
@@ -317,6 +323,7 @@ fn ingress_inputs(
     }
     let tls_policy = unified.then(tls_limits).transpose()?;
     Ok(IngressInputs {
+        wg_history_domain,
         rules_loaded,
         callers_loaded,
         tls_callers: (unified
@@ -408,6 +415,7 @@ async fn run(
         tracker = Some(status);
     }
     let IngressInputs {
+        wg_history_domain,
         rules_loaded,
         callers_loaded,
         tls_callers,
@@ -444,6 +452,8 @@ async fn run(
         }
         c.verify_interfaces(plan)?;
     }
+    let wg_history_enabled = wg_history_domain.is_some();
+    let _wg_writer = wg_history_domain.map(|d| d.lock()).transpose()?;
     let cluster = if env("SHIM_HISTORY_ENABLE", "0") == "1" {
         let identity = match env("SHIM_HISTORY_IDENTITY", "signed").as_str() {
             "signed" => Some(key("SHIM_HISTORY_IDENTITY_KEY_FILE")?),
@@ -754,11 +764,13 @@ async fn run(
                     loaded,
                     move |p| {
                         let old = reload.callers.as_ref().unwrap().load_full();
-                        Ok(transport::ingress::Registry::load(
+                        let new = transport::ingress::Registry::load(
                             p,
                             Some(&old),
                             reload.legacy_cache.is_some(),
-                        )?)
+                        )?;
+                        new.validate_wg_history(wg_history_enabled)?;
+                        Ok(new)
                     },
                     |r| app.callers.as_ref().unwrap().store(Arc::new(r)),
                 )

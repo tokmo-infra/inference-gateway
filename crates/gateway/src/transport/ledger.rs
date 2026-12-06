@@ -1,4 +1,5 @@
 //! V1 usage ledger; the inference path never waits for disk.
+use crate::protocol::Api;
 use serde_json::Value;
 use std::{
     fs::{self, OpenOptions},
@@ -22,9 +23,10 @@ pub struct Usage {
     pub completion: Option<u64>,
     pub reasoning: Option<u64>,
     pub up_id: Option<String>,
+    saw_usage: bool,
 }
 impl Usage {
-    pub fn observe(&mut self, event: &Value) {
+    pub fn observe(&mut self, event: &Value, api: Api) {
         let value = event
             .get("response")
             .or_else(|| event.get("message"))
@@ -38,33 +40,61 @@ impl Usage {
             self.up_id = Some(id.into());
         }
         let u = &value["usage"];
-        let count = |keys: &[&str]| keys.iter().find_map(|key| u[*key].as_u64());
-        let cache_read = count(&["cache_read_input_tokens"]);
-        let cache_created = count(&["cache_creation_input_tokens"]);
-        let prompt = count(&["prompt_tokens", "input_tokens"]).map(|n| {
-            n.saturating_add(cache_read.unwrap_or(0))
-                .saturating_add(cache_created.unwrap_or(0))
+        if !u.is_object() {
+            return;
+        }
+        self.saw_usage = true;
+        let count = |key: &str| u[key].as_u64();
+        let (input, output, details, fallback_input, fallback_output, fallback_details) =
+            if api == Api::Responses {
+                (
+                    "input_tokens",
+                    "output_tokens",
+                    "input_tokens_details",
+                    "prompt_tokens",
+                    "completion_tokens",
+                    "prompt_tokens_details",
+                )
+            } else {
+                (
+                    "prompt_tokens",
+                    "completion_tokens",
+                    "prompt_tokens_details",
+                    "input_tokens",
+                    "output_tokens",
+                    "input_tokens_details",
+                )
+            };
+        let cache_read = count("cache_read_input_tokens");
+        let prompt = count(input).or_else(|| count(fallback_input)).map(|n| {
+            if api == Api::Messages {
+                n.saturating_add(cache_read.unwrap_or(0))
+                    .saturating_add(count("cache_creation_input_tokens").unwrap_or(0))
+            } else {
+                n
+            }
         });
-        self.prompt = prompt.or(self.prompt);
-        self.cached = u
-            .pointer("/prompt_tokens_details/cached_tokens")
-            .or_else(|| u.pointer("/input_tokens_details/cached_tokens"))
-            .and_then(Value::as_u64)
-            .or_else(|| count(&["prompt_cache_hit_tokens", "cached_tokens"]))
-            .or(cache_read)
-            .or(self.cached);
-        self.completion = count(&["completion_tokens", "output_tokens"]).or(self.completion);
-        self.reasoning = u
-            .pointer("/completion_tokens_details/reasoning_tokens")
-            .or_else(|| u.pointer("/output_tokens_details/reasoning_tokens"))
-            .and_then(Value::as_u64)
-            .or_else(|| count(&["reasoning_tokens"]))
-            .or(self.reasoning);
+        // Each usage event is a cumulative snapshot, never an increment.
+        self.prompt = self.prompt.max(prompt);
+        self.cached = self.cached.max(
+            u[details]["cached_tokens"]
+                .as_u64()
+                .or_else(|| u[fallback_details]["cached_tokens"].as_u64())
+                .or_else(|| count("prompt_cache_hit_tokens"))
+                .or_else(|| count("cached_tokens"))
+                .or(cache_read),
+        );
+        self.completion = self
+            .completion
+            .max(count(output).or_else(|| count(fallback_output)));
+        self.reasoning = self
+            .reasoning
+            .max(u["completion_tokens_details"]["reasoning_tokens"].as_u64())
+            .max(u["output_tokens_details"]["reasoning_tokens"].as_u64())
+            .max(count("reasoning_tokens"));
     }
     pub fn seen(&self) -> bool {
-        [self.prompt, self.cached, self.completion, self.reasoning]
-            .iter()
-            .any(Option::is_some)
+        self.saw_usage
     }
 }
 #[derive(Default)]
@@ -265,5 +295,35 @@ mod tls_monitor_tests {
                 .metrics()
                 .contains("tokmo_shim_ledger_write_errors_total 2\n")
         );
+    }
+}
+
+#[cfg(test)]
+mod observed_usage_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn cumulative_usage_is_neither_summed_nor_overwritten_by_a_partial_tail() {
+        let mut usage = Usage::default();
+        usage.observe(&json!({"usage":null}), Api::Chat);
+        assert!(!usage.seen());
+        usage.observe(
+            &json!({"usage":{"prompt_tokens":10,"completion_tokens":4,
+            "completion_tokens_details":{"reasoning_tokens":1},"reasoning_tokens":2}}),
+            Api::Chat,
+        );
+        for _ in 0..2 {
+            usage.observe(
+                &json!({"usage":{"completion_tokens":1,"reasoning_tokens":1}}),
+                Api::Chat,
+            );
+        }
+        assert!(usage.seen());
+        assert_eq!(
+            (usage.prompt, usage.completion, usage.reasoning),
+            (Some(10), Some(4), Some(2))
+        );
+        assert_eq!(usage.cached, None);
     }
 }

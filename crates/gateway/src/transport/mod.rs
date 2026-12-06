@@ -8,6 +8,7 @@ pub mod listener;
 pub mod metrics;
 mod plain_compat;
 pub mod tls;
+pub mod tls_callers;
 use crate::{
     backends,
     config::{Rules, Target},
@@ -43,6 +44,7 @@ use tokio::{
 };
 type Result<T> = std::result::Result<T, ApiError>;
 pub struct App {
+    pub tls_callers: Option<Arc<tls_callers::Metrics>>,
     pub ledger: Option<Arc<ledger::Ledger>>,
     pub node: String,
     pub callers: Option<arc_swap::ArcSwap<ingress::Registry>>,
@@ -216,7 +218,16 @@ fn capture_response(record: Option<&mut failure_log::Record>, response: &Respons
         record.response_body(data);
     }
 }
+impl App {
+    fn caller_metrics(&self, listener: ingress::Listener) -> Option<&Arc<tls_callers::Metrics>> {
+        self.tls_callers
+            .as_ref()
+            .filter(|_| listener == ingress::Listener::Tls)
+    }
+}
 struct Observation {
+    tls_request: Option<tls_callers::Request>,
+    tls_error: Option<&'static str>,
     diagnostic: failure_reason::Context,
     start: Instant,
     stats: Arc<metrics::Metrics>,
@@ -253,6 +264,7 @@ impl Observation {
         }
     }
     fn failure_error(&mut self, error: &ApiError) {
+        self.tls_error = Some(tls_callers::reason(error, self.diagnostic.stage));
         self.error_code = Some(error.code.clone());
         if let Some((_, record)) = &mut self.failure {
             record.error(error);
@@ -269,6 +281,22 @@ impl Drop for Observation {
                 &self.model,
                 status,
                 self.start.elapsed().as_millis(),
+            );
+        }
+        let api = match self.api {
+            Api::Chat => "chat",
+            Api::Responses => "responses",
+            Api::Messages => "messages",
+            Api::CountTokens => "count_tokens",
+        };
+        if let Some(tx) = &self.tls_request {
+            tx.finish(
+                &self.model,
+                api,
+                status,
+                self.complete,
+                self.tls_error,
+                &self.usage,
             );
         }
         if let (Some(ledger), Some(caller)) = (&self.ledger, &self.caller) {
@@ -291,12 +319,6 @@ impl Drop for Observation {
                 Some(src)
             } else {
                 self.error_code.as_deref()
-            };
-            let api = match self.api {
-                Api::Chat => "chat",
-                Api::Responses => "responses",
-                Api::Messages => "messages",
-                Api::CountTokens => "count_tokens",
             };
             ledger.submit(json!({"v": 1, "ts":self.wall_start, "end":ledger::timestamp(), "node":self.node,
                 "rid": self.id,"caller":caller.name(),"auth":caller.auth,"listener":caller.listener.label(),"api":api,
@@ -381,7 +403,7 @@ pub fn public_router(app: Arc<App>, listener: ingress::Listener) -> Router {
             .get(models)
             .head(tls_route_rejection);
         let post = any(tls_route_rejection).post(handle);
-        let hidden = any(unmatched).post(handle);
+        let hidden = any(tls_hidden).post(handle);
         Router::new()
             .route(
                 "/shim_health",
@@ -422,6 +444,19 @@ async fn tls_health(
     )
         .into_response()
 }
+async fn tls_hidden(
+    State(app): State<Arc<App>>,
+    ConnectInfo(listener::Peer(source)): ConnectInfo<listener::Peer>,
+    request: Request,
+) -> Response {
+    // Preserve the opaque 404. Attribute an authenticated method denial only internally.
+    if let Some(m) = &app.tls_callers
+        && let Ok(Some(c)) = authorized(&app, &request, source, ingress::Listener::Tls)
+    {
+        m.reject(c.name(), "method_not_allowed");
+    }
+    unmatched(State(app), request).await
+}
 async fn tls_route_rejection(
     State(app): State<Arc<App>>,
     ConnectInfo(listener::Peer(source)): ConnectInfo<listener::Peer>,
@@ -430,7 +465,10 @@ async fn tls_route_rejection(
     let path = routing_label(&request);
     let (error, allow) = match authorized(&app, &request, source, ingress::Listener::Tls) {
         Err(e) => (e, None),
-        Ok(Some(_)) => {
+        Ok(Some(c)) => {
+            if let Some(m) = &app.tls_callers {
+                m.reject(c.name(), "method_not_allowed");
+            }
             // authorized() only admits exact business paths. The two Messages
             // routes have their own hidden fallback and never reach this arm.
             let method = if path == "/v1/models" { "GET" } else { "POST" };
@@ -554,12 +592,21 @@ fn authorized(
     let Some(registry) = &app.callers else {
         return Ok(None);
     };
+    let registry = registry.load();
+    let mut identified = None;
     let caller = registry
-        .load()
-        .authenticate(request.headers(), source.ip(), listener)?;
+        .authenticate_identified(request.headers(), source.ip(), listener, &mut identified)
+        .inspect_err(|e| {
+            if let Some(m) = app.caller_metrics(listener) {
+                m.reject(identified.unwrap_or("-"), &e.code);
+            }
+        })?;
     if !caller.path_allowed(request.uri().path())
         || request.uri().authority().is_some() && request.version() != http::Version::HTTP_2
     {
+        if let Some(m) = app.caller_metrics(listener) {
+            m.reject(caller.name(), "path_not_allowed");
+        }
         return Err(ApiError {
             status: 404,
             code: "path_not_allowed".into(),
@@ -616,6 +663,9 @@ async fn models(
             return response;
         }
     };
+    if let (Some(m), Some(c)) = (app.caller_metrics(listener), &caller) {
+        m.models(c.name());
+    }
     let rules = app.rules.load();
     let mut names: Vec<_> = if caller.is_some() {
         rules
@@ -696,14 +746,25 @@ async fn handle(
             return response;
         }
     };
+    let monitor = app.caller_metrics(listener);
     let pending = match caller
         .as_ref()
-        .map(ingress::VerifiedCaller::pending)
+        .map(|c| {
+            if monitor
+                .is_some_and(|m| content_length(request.headers()).is_some_and(|n| m.too_large(n)))
+            {
+                return Err(body_too_large());
+            }
+            c.pending()
+        })
         .transpose()
     {
         Ok(p) => p.flatten(),
         Err(error) => {
             let status = error.status;
+            if let (Some(m), Some(c)) = (monitor, &caller) {
+                m.reject(c.name(), tls_callers::reason(&error, "admission"));
+            }
             if let Some(record) = &mut failure {
                 record.stage("admission");
                 record.error(&error);
@@ -731,6 +792,9 @@ async fn handle(
         Err(_) => {
             app.metrics.rejected.fetch_add(1, Ordering::Relaxed);
             let error = budget::overloaded();
+            if let (Some(m), Some(c)) = (monitor, &caller) {
+                m.reject(c.name(), "gateway_capacity_exceeded");
+            }
             let status = error.status;
             if let Some(record) = &mut failure {
                 record.stage("admission");
@@ -752,6 +816,8 @@ async fn handle(
     };
     app.metrics.started.fetch_add(1, Ordering::Relaxed);
     let observation = Observation {
+        tls_request: monitor.zip(caller.as_ref()).map(|(m, c)| m.admit(c.name())),
+        tls_error: None,
         diagnostic,
         start,
         stats: app.metrics.clone(),
@@ -836,11 +902,15 @@ fn body_too_large() -> ApiError {
         param: None,
     }
 }
+fn content_length(headers: &http::HeaderMap) -> Option<u64> {
+    headers.get("content-length")?.to_str().ok()?.parse().ok()
+}
 async fn read_request(
     body: Body,
     reservation: &mut Reservation,
     cap: usize,
     bytes: &mut Vec<u8>,
+    mut tx: Option<&mut tls_callers::Request>,
 ) -> Result<()> {
     let mut stream = body.into_data_stream();
     while let Some(part) = stream.next().await {
@@ -848,6 +918,9 @@ async fn read_request(
         let len = bytes.len() + part.len();
         if len > cap {
             return Err(body_too_large());
+        }
+        if let Some(tx) = tx.as_deref_mut() {
+            tx.read_bytes(len)?;
         }
         reservation.resize(len.saturating_mul(8) + 65536)?;
         bytes.extend_from_slice(&part);
@@ -905,14 +978,13 @@ async fn process_inner(
     let cap = caller
         .as_ref()
         .map_or(256 * 1024 * 1024, ingress::VerifiedCaller::body_limit);
-    if parts
-        .headers
-        .get("content-length")
-        .and_then(|h| h.to_str().ok())
-        .and_then(|h| h.parse::<u64>().ok())
-        .is_some_and(|n| n > cap as u64)
-    {
-        return Err(body_too_large());
+    if let Some(n) = content_length(&parts.headers) {
+        if n > cap as u64 {
+            return Err(body_too_large());
+        }
+        if let Some(tx) = &mut obs.tls_request {
+            tx.read_bytes(n as usize)?;
+        }
     }
     let listener_upload_seconds = if caller
         .as_ref()
@@ -925,7 +997,13 @@ async fn process_inner(
     let mut read = Vec::new();
     let received = wait(
         Some(obs.start + Duration::from_secs(listener_upload_seconds)),
-        read_request(body, &mut reservation, cap, &mut read),
+        read_request(
+            body,
+            &mut reservation,
+            cap,
+            &mut read,
+            obs.tls_request.as_mut(),
+        ),
     )
     .await;
     let raw = Bytes::from(read);
@@ -1012,7 +1090,16 @@ async fn process_inner(
             return Err(body_too_large());
         }
         obs.stage("caller_admission");
-        obs.caller_permit = c.run().await?;
+        obs.caller_permit = c
+            .run(|| {
+                if let Some(tx) = &mut obs.tls_request {
+                    tx.queued();
+                }
+            })
+            .await?;
+        if let Some(tx) = &mut obs.tls_request {
+            tx.running();
+        }
         if api == Api::Chat && body["stream"] == true && c.include_usage() {
             if !body["stream_options"].is_object() {
                 body["stream_options"] = json!({});
@@ -1209,6 +1296,9 @@ async fn process_inner(
     };
     let url = format!("{}{path}", up.trim_end_matches('/'));
     let length = payload.len();
+    if let Some(tx) = &mut obs.tls_request {
+        tx.prepared_bytes(length);
+    }
     let payload = if let Some(bandwidth) = app.bandwidth.clone().filter(|_| has_media) {
         let payload = Bytes::from(payload);
         let stream = async_stream::stream! {for offset in (0..payload.len()).step_by(16384){let end=(offset+16384).min(payload.len());bandwidth.take(end-offset).await;yield Ok::<Bytes,std::io::Error>(payload.slice(offset..end));}};
@@ -1218,6 +1308,9 @@ async fn process_inner(
     };
     obs.diagnostic.stage = "upstream_send";
     obs.stage("upstream_send");
+    if let Some(tx) = &mut obs.tls_request {
+        tx.upstream();
+    }
     let mut upstream = wait(preparation_deadline, async {
         app.client
             .post(url)
@@ -1233,6 +1326,9 @@ async fn process_inner(
     drop(reservation);
     app.metrics.observe(3, sent.elapsed());
     let status = upstream.status();
+    if let Some(tx) = &mut obs.tls_request {
+        tx.response_status(status.as_u16());
+    }
     obs.diagnostic
         .upstream_headers(status.as_u16(), upstream.headers());
     obs.usage.up_id = upstream
@@ -1395,8 +1491,10 @@ async fn process_inner(
     let dynamo = binding.target == Target::Dynamo;
     let shim_history = binding.history_owner(&model) == "shim";
     obs.diagnostic.stage = "response_projection";
-    let mut value: Value = cpu(&app, move || {
+    let (mut value, measured) = cpu(&app, move || {
         let mut value: Value = serde_json::from_slice(&raw).map_err(|_| ApiError::backend())?;
+        let mut measured = ledger::Usage::default();
+        measured.observe(&value, api);
         if dynamo {
             project_response(&mut value, api, family == Family::DeepSeek)
                 .map_err(|_| ApiError::backend())?;
@@ -1413,10 +1511,12 @@ async fn process_inner(
         if anonymous_response {
             plain_compat::stateless_metadata(value.as_object_mut().ok_or_else(ApiError::backend)?);
         }
-        Ok(value)
+        Ok((value, measured))
     })
     .await?;
-    obs.usage.observe(&value);
+    let old_id = obs.usage.up_id.take();
+    obs.usage = measured;
+    obs.usage.up_id = obs.usage.up_id.take().or(old_id);
     if let Some(turn) = turn {
         turn.project(&mut value)?;
         wait(deadline, turn.persist(&value)).await?;
@@ -1497,6 +1597,9 @@ fn stream_response(
     mut obs: Observation,
 ) -> Response {
     obs.diagnostic.stage = "stream";
+    if let Some(tx) = &mut obs.tls_request {
+        tx.streaming();
+    }
     let http_status = response.status().as_u16();
     obs.http_status = Some(http_status);
     response

@@ -300,7 +300,7 @@ class PrimaryStandby(unittest.TestCase):
             # No public name for unimplemented metrics and no internal gateway data.
             reg=json.loads((root/'callers').read_bytes());row=reg['callers']['fixture'];reg['callers']['plain-only']=dict(row,listeners=['plain'],key_sha256=[hashlib.sha256(b'unused').hexdigest()]);self.write('callers',reg)
             until(lambda:health()[1]['callers_n']==2)
-            metrics=self.get(port,'/shim_metrics')[1];self.assertIn(b'tokmo_shim_tls_ready 1\n',metrics);self.assertIn(b'tokmo_shim_caller_pending_limit{caller="fixture"} 0',metrics);self.assertNotIn(b'plain-only',metrics);self.assertNotIn(b'shim_inflight',metrics);self.assertNotIn(b'tokmo_shim_body_reserved_bytes',metrics)
+            metrics=self.get(port,'/shim_metrics')[1];self.assertIn(b'tokmo_shim_tls_ready 1\n',metrics);self.assertIn(b'tokmo_shim_caller_pending_limit{caller="fixture"} 0',metrics);self.assertNotIn(b'plain-only',metrics);self.assertNotIn(b'shim_inflight',metrics);self.assertIn(b'tokmo_shim_body_reserved_bytes 0\n',metrics)
         finally:
             if proc.poll() is None:proc.terminate()
             try:proc.wait(5)

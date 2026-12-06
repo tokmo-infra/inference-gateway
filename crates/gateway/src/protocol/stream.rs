@@ -315,7 +315,7 @@ impl Projector {
             {
                 self.has_content = true;
             }
-            self.accounting.observe(&value);
+            self.accounting.observe(&value, self.api);
             if self.native {
                 self.native_event(event, value)?
             } else {

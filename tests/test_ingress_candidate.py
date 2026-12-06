@@ -205,7 +205,7 @@ def request(port, path, key=None, body=None, tls=None, **extra):
 
 
 @contextmanager
-def candidate_ingress(tmp_path):
+def candidate_ingress(tmp_path, *, extra_env=None):
     with ExitStack() as stack:
         with ExitStack() as sockets:
             ports = []
@@ -233,7 +233,7 @@ def candidate_ingress(tmp_path):
                "SHIM_BINDING_TENANT": "isolated-fixture", "SHIM_LEDGER_DIR": str(ledger),
                "SHIM_FAILURE_LOG_ENABLE": "0", "SHIM_RUNTIME_THREADS": "2"}
         log = stack.enter_context((tmp_path / "gateway.log").open("w+"))
-        gateway = subprocess.Popen([os.environ["RUST_SHIM_BINARY"]], env=env, stdout=log, stderr=subprocess.STDOUT)
+        gateway = subprocess.Popen([os.environ["RUST_SHIM_BINARY"]], env={**env, **(extra_env or {})}, stdout=log, stderr=subprocess.STDOUT)
         try:
             until = time.monotonic() + 8
             while time.monotonic() < until and gateway.poll() is None:

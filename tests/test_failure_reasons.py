@@ -84,6 +84,8 @@ def test_local_and_upstream_reasons_are_preserved_privately(api, persistent, tmp
                 assert first[0]['error']['param']
                 assert first[0]['request_id'] == denied.headers['x-request-id']
                 assert first[0]['correlation_ids']['x-new-api-request-id'] == 'outer-123'
+                assert first[0]['request_shape']['api'] == api
+                assert first[0]['upstream_request_shape'] is None
 
                 rejected = await client.post('/v1/' + api, json=body, headers=headers)
                 public = await rejected.text()
@@ -97,6 +99,8 @@ def test_local_and_upstream_reasons_are_preserved_privately(api, persistent, tmp
                 assert row['error']['param'] == parameter
                 assert 'must be positive' in row['error']['message']
                 assert row['request_body_recorded'] is False
+                assert row['request_shape']['body_type'] == 'object'
+                assert row['upstream_request_shape']['body_type'] == 'object'
                 assert not any(secret in text + public for secret in
                                ('private-prompt', 'private-upstream-key', 'private-client-key', 'private-backend-input'))
 
@@ -122,4 +126,61 @@ def test_local_and_upstream_reasons_are_preserved_privately(api, persistent, tmp
                 assert 'shim_failure_reason_writer_available 1' in text
                 assert 'shim_failure_reason_retention_seconds 86400' in text
                 assert 'shim_failure_reason_max_bytes 1073741824' in text
+    asyncio.run(run())
+
+
+def test_content_shape_distinguishes_router_failures_without_changing_requests(tmp_path, monkeypatch, rust_environment):
+    directory = tmp_path / 'reasons'
+    monkeypatch.setenv('SHIM_FAILURE_REASON_DIR', str(directory))
+    reached = []
+
+    async def backend(request):
+        body = await request.json()
+        reached.append(body)
+        if body['messages'][-1]['content'] == 'valid-private-text':
+            return web.json_response({'id': 'ok', 'choices': [{'message': {'content': 'OK'}, 'finish_reason': 'stop'}]})
+        return web.json_response({'error': {'type': 'invalid_request_error', 'message':
+            'Failed to deserialize the JSON body into the target type: messages[1]: invalid user message content: '
+            'data did not match any variant of untagged enum UserMessageContent'}}, status=400)
+
+    async def run():
+        app = web.Application()
+        app.router.add_post('/v1/chat/completions', backend)
+        async with TestServer(app) as upstream:
+            monkeypatch.setattr(shim, 'rules', lambda: {
+                'model_routes': {'kimi-k3.1-pro': str(upstream.make_url('/')).rstrip('/')},
+                'backend_bindings': {'kimi-k3.1-pro': {**binding(), 'profile': 'official-first-v1'}}})
+            async with RustClient({}) as client:
+                client.reason_directory = directory
+                for i, (content, field, actual) in enumerate([
+                    (None, 'messages[1].content', 'null'),
+                    ({'text': 'private-prompt'}, 'messages[1].content', 'object'),
+                    ([{'type': 'input_audio', 'input_audio': {'data': 'private-audio', 'format': 'wav'}}], 'messages[1].content[0].type', 'string'),
+                    ([{'type': 'text', 'text': 42}], 'messages[1].content[0].text', 'number'),
+                ], 1):
+                    body = {'model': 'kimi-k3.1-pro', 'reasoning_effort': 'low', 'messages': [
+                        {'role': 'developer', 'content': 'private-system'}, {'role': 'user', 'content': content}]}
+                    response = await client.post('/v1/chat/completions', json=body)
+                    assert response.status == 400
+                    public = await response.text()
+                    assert reached[-1]['messages'][1]['content'] == content
+                    assert reached[-1]['messages'][0]['role'] == 'system'
+                    found, text = await records(client, i)
+                    row = found[-1]
+                    for name in ('request_shape', 'upstream_request_shape'):
+                        assert row[name]['findings'][0]['path'] == field
+                        assert row[name]['findings'][0]['actual_type'] == actual
+                        assert len(json.dumps(row[name], separators=(',', ':')).encode()) <= 8192
+                    before = next(x for x in row['request_shape']['entries'] if x['path'] == 'messages[0]')
+                    after = next(x for x in row['upstream_request_shape']['entries'] if x['path'] == 'messages[0]')
+                    assert before['role'] == 'developer' and after['role'] == 'system'
+                    assert 'private-' not in text + public
+                response = await client.post('/v1/chat/completions', json={
+                    'model': 'kimi-k3.1-pro', 'reasoning_effort': 'low',
+                    'messages': [{'role': 'user', 'content': 'valid-private-text'}]})
+                assert response.status == 200
+                await response.read()
+                await asyncio.sleep(.08)
+                found, _ = await records(client, 4)
+                assert len(found) == 4  # successful requests do not acquire a log record
     asyncio.run(run())

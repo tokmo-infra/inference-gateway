@@ -20,6 +20,26 @@ opaque strings, and serialized input tails. Scrubbing is best effort: upstream
 free-text errors must still be treated as internal operational data. Non-JSON
 errors receive a parsing category rather than a raw body dump.
 
+Failed requests additionally retain `request_shape` (JSON received by the Rust
+core, before model preparation) and `upstream_request_shape` (after preparation,
+before sending). Compare these to locate structural changes introduced by the
+Shim. The second snapshot is null when preparation did not complete. These are
+not client payload archives and do not describe changes made by an earlier proxy.
+
+Shapes contain fixed field paths, JSON types, array counts and allowlisted roles
+and content-block types. Unknown labels become `other`; arbitrary field names,
+text, tool arguments, URLs, credentials and media bytes are never retained. URL
+diagnostics retain only a fixed scheme category. For typed Chat Router bindings,
+`findings` distinguish null/object content, unsupported block types and malformed
+text/image/video fields according to the deployed Router enum. These checks do
+not reject or modify requests and are not an assertion of official API validity.
+
+Each snapshot visits at most 256 message/content items, retains at most 32 shape
+entries and 8 findings, and is capped at 8 KiB encoded. Truncation is explicit;
+findings beyond the normal entry limit are still collected within the scan limit.
+Normal successful requests do not produce failure records. The existing 24-hour,
+1-GiB and nonblocking-queue limits also cover these additional fields.
+
 A dedicated thread writes through a bounded queue of 256 records.
 Request tasks use nonblocking `try_send`; if the writer cannot keep up, records
 are dropped instead of delaying requests. `/metrics` exposes:
@@ -55,7 +75,7 @@ On A1/A2, query recent reasons with administrator access:
 
 ```bash
 sudo jq 'select(.request_id == "REQUEST_ID") |
-  {timestamp,request_id,correlation_ids,path,model,stage,status,http_status,upstream_status,error}' \
+  {timestamp,request_id,correlation_ids,path,model,stage,status,http_status,upstream_status,error,request_shape,upstream_request_shape}' \
   /var/log/shim-failure-reasons/failure-*.jsonl
 ```
 

@@ -774,6 +774,7 @@ async fn process_inner(
         });
     }
     let family = Family::resolve(&model, binding.model_family.as_deref());
+    obs.diagnostic.received(&body, api, binding.target == Target::Router);
     if family == Family::Kimi && obs.inbytes > 100_000_000 {
         return Err(ApiError {
             status: 413,
@@ -931,6 +932,7 @@ async fn process_inner(
         }
         body["stream_options"]["include_usage"] = json!(true);
     }
+    obs.diagnostic.prepared(&body, api, binding.target == Target::Router);
     let include = body["stream_options"]["include_usage"] == true;
     let has_media = !media::slots(&body, api).is_empty();
     let payload = cpu(&app, move || {

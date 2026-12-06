@@ -1,4 +1,4 @@
-> 2026-12-06 失败原因日志：A1/A2 已逐台排空更新 Rust 核心到 `0f788e7e`，二进制 SHA256 `052dce9b07121b847f59d6ef8c090153052b6ba441086ca29d477e9ec96d5049`。失败摘要私有落盘，24 小时清理、每节点 1 GiB 上限；不保存请求正文。GitHub 主线同步为 `6b0124fe`，统一 Rust 入口仍未上线。原 HTTP/TLS、媒体 Worker、VIP、模型进程和历史存储均保留。详见 `docs/failure-reasons.md`、`sources.lock.json` 与 prod-config 待审交付。
+> 2026-12-06 失败结构诊断：A1/A2 已逐台排空更新 Rust 核心到 `144974a3`，二进制 SHA256 `51a7f2192c7dddbcad7829a139aa5c674d4af9f65a6a517c778c252de6d29d23`。失败日志增加处理前后字段路径、JSON 类型与兼容性线索，不保存正文或字段值；保持 24 小时清理和每节点 1 GiB 上限。GitHub 主线同步为 `3fe792ea`，统一 Rust 入口仍未上线。详见 `docs/failure-reasons.md`、`sources.lock.json` 与 prod-config 待审 PR #105。
 
 # inference-gateway · 推理网关
 

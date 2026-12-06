@@ -556,6 +556,13 @@ impl Candidate {
         }
         Ok(())
     }
+    pub fn monitor_bind_allowed(&self, ip: IpAddr) -> bool {
+        if !self.is_serving() {
+            ip.is_loopback()
+        } else {
+            self.identities(self.node).0.contains(&ip)
+        }
+    }
     pub fn is_serving(&self) -> bool {
         self.mode != Mode::Stage
     }

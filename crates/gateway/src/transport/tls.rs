@@ -13,7 +13,10 @@ use std::{
     io::{self, Write},
     net::SocketAddr,
     pin::Pin,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::{
@@ -74,6 +77,29 @@ fn reap_connection(result: Result<(), JoinError>) {
     }
 }
 
+/// Counts public accept loops; already admitted requests can outlive these loops.
+#[derive(Clone, Default)]
+pub struct ListenerCount(Arc<AtomicUsize>);
+
+impl ListenerCount {
+    pub fn all_up(&self, expected: usize) -> bool {
+        expected != 0 && self.0.load(Ordering::Acquire) == expected
+    }
+
+    fn enter(&self) -> Accepting<'_> {
+        self.0.fetch_add(1, Ordering::Release);
+        Accepting(&self.0)
+    }
+}
+
+struct Accepting<'a>(&'a AtomicUsize);
+
+impl Drop for Accepting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 pub async fn serve(
     socket: std::net::TcpListener,
     tls: RustlsConfig,
@@ -81,10 +107,12 @@ pub async fn serve(
     timeouts: Timeouts,
     router: Router,
     mut shutdown: watch::Receiver<bool>,
+    listening: ListenerCount,
 ) -> io::Result<()> {
     socket.set_nonblocking(true)?;
     let listener = TcpListener::from_std(socket)?;
     let mut tasks = JoinSet::new();
+    let accepting = listening.enter();
     loop {
         tokio::select! {
             biased;
@@ -117,6 +145,7 @@ pub async fn serve(
             },
         }
     }
+    drop(accepting);
     drop(listener);
     while let Some(result) = tasks.join_next().await {
         reap_connection(result);

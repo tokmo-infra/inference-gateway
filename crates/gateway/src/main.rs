@@ -1,3 +1,5 @@
+mod legacy_monitor;
+mod monitor_health;
 mod primary_standby;
 use primary_standby::Candidate;
 use std::{
@@ -246,6 +248,24 @@ async fn run(workers: usize, arg: Option<&str>, extra_args: bool) -> Result<(), 
         .map(|path| transport::ingress::Registry::load(path, None))
         .transpose()?;
     let unified = callers.is_some();
+    let legacy_monitor = legacy_monitor::Config::from_env()?;
+    if let Some(config) = legacy_monitor {
+        let owner = candidate
+            .as_ref()
+            .ok_or("legacy monitor requires explicit primary-standby inventory")?;
+        let plan = plan.as_ref().ok_or("missing bind plan")?;
+        if !unified
+            || !owner.monitor_bind_allowed((*config.bind.ip()).into())
+            || plan
+                .http
+                .iter()
+                .chain(&plan.tls)
+                .chain([&plan.management])
+                .any(|a| a.port() == config.bind.port())
+        {
+            return Err("legacy monitor requires distinct port and an explicit local node identity (loopback in stage)".into());
+        }
+    }
     if env("SHIM_REQUIRE_UNIFIED_INGRESS", "0") == "1" && !unified {
         return Err("Rust public ingress requires SHIM_INGRESS_CALLERS_PATH".into());
     }
@@ -262,9 +282,10 @@ async fn run(workers: usize, arg: Option<&str>, extra_args: bool) -> Result<(), 
             return Err("primary-standby requires caller policies".into());
         }
         if check {
-            load_tls(
+            monitor_health::load_files(
                 Path::new(&std::env::var("SHIM_TLS_CERT")?),
                 Path::new(&std::env::var("SHIM_TLS_KEY")?),
+                legacy_monitor.is_some(),
             )
             .await?;
             let http = format_binds(&plan.http);
@@ -377,23 +398,42 @@ async fn run(workers: usize, arg: Option<&str>, extra_args: bool) -> Result<(), 
             )
         })
         .unwrap_or_default();
+    let health = Arc::new(monitor_health::Health::default());
     let tls = if unified {
         let cert = PathBuf::from(std::env::var("SHIM_TLS_CERT")?);
         let key = PathBuf::from(std::env::var("SHIM_TLS_KEY")?);
-        let tls = load_tls(&cert, &key).await?;
+        let verify_dates = legacy_monitor.is_some();
+        let health = health.clone();
+        let mut old = (file_stamp(&cert).await, file_stamp(&key).await);
+        let (tls, leaf) = monitor_health::load_files(&cert, &key, verify_dates).await?;
+        if let Some(leaf) = leaf {
+            health.install(leaf, || {});
+        }
         let reload = tls.clone();
         background.spawn(async move {
-            let mut old = (file_stamp(&cert).await, file_stamp(&key).await);
+            let mut retry_at = None;
             loop {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 let stamps = (file_stamp(&cert).await, file_stamp(&key).await);
-                if old == stamps {
+                if old == stamps && retry_at.is_none_or(|t| tokio::time::Instant::now() < t) {
                     continue;
                 }
                 old = stamps;
-                match load_tls(&cert, &key).await {
-                    Ok(candidate) => reload.reload_from_config(candidate.get_inner()),
+                match monitor_health::load_files(&cert, &key, verify_dates).await {
+                    Ok((candidate, leaf)) => {
+                        retry_at = None;
+                        let swap = || reload.reload_from_config(candidate.get_inner());
+                        if let Some(leaf) = leaf {
+                            health.install(leaf, swap)
+                        } else {
+                            swap()
+                        }
+                    }
                     Err(_) => {
+                        if verify_dates {
+                            health.reject();
+                            retry_at = Some(tokio::time::Instant::now() + Duration::from_secs(30));
+                        }
                         eprintln!("public TLS reload rejected; retaining last valid certificate")
                     }
                 }
@@ -466,6 +506,10 @@ async fn run(workers: usize, arg: Option<&str>, extra_args: bool) -> Result<(), 
         Some((listener, tls))
     } else {
         None
+    };
+    let legacy_monitor = match legacy_monitor {
+        Some(cfg) => Some((tokio::net::TcpListener::bind(cfg.bind).await?, cfg)),
+        None => None,
     };
     // Starting raw capture can create or expire files. Commit to it only after
     // the complete listener set and its ownership checks have succeeded.
@@ -625,6 +669,7 @@ async fn run(workers: usize, arg: Option<&str>, extra_args: bool) -> Result<(), 
             .into_future(),
         );
     }
+    let expected_tls_listeners = tls_listeners.len();
     if let Some((tls, (limits, timeouts))) = tls.zip(tls_policy) {
         let router = guarded(transport::public_router(
             app.clone(),
@@ -638,8 +683,29 @@ async fn run(workers: usize, arg: Option<&str>, extra_args: bool) -> Result<(), 
                 timeouts,
                 router.clone(),
                 shutdown.subscribe(),
+                health.listening.clone(),
             ));
         }
+    }
+    if let Some((listener, config)) = legacy_monitor {
+        let mut changed = shutdown.subscribe();
+        listeners.spawn(
+            axum::serve(
+                transport::listener::LimitedListener::new(listener, 32),
+                legacy_monitor::router(
+                    app.clone(),
+                    config,
+                    health.clone(),
+                    expected_tls_listeners,
+                    shutdown.subscribe(),
+                )
+                .into_make_service_with_connect_info::<transport::listener::Peer>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = changed.changed().await;
+            })
+            .into_future(),
+        );
     }
     if let Some(listener) = management {
         let mut changed = shutdown.subscribe();
@@ -734,11 +800,4 @@ fn format_binds(addresses: &[SocketAddr]) -> String {
 
 async fn file_stamp(path: &Path) -> Option<std::time::SystemTime> {
     tokio::fs::metadata(path).await.ok()?.modified().ok()
-}
-async fn load_tls(cert: &Path, key: &Path) -> Result<axum_server::tls_rustls::RustlsConfig, Error> {
-    use axum_server::tls_rustls::RustlsConfig;
-    let config = RustlsConfig::from_pem_file(cert, key).await?;
-    let mut inner = (*config.get_inner()).clone();
-    inner.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    Ok(RustlsConfig::from_config(Arc::new(inner)))
 }

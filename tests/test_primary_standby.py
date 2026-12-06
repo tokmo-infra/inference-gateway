@@ -247,6 +247,65 @@ class PrimaryStandby(unittest.TestCase):
         self.write('topology', dict(self.inventory, service_ip='0.0.0.0'))
         self.command('--check-primary-standby')
 
+    def test_partial_legacy_monitor(self):
+        # Fixed listener + real TCP, actual leaf expiry/reload, synthetic local files only.
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1]
+        env=dict(self.env, SHIM_LEGACY_MONITOR_BIND=f'127.0.0.1:{port}', SHIM_LEGACY_MONITOR_SOURCE='192.0.2.63')
+        check='--check-primary-standby'
+        for bad in [dict(env, SHIM_LEGACY_MONITOR_BIND=f'0.0.0.0:{port}'),
+                    dict(env, SHIM_LEGACY_MONITOR_BIND=f'192.0.2.30:{port}'),
+                    dict(env, SHIM_LEGACY_MONITOR_BIND=f'127.0.0.1:{self.mgmt}'),
+                    dict(env, SHIM_LEGACY_MONITOR_SOURCE='0.0.0.0/0')]:
+            self.command(check,env=bad)
+        self.command(check, env=env, ok=True)
+        # Sign a leaf with a short real validity window; no changes to system time.
+        import datetime
+        def stamp(seconds):
+            return (datetime.datetime.now(datetime.timezone.utc)+datetime.timedelta(seconds=seconds)).strftime('%y%m%d%H%M%SZ')
+        root=self.root; good=(root/'cert').read_bytes(); (root/'index').touch();(root/'serial').write_text('01\n')
+        (root/'ca.cnf').write_text('[ca]\ndefault_ca=c\n[c]\ndatabase=index\nnew_certs_dir=.\nserial=serial\n'
+            'certificate=cert\nprivate_key=tls.key\ndefault_md=sha256\npolicy=p\nx509_extensions=server\n[p]\ncommonName=supplied\n[server]\nbasicConstraints=CA:false\nsubjectAltName=IP:127.0.0.1\n')
+        subprocess.run(['openssl','req','-new','-key','tls.key','-subj','/CN=localhost','-out','leaf.req'],cwd=root,check=True,capture_output=True)
+        subprocess.run(['openssl','ca','-batch','-notext','-config','ca.cnf','-in','leaf.req','-out','short.crt','-startdate',stamp(-60),'-enddate',stamp(14)],cwd=root,check=True,capture_output=True)
+        short=(root/'short.crt').read_bytes();(root/'cert').write_bytes(short)
+        def fp(pem):return hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem.decode())).hexdigest()
+        with (root/'monitor.log').open('w') as log:
+            proc=subprocess.Popen([LAUNCH,'--primary-standby'],env=env,stdout=log,stderr=subprocess.STDOUT)
+        def until(fn):
+            deadline=time.monotonic()+25
+            while time.monotonic()<deadline and proc.poll() is None:
+                try:
+                    if fn():return
+                except OSError:pass
+                time.sleep(.08)
+            self.fail((root/'monitor.log').read_text())
+        def cert_swap(value):
+            p=root/'cert.next';p.write_bytes(value);p.replace(root/'cert')
+        def health():return self.get(port,'/shim_health')
+        def installed():
+            # Pin to the fingerprint of the actually presented leaf, not the file on disk.
+            ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT);ctx.check_hostname=False;ctx.verify_mode=ssl.CERT_NONE
+            with socket.create_connection(('127.0.0.1',self.tls),timeout=2) as raw:
+                with ctx.wrap_socket(raw,server_hostname='localhost') as s:return hashlib.sha256(s.getpeercert(True)).hexdigest()
+        try:
+            until(lambda:health()[0]==200);state=health()[1]
+            self.assertTrue(state['ok'] and state['rules_ok'] and state['callers_ok'] and state['tls']['listening'])
+            self.assertEqual([],state['why']);self.assertEqual(state['tls']['sha256'],fp(short));self.assertEqual(installed(),fp(short))
+            self.assertEqual(404,self.get(port,'/metrics')[0]);self.assertEqual(404,self.get(port,'/v1/models')[0]);self.assertEqual(200,self.get(self.mgmt,'/metrics')[0]);self.assertEqual(404,self.get(self.http,'/shim_metrics')[0]);
+            cert_swap(b'not a cert');until(lambda:health()[1]['tls']['reload_pending']);self.assertEqual(health()[0],200);self.assertEqual(installed(),fp(short))
+            until(lambda:health()[0]==503);code,state=health();self.assertFalse(state['ok']);self.assertFalse(state['tls']['cert_ok']);self.assertIn('tls_cert_expired_or_not_yet_valid',state['why']);self.assertIn(b'tokmo_shim_tls_ready 0\n',self.get(port,'/shim_metrics')[1])
+            cert_swap(good);until(lambda:health()[0]==200);self.assertEqual(health()[1]['tls']['sha256'],installed());self.assertEqual(installed(),fp(good));self.assertFalse(health()[1]['tls']['reload_pending'])
+            self.assertEqual(404,self.get(self.tls,'/shim_metrics')[0]);
+            # No public name for unimplemented metrics and no internal gateway data.
+            reg=json.loads((root/'callers').read_bytes());row=reg['callers']['fixture'];reg['callers']['plain-only']=dict(row,listeners=['plain'],key_sha256=[hashlib.sha256(b'unused').hexdigest()]);self.write('callers',reg)
+            until(lambda:health()[1]['callers_n']==2)
+            metrics=self.get(port,'/shim_metrics')[1];self.assertIn(b'tokmo_shim_tls_ready 1\n',metrics);self.assertIn(b'tokmo_shim_caller_pending_limit{caller="fixture"} 0',metrics);self.assertNotIn(b'plain-only',metrics);self.assertNotIn(b'shim_inflight',metrics);self.assertNotIn(b'tokmo_shim_body_reserved_bytes',metrics)
+        finally:
+            if proc.poll() is None:proc.terminate()
+            try:proc.wait(5)
+            except subprocess.TimeoutExpired:proc.kill();proc.wait()
+
     def test_staged_listeners_and_reload(self):
         plan = self.command('--check-primary-standby', ok=True)
         self.assertIn(f'http=127.0.0.1:{self.http} tls=127.0.0.1:{self.tls}', plan)

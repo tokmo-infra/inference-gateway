@@ -1,5 +1,5 @@
 //! Public TLS connection policy. Request, upstream and SSE deadlines live in transport.
-use super::listener::{Peer, TlsLimit};
+use super::listener::{Peer, TlsAdmissionError, TlsLimit};
 use axum::{Router, body::Body, extract::ConnectInfo};
 use axum_server::tls_rustls::RustlsConfig;
 use hyper::{
@@ -86,6 +86,8 @@ struct Lifecycle {
     accepting: AtomicUsize,
     established: AtomicUsize,
     first_timeouts: AtomicU64,
+    rejected_global: AtomicU64,
+    rejected_per_ip: AtomicU64,
 }
 
 impl ListenerCount {
@@ -99,6 +101,12 @@ impl ListenerCount {
 
     pub fn first_request_timeouts(&self) -> u64 {
         self.0.first_timeouts.load(Ordering::Relaxed)
+    }
+    pub fn admission_rejections(&self) -> [u64; 2] {
+        [
+            self.0.rejected_global.load(Ordering::Relaxed),
+            self.0.rejected_per_ip.load(Ordering::Relaxed),
+        ]
     }
     fn enter(&self) -> Live<'_> {
         Live::enter(&self.0.accepting)
@@ -140,7 +148,13 @@ pub async fn serve(
             accepted = listener.accept() => match accepted {
                 Ok((stream, source)) => {
                     // Keep the existing bound on live sockets, including handshakes.
-                    if let Ok(stream) = limits.admit(stream, source) {
+                    let stream = match limits.admit(stream,source) {
+                        Ok(s)=>s,
+                        Err(TlsAdmissionError::Global)=>{listening.0.rejected_global.fetch_add(1, Ordering::Relaxed);continue},
+                        Err(TlsAdmissionError::PerIp)=>{listening.0.rejected_per_ip.fetch_add(1, Ordering::Relaxed);continue},
+                        Err(TlsAdmissionError::Socket)=>continue,
+                    };
+                    {
                         let tls = TlsAcceptor::from(tls.get_inner());
                         let router = router.clone();
                         let mut shutdown = shutdown.clone();

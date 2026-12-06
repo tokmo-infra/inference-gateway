@@ -322,7 +322,7 @@ class PrimaryStandby(unittest.TestCase):
         node='fixture"\\node'
         env=dict(self.env, SHIM_LEGACY_MONITOR_BIND=f'127.0.0.1:{port}',
                  SHIM_LEGACY_MONITOR_SOURCE='192.0.2.63', SHIM_NODE=node,
-                 SHIM_TLS_FIRST_REQ_S='1', SHIM_TLS_KEEPALIVE='.25')
+                 SHIM_TLS_FIRST_REQ_S='1', SHIM_TLS_KEEPALIVE='.25', SHIM_TLS_MAX_CONN_PER_IP='1')
         def health(): return self.get(port,'/shim_health')[1]
         def metrics():
             samples = self.get(port,'/shim_metrics')[1].decode().splitlines()
@@ -389,7 +389,13 @@ class PrimaryStandby(unittest.TestCase):
             invalid_request(self.tls)
             self.wait_until(lambda:health()['ledger']['errors']==1,proc)
             self.assertEqual(health()['ledger']['records'],1)
-            self.assertFalse(any('connections_rejected_total' in k or 'handshakes_refused_total' in k for k in metrics()))
+            label='tokmo_shim_tls_connections_rejected_total{reason="pre_handshake_per_ip"}'
+            before=metrics()[label]
+            with self.ctx.wrap_socket(socket.create_connection(('127.0.0.1',self.tls)),server_hostname='127.0.0.1'):
+                with socket.create_connection(('127.0.0.1',self.tls)) as excess:
+                    self.assert_tls_closed(excess)
+                self.assertEqual(metrics()[label],before+1)
+            self.assertFalse(any('handshakes_refused_total' in k for k in metrics()))
         finally:
             proc.terminate()
             try:proc.wait(5)

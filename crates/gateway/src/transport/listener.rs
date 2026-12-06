@@ -129,6 +129,11 @@ pub struct TlsLimit {
     counts: Sources,
     per_ip: usize,
 }
+pub(super) enum TlsAdmissionError {
+    Global,
+    PerIp,
+    Socket,
+}
 impl TlsLimit {
     pub fn new(max: usize, per_ip: usize) -> Self {
         Self {
@@ -137,19 +142,24 @@ impl TlsLimit {
             per_ip,
         }
     }
-    pub(super) fn admit(&self, inner: TcpStream, address: SocketAddr) -> io::Result<Connection> {
-        let denied = || io::Error::other("TLS connection limit");
+    pub(super) fn admit(
+        &self,
+        inner: TcpStream,
+        address: SocketAddr,
+    ) -> Result<Connection, TlsAdmissionError> {
         let permit = self
             .slots
             .clone()
             .try_acquire_owned()
-            .map_err(|_| denied())?;
+            .map_err(|_| TlsAdmissionError::Global)?;
         let source = address.ip().to_canonical();
-        inner.set_nodelay(true)?;
+        inner
+            .set_nodelay(true)
+            .map_err(|_| TlsAdmissionError::Socket)?;
         let mut counts = self.counts.lock().unwrap();
         let count = counts.entry(source).or_default();
         if *count >= self.per_ip {
-            return Err(denied());
+            return Err(TlsAdmissionError::PerIp);
         }
         *count += 1;
         Ok(Connection {

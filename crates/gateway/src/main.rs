@@ -282,66 +282,6 @@ async fn run(workers: usize, arg: Option<&str>, extra_args: bool) -> Result<(), 
     let max_inflight = number("SHIM_MAX_INFLIGHT", 12000, 1, 1000000)?;
     let memory = number("SHIM_REQUEST_MEMORY_MIB", 4096, 64, 1048576)? * 1024 * 1024;
     let stream_memory = number("SHIM_STREAM_MEMORY_MIB", 4096, 64, 1048576)? * 1024 * 1024;
-    let configured_dir = std::env::var("SHIM_FAILURE_LOG_DIR")
-        .ok()
-        .filter(|s| !s.is_empty());
-    let mut failure_log_unavailable = false;
-    let failure_log = if env(
-        "SHIM_FAILURE_LOG_ENABLE",
-        if unified || configured_dir.is_some() {
-            "1"
-        } else {
-            "0"
-        },
-    ) == "1"
-    {
-        let start = || -> Result<transport::failure_log::FailureLog, Error> {
-            let dir = PathBuf::from(
-                configured_dir.unwrap_or_else(|| transport::failure_log::DEFAULT_DIR.into()),
-            );
-            let node = env("SHIM_FAILURE_LOG_NODE", &env("HOSTNAME", "unconfigured"));
-            let backups = number(
-                "SHIM_FAILURE_LOG_BACKUPS",
-                transport::failure_log::DEFAULT_BACKUPS,
-                0,
-                31,
-            )?;
-            let mib = 1024 * 1024;
-            Ok(transport::failure_log::FailureLog::start(
-                dir,
-                node,
-                if unified {
-                    192 * mib
-                } else {
-                    number("SHIM_FAILURE_LOG_BODY_MIB", 32, 1, 256)? * mib
-                },
-                number(
-                    "SHIM_FAILURE_LOG_MEMORY_MIB",
-                    if unified { 512 } else { 128 },
-                    1,
-                    1024,
-                )? * mib,
-                number(
-                    "SHIM_FAILURE_LOG_FILE_MIB",
-                    transport::failure_log::DEFAULT_FILE_MIB,
-                    1,
-                    65536,
-                )? as u64
-                    * mib as u64,
-                backups,
-            )?)
-        };
-        match start() {
-            Ok(log) => Some(log),
-            Err(e) => {
-                eprintln!("failure capture unavailable: {e}");
-                failure_log_unavailable = true;
-                None
-            }
-        }
-    } else {
-        None
-    };
     let ledger = if unified {
         Some(Arc::new(transport::ledger::Ledger::start(PathBuf::from(
             env("SHIM_LEDGER_DIR", "/var/log/tokmo-shim-rust"),
@@ -349,12 +289,12 @@ async fn run(workers: usize, arg: Option<&str>, extra_args: bool) -> Result<(), 
     } else {
         None
     };
-    let app = Arc::new(App {
+    let mut app = App {
         ledger,
         node: env("SHIM_LEDGER_NODE", &env("HOSTNAME", "unconfigured")),
         callers: callers.map(arc_swap::ArcSwap::from_pointee),
-        failure_log,
-        failure_log_unavailable,
+        failure_log: None,
+        failure_log_unavailable: false,
         rules: arc_swap::ArcSwap::from_pointee(rules),
         client: client(10)?,
         media: media::Adapter::new(
@@ -386,75 +326,8 @@ async fn run(workers: usize, arg: Option<&str>, extra_args: bool) -> Result<(), 
                 assert!(rate >= 8000, "invalid SHIM_MEDIA_LINK_BPS");
                 transport::bandwidth::Bandwidth::new(rate)
             }),
-    });
+    };
     let mut background = tokio::task::JoinSet::new();
-    let reload = app.clone();
-    let reload_policy = candidate.clone();
-    background.spawn(async move {
-        let mut previous = std::fs::metadata(&reload.rules_path)
-            .and_then(|m| m.modified())
-            .ok();
-        loop {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            let path = reload.rules_path.clone();
-            let stamp = tokio::fs::metadata(&path)
-                .await
-                .and_then(|m| m.modified())
-                .ok();
-            if stamp == previous {
-                continue;
-            }
-            previous = stamp;
-            let policy = reload_policy.clone();
-            match tokio::task::spawn_blocking(move || load_rules(&path, policy.as_deref())).await {
-                Ok(Ok(rules)) => {
-                    reload.rules.store(Arc::new(rules));
-                    eprintln!("rules reloaded and validated");
-                }
-                _ => eprintln!("rules reload rejected; retaining last valid snapshot"),
-            }
-        }
-    });
-    if let Some(path) = callers_path {
-        let app = app.clone();
-        background.spawn(async move {
-            let mut previous = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-            loop {
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                let stamp = tokio::fs::metadata(&path)
-                    .await
-                    .and_then(|m| m.modified())
-                    .ok();
-                if stamp == previous {
-                    continue;
-                }
-                previous = stamp;
-                let snapshot = app.callers.as_ref().unwrap();
-                let old = snapshot.load_full();
-                let path = path.clone();
-                match tokio::task::spawn_blocking(move || {
-                    transport::ingress::Registry::load(&path, Some(&old))
-                })
-                .await
-                {
-                    Ok(Ok(updated)) => snapshot.store(Arc::new(updated)),
-                    _ => eprintln!("caller reload rejected; retaining last valid snapshot"),
-                }
-            }
-        });
-    }
-    if let Some(cluster) = &app.history {
-        let cluster = Arc::downgrade(cluster);
-        background.spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_secs(30)).await;
-                let Some(cluster) = cluster.upgrade() else {
-                    break;
-                };
-                let _ = cluster.local_call("cleanup", vec![]).await;
-            }
-        });
-    }
     let host = env("SHIM_HOST", "0.0.0.0");
     let backlog = number("SHIM_BACKLOG", 4096, 128, 65535)? as u32;
     let shutdown_seconds = number("SHIM_SHUTDOWN_SECONDS", 60, 1, 3600)? as u64;
@@ -576,6 +449,135 @@ async fn run(workers: usize, arg: Option<&str>, extra_args: bool) -> Result<(), 
     } else {
         None
     };
+    // Starting raw capture can create or expire files. Commit to it only after
+    // the complete listener set and its ownership checks have succeeded.
+    let configured_dir = std::env::var("SHIM_FAILURE_LOG_DIR")
+        .ok()
+        .filter(|s| !s.is_empty());
+    if env(
+        "SHIM_FAILURE_LOG_ENABLE",
+        if unified || configured_dir.is_some() {
+            "1"
+        } else {
+            "0"
+        },
+    ) == "1"
+    {
+        let start = || -> Result<transport::failure_log::FailureLog, Error> {
+            let dir = PathBuf::from(
+                configured_dir.unwrap_or_else(|| transport::failure_log::DEFAULT_DIR.into()),
+            );
+            let node = env("SHIM_FAILURE_LOG_NODE", &env("HOSTNAME", "unconfigured"));
+            let backups = number(
+                "SHIM_FAILURE_LOG_BACKUPS",
+                transport::failure_log::DEFAULT_BACKUPS,
+                0,
+                31,
+            )?;
+            let mib = 1024 * 1024;
+            Ok(transport::failure_log::FailureLog::start(
+                dir,
+                node,
+                if unified {
+                    192 * mib
+                } else {
+                    number("SHIM_FAILURE_LOG_BODY_MIB", 32, 1, 256)? * mib
+                },
+                number(
+                    "SHIM_FAILURE_LOG_MEMORY_MIB",
+                    if unified { 512 } else { 128 },
+                    1,
+                    1024,
+                )? * mib,
+                number(
+                    "SHIM_FAILURE_LOG_FILE_MIB",
+                    transport::failure_log::DEFAULT_FILE_MIB,
+                    1,
+                    65536,
+                )? as u64
+                    * mib as u64,
+                backups,
+            )?)
+        };
+        match start() {
+            Ok(log) => app.failure_log = Some(log),
+            Err(e) if candidate.is_some() => {
+                return Err(format!("primary-standby failure capture unavailable: {e}").into());
+            }
+            Err(e) => {
+                eprintln!("failure capture unavailable: {e}");
+                app.failure_log_unavailable = true;
+            }
+        }
+    }
+    let app = Arc::new(app);
+    let reload = app.clone();
+    let reload_policy = candidate.clone();
+    background.spawn(async move {
+        let mut previous = std::fs::metadata(&reload.rules_path)
+            .and_then(|m| m.modified())
+            .ok();
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let path = reload.rules_path.clone();
+            let stamp = tokio::fs::metadata(&path)
+                .await
+                .and_then(|m| m.modified())
+                .ok();
+            if stamp == previous {
+                continue;
+            }
+            previous = stamp;
+            let policy = reload_policy.clone();
+            match tokio::task::spawn_blocking(move || load_rules(&path, policy.as_deref())).await {
+                Ok(Ok(rules)) => {
+                    reload.rules.store(Arc::new(rules));
+                    eprintln!("rules reloaded and validated");
+                }
+                _ => eprintln!("rules reload rejected; retaining last valid snapshot"),
+            }
+        }
+    });
+    if let Some(path) = callers_path {
+        let app = app.clone();
+        background.spawn(async move {
+            let mut previous = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+            loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let stamp = tokio::fs::metadata(&path)
+                    .await
+                    .and_then(|m| m.modified())
+                    .ok();
+                if stamp == previous {
+                    continue;
+                }
+                previous = stamp;
+                let snapshot = app.callers.as_ref().unwrap();
+                let old = snapshot.load_full();
+                let path = path.clone();
+                match tokio::task::spawn_blocking(move || {
+                    transport::ingress::Registry::load(&path, Some(&old))
+                })
+                .await
+                {
+                    Ok(Ok(updated)) => snapshot.store(Arc::new(updated)),
+                    _ => eprintln!("caller reload rejected; retaining last valid snapshot"),
+                }
+            }
+        });
+    }
+    if let Some(cluster) = &app.history {
+        let cluster = Arc::downgrade(cluster);
+        background.spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                let Some(cluster) = cluster.upgrade() else {
+                    break;
+                };
+                let _ = cluster.local_call("cleanup", vec![]).await;
+            }
+        });
+    }
     let guarded = |router| {
         if candidate.is_some() {
             primary_standby::drain_gate(router, shutdown.subscribe())

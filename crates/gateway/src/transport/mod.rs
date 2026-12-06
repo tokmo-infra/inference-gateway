@@ -896,6 +896,12 @@ async fn process_inner(
     let family = Family::resolve(&model, binding.model_family.as_deref());
     if anonymous_response {
         plain_compat::stateless_input(&mut body)?;
+    } else if anonymous && api == Api::Chat && body.get("store").is_some_and(|v| v != false) {
+        // Chat backends need not support store. Validate it only when supplied.
+        return Err(ApiError::invalid(
+            "store",
+            "Anonymous Chat requests cannot request storage.",
+        ));
     }
     obs.diagnostic
         .received(&body, api, binding.target == Target::Router);

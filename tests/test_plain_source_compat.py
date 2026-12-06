@@ -199,6 +199,42 @@ def test_real_plain_handler_is_ephemeral(lab, tmp_path):
         assert rows()==1
 
 
+@pytest.mark.skipif(not os.getenv('RUST_SHIM_BINARY'), reason='requires built gateway')
+def test_anonymous_chat_rejects_storage_before_dispatch(lab):
+    gateway, plain, tls, trust, seen, scopes = lab
+    path = '/v1/chat/completions'
+    with gateway(os.environ['RUST_SHIM_BINARY']):
+        for model in MODEL_NAMES:
+            body = {'model': model, 'messages': [{'role': 'user', 'content': 'hello'}]}
+            before = len(seen)
+            for store in [True, 'true', 1, None]:
+                status, data = request(plain, path, {**body, 'store': store})
+                assert status == 400, data
+                assert json.loads(data)['error']['param'] == 'store'
+            assert len(seen) == before
+            for fields in [{}, {'store': False}]:
+                status, data = request(plain, path, {**body, **fields})
+                assert status == 200, data
+                wire, _ = seen[-1]
+                if 'store' in fields:
+                    assert wire['store'] is False
+                else:
+                    assert 'store' not in wire
+            assert len(seen) == before + 2
+
+        # An inline image must not reach the media worker on a denied request either.
+        image = {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,YQ=='}}
+        media_chat = {'model': 'glm-5.3-flash', 'messages': [{'role': 'user', 'content': [image]}], 'store': True}
+        before = len(seen)
+        assert request(plain, path, media_chat, {'Authorization': 'Bearer unverified'})[0] == 400
+        assert not scopes and len(seen) == before
+
+        keyed_chat = {'model': 'native', 'messages': [{'role': 'user', 'content': 'keyed'}], 'store': True}
+        status, data = request(tls, path, keyed_chat, {'X-Api-Key': 'registered'}, trust)
+        assert status == 200, data
+        assert len(seen) == before + 1 and seen[-1][0]['store'] is True
+
+
 @pytest.mark.skipif(not os.getenv('OLD_RUST_SHIM_BINARY'),reason='requires gateway built before plain_source_compat')
 def test_old_binary_fails_closed_at_boot_and_reload(lab,tmp_path):
     gateway,plain,tls,trust,_,_=lab

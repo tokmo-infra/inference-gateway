@@ -293,9 +293,9 @@ class PrimaryStandby(unittest.TestCase):
             self.assertTrue(state['ok'] and state['rules_ok'] and state['callers_ok'] and state['tls']['listening'])
             self.assertEqual([],state['why']);self.assertEqual(state['tls']['sha256'],fp(short));self.assertEqual(installed(),fp(short))
             self.assertEqual(404,self.get(port,'/metrics')[0]);self.assertEqual(404,self.get(port,'/v1/models')[0]);self.assertEqual(200,self.get(self.mgmt,'/metrics')[0]);self.assertEqual(404,self.get(self.http,'/shim_metrics')[0]);
-            cert_swap(b'not a cert');until(lambda:health()[1]['tls']['reload_pending']);self.assertEqual(health()[0],200);self.assertEqual(installed(),fp(short))
-            until(lambda:health()[0]==503);code,state=health();self.assertFalse(state['ok']);self.assertFalse(state['tls']['cert_ok']);self.assertIn('tls_cert_expired_or_not_yet_valid',state['why']);self.assertIn(b'tokmo_shim_tls_ready 0\n',self.get(port,'/shim_metrics')[1])
-            cert_swap(good);until(lambda:health()[0]==200);self.assertEqual(health()[1]['tls']['sha256'],installed());self.assertEqual(installed(),fp(good));self.assertFalse(health()[1]['tls']['reload_pending'])
+            cert_swap(b'not a cert');until(lambda:health()[1]['tls']['reload_pending']);self.assertEqual(health()[1]['tls']['last_error'],'cannot decode certificate leaf');self.assertEqual(health()[0],200);self.assertEqual(installed(),fp(short))
+            until(lambda:health()[0]==503);code,state=health();self.assertFalse(state['ok']);self.assertFalse(state['tls']['cert_ok']);self.assertIn('tls_cert_expired',state['why']);self.assertIn(b'tokmo_shim_tls_ready 0\n',self.get(port,'/shim_metrics')[1])
+            cert_swap(good);until(lambda:health()[0]==200);self.assertEqual(health()[1]['tls']['sha256'],installed());self.assertEqual(installed(),fp(good));self.assertFalse(health()[1]['tls']['reload_pending']);self.assertIsNone(health()[1]['tls']['last_error'])
             self.assertEqual(404,self.get(self.tls,'/shim_metrics')[0]);
             # No public name for unimplemented metrics and no internal gateway data.
             reg=json.loads((root/'callers').read_bytes());row=reg['callers']['fixture'];reg['callers']['plain-only']=dict(row,listeners=['plain'],key_sha256=[hashlib.sha256(b'unused').hexdigest()]);self.write('callers',reg)
@@ -303,6 +303,85 @@ class PrimaryStandby(unittest.TestCase):
             metrics=self.get(port,'/shim_metrics')[1];self.assertIn(b'tokmo_shim_tls_ready 1\n',metrics);self.assertIn(b'tokmo_shim_caller_pending_limit{caller="fixture"} 0',metrics);self.assertNotIn(b'plain-only',metrics);self.assertNotIn(b'shim_inflight',metrics);self.assertNotIn(b'tokmo_shim_body_reserved_bytes',metrics)
         finally:
             if proc.poll() is None:proc.terminate()
+            try:proc.wait(5)
+            except subprocess.TimeoutExpired:proc.kill();proc.wait()
+
+    def test_legacy_process_metrics(self):
+        with socket.socket() as s:
+            s.bind(('127.0.0.1', 0)); port=s.getsockname()[1]
+        node='fixture"\\node'
+        env=dict(self.env, SHIM_LEGACY_MONITOR_BIND=f'127.0.0.1:{port}',
+                 SHIM_LEGACY_MONITOR_SOURCE='192.0.2.63', SHIM_NODE=node,
+                 SHIM_TLS_FIRST_REQ_S='1', SHIM_TLS_KEEPALIVE='.25')
+        def health(): return self.get(port,'/shim_health')[1]
+        def metrics():
+            samples = self.get(port,'/shim_metrics')[1].decode().splitlines()
+            return {k:float(v) for k,v in (line.rsplit(' ',1) for line in samples if line and not line.startswith('#'))}
+        def value(suffix): return metrics()['tokmo_shim_'+suffix]
+        start=time.time()
+        (self.root/'ledger').chmod(0o700)
+        with (self.root/'serving.log').open('w') as log:
+            proc=subprocess.Popen([LAUNCH,'--primary-standby'],env=env,stdout=log,stderr=subprocess.STDOUT)
+        try:
+            self.wait_until(lambda:self.get(port,'/shim_health')[0]==200,proc)
+            h=health(); m=metrics(); prefix='tokmo_shim_'
+            self.assertEqual(h['node'],node);self.assertTrue(h['version'].startswith('tokmo-gateway '))
+            escaped=node.replace('\\','\\\\').replace('"','\\"')
+            self.assertEqual(m[prefix+f'tls_info{{version="{h["version"]}",node="{escaped}"}}'],1)
+            self.assertLessEqual(abs(start-m[prefix+'process_start_time_seconds']),3)
+            self.assertEqual(h['tls']['port'],self.tls);self.assertIsNone(h['tls']['last_error'])
+            self.assertEqual(h['ledger'],{'dir':str(self.root/'ledger'),'records':0,'errors':0})
+            self.assertEqual(h['routes'],rules('before')['model_routes']);self.assertIsNone(h['default_route'])
+            self.assertEqual(value('callers_config_reloads_total'),1)
+            last=value('callers_config_last_success_timestamp_seconds');self.assertGreaterEqual(last,start-1)
+            self.assertEqual(value('callers_config_errors_total'),0);self.assertEqual(value('rules_load_errors_total'),0)
+            self.assertIsNone(h['rules_error']);self.assertIsNone(h['callers_error'])
+            reg=json.loads((self.root/'callers').read_text());mtime=h['rules_mtime']
+            self.write('rules',{'model_routes':'private-test-value'});self.write('callers',{'callers':{}})
+            self.wait_until(lambda:health()['rules_error'] and health()['callers_error'],proc)
+            h=health();self.assertTrue(h['ok'] and h['callers_ok'] and h['rules_ok'])
+            self.assertEqual(h['rules_mtime'],mtime);self.assertEqual(h['routes'],rules('before')['model_routes'])
+            self.assertNotIn('private-test-value',json.dumps(h));self.assertEqual(h['callers_n'],1)
+            self.assertEqual(value('callers_config_reloads_total'),1);self.assertEqual(value('callers_config_last_success_timestamp_seconds'),last)
+            self.assertGreaterEqual(value('callers_config_errors_total'),1);self.assertGreaterEqual(value('rules_load_errors_total'),1)
+            self.write('rules',rules('after'));self.write('callers',reg)
+            self.wait_until(lambda:health()['rules_error'] is None and health()['callers_error'] is None,proc)
+            self.assertGreater(health()['rules_mtime'],mtime);self.assertEqual(health()['routes'],rules('after')['model_routes'])
+            self.assertEqual(value('callers_config_reloads_total'),2);self.assertGreater(value('callers_config_last_success_timestamp_seconds'),last)
+            self.assertEqual(value('tls_connections'),0);self.assertEqual(value('tls_first_request_timeouts_total'),0)
+            with socket.create_connection(('127.0.0.1',self.tls)) as raw:
+                # No handshake: an accepted TCP socket is not an open TLS connection.
+                raw.sendall(b'not tls');self.assertEqual(value('tls_connections'),0)
+            for n,proto in enumerate(['http/1.1','h2'],1):
+                self.ctx.set_alpn_protocols([proto])
+                with socket.create_connection(('127.0.0.1',self.tls)) as raw, self.ctx.wrap_socket(raw,server_hostname='127.0.0.1') as tls:
+                    self.assertEqual(tls.selected_alpn_protocol(),proto)
+                    self.wait_until(lambda:value('tls_connections')==1,proc)
+                    self.wait_until(lambda:value('tls_first_request_timeouts_total')==n,proc)
+                    self.assertEqual(value('tls_connections'),0)
+            self.ctx.set_alpn_protocols(['http/1.1'])
+            c=http.client.HTTPSConnection('127.0.0.1',self.tls,context=self.ctx,timeout=3)
+            try:
+                c.request('GET','/shim_health');r=c.getresponse();self.assertEqual(r.status,200);r.read()
+                self.wait_until(lambda:value('tls_connections')==0,proc)
+                self.assertEqual(value('tls_first_request_timeouts_total'),2)
+            finally:c.close()
+            # Only the fixture ledger is touched. Plain appends don't enter the TLS totals.
+            def invalid_request(port):
+                c=self.connection(port)
+                try:
+                    c.request('POST','/v1/chat/completions',b'!',{'x-api-key':'fixture'})
+                    r=c.getresponse();self.assertEqual(r.status,400);r.read()
+                finally:c.close()
+            invalid_request(self.http);invalid_request(self.tls)
+            self.wait_until(lambda:health()['ledger']['records']==1,proc)
+            (self.root/'ledger').rename(self.root/'detached')
+            invalid_request(self.tls)
+            self.wait_until(lambda:health()['ledger']['errors']==1,proc)
+            self.assertEqual(health()['ledger']['records'],1)
+            self.assertFalse(any('connections_rejected_total' in k or 'handshakes_refused_total' in k for k in metrics()))
+        finally:
+            proc.terminate()
             try:proc.wait(5)
             except subprocess.TimeoutExpired:proc.kill();proc.wait()
 

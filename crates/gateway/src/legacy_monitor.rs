@@ -70,12 +70,13 @@ struct Surface {
     app: Arc<App>,
     health: Arc<super::monitor_health::Health>,
     expected: usize,
+    port: Option<u16>,
     closing: tokio::sync::watch::Receiver<bool>,
 }
 impl Surface {
     fn snapshot(&self) -> serde_json::Value {
         self.health
-            .snapshot(&self.app, self.expected, *self.closing.borrow())
+            .snapshot(&self.app, self.expected, self.port, *self.closing.borrow())
     }
 }
 async fn health(State(s): State<Surface>) -> Response {
@@ -95,6 +96,9 @@ async fn metrics(State(s): State<Surface>) -> Response {
     };
     let registry = registry.load();
     let mut out = String::new();
+    s.health
+        .process
+        .append_metrics(&mut out, &s.health.listening);
     for (name, help, pending) in [
         (
             "tokmo_shim_caller_concurrency_limit",
@@ -215,6 +219,7 @@ pub fn router(
     config: Config,
     health_state: Arc<super::monitor_health::Health>,
     expected: usize,
+    port: Option<u16>,
     closing: tokio::sync::watch::Receiver<bool>,
 ) -> Router {
     Router::new()
@@ -224,6 +229,7 @@ pub fn router(
             app,
             health: health_state,
             expected,
+            port,
             closing,
         })
         .layer(middleware::from_fn_with_state(config, authorize))

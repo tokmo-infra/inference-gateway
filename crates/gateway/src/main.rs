@@ -2,6 +2,7 @@ mod keepalived;
 mod legacy_monitor;
 mod monitor_health;
 mod primary_standby;
+mod process_monitor;
 use primary_standby::Candidate;
 use std::{
     net::SocketAddr,
@@ -211,6 +212,7 @@ fn primary_standby_test_server() {
 }
 
 fn gateway(arg: Option<&str>, extra_args: bool) -> Result<(), Error> {
+    let started = std::time::SystemTime::now();
     // Pin one TLS provider so dependency feature unification cannot change it.
     #[allow(deprecated)]
     rustls::crypto::ring::default_provider()
@@ -228,9 +230,11 @@ fn gateway(arg: Option<&str>, extra_args: bool) -> Result<(), Error> {
         .thread_name("shim-io")
         .enable_all()
         .build()?;
-    runtime.block_on(run(workers, arg, extra_args))
+    runtime.block_on(run(workers, arg, extra_args, started))
 }
 struct IngressInputs {
+    rules_loaded: process_monitor::Loaded,
+    callers_loaded: Option<process_monitor::Loaded>,
     legacy_monitor: Option<legacy_monitor::Config>,
     path: PathBuf,
     rules: Rules,
@@ -246,17 +250,20 @@ fn ingress_inputs(
     plan: Option<&primary_standby::BindPlan>,
 ) -> Result<IngressInputs, Error> {
     let path = PathBuf::from(env("SHIM_RULES_PATH", "/opt/shim/shim_rules.json"));
-    let rules = load_rules(&path, candidate)?;
+    let (rules, rules_loaded) = process_monitor::read(&path, |p| load_rules(p, candidate))?;
     let tenant = std::env::var("SHIM_BINDING_TENANT")?;
     if tenant.trim().is_empty() {
         return Err("empty trusted tenant".into());
     }
     let binding_key = key("SHIM_BINDING_KEY_FILE")?;
     let callers_path = std::env::var_os("SHIM_INGRESS_CALLERS_PATH").map(PathBuf::from);
-    let callers = callers_path
+    let (callers, callers_loaded) = callers_path
         .as_ref()
-        .map(|path| transport::ingress::Registry::load(path, None))
-        .transpose()?;
+        .map(|path| {
+            process_monitor::read(path, |p| Ok(transport::ingress::Registry::load(p, None)?))
+        })
+        .transpose()?
+        .unzip();
     let unified = callers.is_some();
     let legacy_monitor = legacy_monitor::Config::from_env()?;
     if let Some(config) = legacy_monitor {
@@ -288,6 +295,8 @@ fn ingress_inputs(
     }
     let tls_policy = unified.then(tls_limits).transpose()?;
     Ok(IngressInputs {
+        rules_loaded,
+        callers_loaded,
         legacy_monitor,
         path,
         rules,
@@ -331,7 +340,12 @@ async fn check_standby_inputs(
     }
     Ok(())
 }
-async fn run(workers: usize, arg: Option<&str>, extra_args: bool) -> Result<(), Error> {
+async fn run(
+    workers: usize,
+    arg: Option<&str>,
+    extra_args: bool,
+    started: std::time::SystemTime,
+) -> Result<(), Error> {
     let check = arg == Some("--check-primary-standby");
     let waiting = arg == Some("--wait-primary-standby");
     let standby = arg == Some("--standby-ready");
@@ -367,6 +381,8 @@ async fn run(workers: usize, arg: Option<&str>, extra_args: bool) -> Result<(), 
         tracker = Some(status);
     }
     let IngressInputs {
+        rules_loaded,
+        callers_loaded,
         legacy_monitor,
         path,
         rules,
@@ -430,10 +446,11 @@ async fn run(workers: usize, arg: Option<&str>, extra_args: bool) -> Result<(), 
     let max_inflight = number("SHIM_MAX_INFLIGHT", 12000, 1, 1000000)?;
     let memory = number("SHIM_REQUEST_MEMORY_MIB", 4096, 64, 1048576)? * 1024 * 1024;
     let stream_memory = number("SHIM_STREAM_MEMORY_MIB", 4096, 64, 1048576)? * 1024 * 1024;
+    let ledger_dir = PathBuf::from(env("SHIM_LEDGER_DIR", "/var/log/tokmo-shim-rust"));
     let ledger = if unified {
-        Some(Arc::new(transport::ledger::Ledger::start(PathBuf::from(
-            env("SHIM_LEDGER_DIR", "/var/log/tokmo-shim-rust"),
-        ))?))
+        Some(Arc::new(transport::ledger::Ledger::start(
+            ledger_dir.clone(),
+        )?))
     } else {
         None
     };
@@ -499,7 +516,13 @@ async fn run(workers: usize, arg: Option<&str>, extra_args: bool) -> Result<(), 
             )
         })
         .unwrap_or_default();
-    let health = Arc::new(monitor_health::Health::default());
+    let health = Arc::new(monitor_health::Health::new(process_monitor::Process::new(
+        started,
+        rules_loaded,
+        callers_loaded,
+        ledger_dir,
+        legacy_monitor.is_some(),
+    )));
     let tls = if unified {
         let cert = PathBuf::from(std::env::var("SHIM_TLS_CERT")?);
         let key = PathBuf::from(std::env::var("SHIM_TLS_KEY")?);
@@ -530,9 +553,9 @@ async fn run(workers: usize, arg: Option<&str>, extra_args: bool) -> Result<(), 
                             swap()
                         }
                     }
-                    Err(_) => {
+                    Err(error) => {
                         if verify_dates {
-                            health.reject();
+                            health.reject(&error);
                             retry_at = Some(tokio::time::Instant::now() + Duration::from_secs(30));
                         }
                         eprintln!("public TLS reload rejected; retaining last valid certificate")
@@ -676,57 +699,35 @@ async fn run(workers: usize, arg: Option<&str>, extra_args: bool) -> Result<(), 
     let app = Arc::new(app);
     let reload = app.clone();
     let reload_policy = candidate.clone();
+    let h = health.clone();
     background.spawn(async move {
-        let mut previous = std::fs::metadata(&reload.rules_path)
-            .and_then(|m| m.modified())
-            .ok();
-        loop {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            let path = reload.rules_path.clone();
-            let stamp = tokio::fs::metadata(&path)
-                .await
-                .and_then(|m| m.modified())
-                .ok();
-            if stamp == previous {
-                continue;
-            }
-            previous = stamp;
-            let policy = reload_policy.clone();
-            match tokio::task::spawn_blocking(move || load_rules(&path, policy.as_deref())).await {
-                Ok(Ok(rules)) => {
-                    reload.rules.store(Arc::new(rules));
-                    eprintln!("rules reloaded and validated");
-                }
-                _ => eprintln!("rules reload rejected; retaining last valid snapshot"),
-            }
-        }
+        h.process
+            .watch(
+                process_monitor::ConfigFile::Rules,
+                reload.rules_path.clone(),
+                rules_loaded,
+                move |path| load_rules(path, reload_policy.as_deref()),
+                |r| reload.rules.store(Arc::new(r)),
+            )
+            .await;
     });
-    if let Some(path) = callers_path {
+    if let Some((path, loaded)) = callers_path.zip(callers_loaded) {
+        let reload = app.clone();
         let app = app.clone();
+        let h = health.clone();
         background.spawn(async move {
-            let mut previous = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-            loop {
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                let stamp = tokio::fs::metadata(&path)
-                    .await
-                    .and_then(|m| m.modified())
-                    .ok();
-                if stamp == previous {
-                    continue;
-                }
-                previous = stamp;
-                let snapshot = app.callers.as_ref().unwrap();
-                let old = snapshot.load_full();
-                let path = path.clone();
-                match tokio::task::spawn_blocking(move || {
-                    transport::ingress::Registry::load(&path, Some(&old))
-                })
-                .await
-                {
-                    Ok(Ok(updated)) => snapshot.store(Arc::new(updated)),
-                    _ => eprintln!("caller reload rejected; retaining last valid snapshot"),
-                }
-            }
+            h.process
+                .watch(
+                    process_monitor::ConfigFile::Callers,
+                    path,
+                    loaded,
+                    move |p| {
+                        let old = reload.callers.as_ref().unwrap().load_full();
+                        Ok(transport::ingress::Registry::load(p, Some(&old))?)
+                    },
+                    |r| app.callers.as_ref().unwrap().store(Arc::new(r)),
+                )
+                .await;
         });
     }
     if let Some(cluster) = &app.history {
@@ -771,6 +772,11 @@ async fn run(workers: usize, arg: Option<&str>, extra_args: bool) -> Result<(), 
         );
     }
     let expected_tls_listeners = tls_listeners.len();
+    let tls_port = tls_listeners
+        .first()
+        .map(|s| s.local_addr())
+        .transpose()?
+        .map(|addr| addr.port());
     if let Some((tls, (limits, timeouts))) = tls.zip(tls_policy) {
         let router = guarded(transport::public_router(
             app.clone(),
@@ -798,6 +804,7 @@ async fn run(workers: usize, arg: Option<&str>, extra_args: bool) -> Result<(), 
                     config,
                     health.clone(),
                     expected_tls_listeners,
+                    tls_port,
                     shutdown.subscribe(),
                 )
                 .into_make_service_with_connect_info::<transport::listener::Peer>(),
@@ -905,6 +912,6 @@ fn format_binds(addresses: &[SocketAddr]) -> String {
         .join(",")
 }
 
-async fn file_stamp(path: &Path) -> Option<std::time::SystemTime> {
-    tokio::fs::metadata(path).await.ok()?.modified().ok()
+async fn file_stamp(path: &Path) -> Option<process_monitor::FileStamp> {
+    tokio::fs::metadata(path).await.ok().map(Into::into)
 }

@@ -7,7 +7,6 @@ use der::{
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 use sha2::{Digest, Sha256};
 use std::{
-    io,
     path::Path,
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
@@ -78,23 +77,52 @@ impl Leaf {
         self.before <= now.saturating_add(300) && now < self.after
     }
 }
+#[derive(Debug, thiserror::Error)]
+pub enum CertError {
+    #[error("cannot read TLS certificate file")]
+    CertRead,
+    #[error("cannot read TLS key file")]
+    KeyRead,
+    #[error("cannot decode certificate leaf")]
+    Leaf,
+    #[error("TLS leaf expired or not yet valid")]
+    Dates,
+    #[error("invalid TLS certificate/key pair")]
+    Pair,
+    #[error("TLS files changed during load")]
+    Changed,
+}
 pub async fn load_files(
     cert: &Path,
     key: &Path,
     verify_dates: bool,
-) -> Result<(RustlsConfig, Option<Leaf>), super::Error> {
-    let pem = tokio::fs::read(cert).await?;
-    let key = tokio::fs::read(key).await?;
+) -> Result<(RustlsConfig, Option<Leaf>), CertError> {
+    let stamp = if verify_dates {
+        Some((super::file_stamp(cert).await, super::file_stamp(key).await))
+    } else {
+        None
+    };
+    let pem = tokio::fs::read(cert)
+        .await
+        .map_err(|_| CertError::CertRead)?;
+    let key_bytes = tokio::fs::read(key).await.map_err(|_| CertError::KeyRead)?;
     let leaf = if verify_dates {
-        let v = Leaf::parse(&pem)?;
+        let v = Leaf::parse(&pem).map_err(|_| CertError::Leaf)?;
         if !v.usable(now()) {
-            return Err(io::Error::other("TLS leaf is expired or not yet valid").into());
+            return Err(CertError::Dates);
         }
         Some(v)
     } else {
         None
     };
-    let config = RustlsConfig::from_pem(pem, key).await?;
+    let config = RustlsConfig::from_pem(pem, key_bytes)
+        .await
+        .map_err(|_| CertError::Pair)?;
+    if let Some(s) = stamp
+        && s != (super::file_stamp(cert).await, super::file_stamp(key).await)
+    {
+        return Err(CertError::Changed);
+    }
     let mut inner = (*config.get_inner()).clone();
     inner.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok((RustlsConfig::from_config(Arc::new(inner)), leaf))
@@ -104,44 +132,61 @@ struct CertState {
     leaf: Option<Leaf>,
     loads: u64,
     errors: u64,
-    pending: bool,
+    last_error: Option<String>,
 }
-#[derive(Default)]
 pub struct Health {
+    pub process: super::process_monitor::Process,
     cert: Mutex<CertState>,
     pub listening: ListenerCount,
 }
 impl Health {
+    pub fn new(process: super::process_monitor::Process) -> Self {
+        Self {
+            process,
+            cert: Mutex::default(),
+            listening: ListenerCount::default(),
+        }
+    }
     pub fn install(&self, leaf: Leaf, swap: impl FnOnce()) {
         let mut c = self.cert.lock().unwrap();
         swap();
         c.leaf = Some(leaf);
         c.loads += 1;
-        c.pending = false;
+        c.last_error = None;
     }
-    pub fn reject(&self) {
+    pub fn reject(&self, error: &CertError) {
         let mut c = self.cert.lock().unwrap();
         c.errors += 1;
-        c.pending = true;
+        c.last_error = Some(error.to_string());
     }
-    pub fn snapshot(&self, app: &App, expected: usize, closing: bool) -> serde_json::Value {
+    pub fn snapshot(
+        &self,
+        app: &App,
+        expected: usize,
+        port: Option<u16>,
+        closing: bool,
+    ) -> serde_json::Value {
         let c = self.cert.lock().unwrap();
         let leaf = c.leaf.as_ref();
-        let cert_ok = leaf.is_some_and(|l| l.usable(now()));
+        let observed_at = now();
+        let cert_ok = leaf.is_some_and(|l| l.usable(observed_at));
         let listening = self.listening.all_up(expected);
-        let callers = app.callers.as_ref().map(|r| r.load().caller_count());
-        let rules_ok = !app.rules.load().model_routes.is_empty();
+        let mut h = self.process.health_fields(app);
         let mut why = vec![];
-        if callers.is_none_or(|n| n == 0) {
+        if h["callers_ok"] != true {
             why.push("callers_unavailable")
         }
-        if !rules_ok {
+        if h["rules_ok"] != true || h["routes"].as_object().is_none_or(|r| r.is_empty()) {
             why.push("rules_unavailable")
         }
         if leaf.is_none() {
             why.push("tls_cert_unavailable")
         } else if !cert_ok {
-            why.push("tls_cert_expired_or_not_yet_valid")
+            why.push(if leaf.is_some_and(|l| observed_at >= l.after) {
+                "tls_cert_expired"
+            } else {
+                "tls_cert_not_yet_valid"
+            })
         }
         if !listening {
             why.push("tls_not_listening")
@@ -149,6 +194,9 @@ impl Health {
         if closing {
             why.push("stopping")
         }
-        serde_json::json!({"ok":why.is_empty(),"why":why,"callers_ok":callers.is_some_and(|n|n>0),"callers_n":callers,"rules_ok":rules_ok,"tls":{"cert_ok":cert_ok,"not_after":leaf.map(|l|l.after),"sha256":leaf.map(|l|&l.fingerprint),"listening":listening,"reload_pending":c.pending,"loads":c.loads,"reload_errors":c.errors}})
+        h["ok"] = serde_json::json!(why.is_empty());
+        h["why"] = serde_json::json!(why);
+        h["tls"] = serde_json::json!({"port":port,"cert_ok":cert_ok,"not_after":leaf.map(|l|l.after),"sha256":leaf.map(|l|&l.fingerprint),"listening":listening,"reload_pending":c.last_error.is_some(),"last_error":c.last_error,"loads":c.loads,"reload_errors":c.errors});
+        h
     }
 }

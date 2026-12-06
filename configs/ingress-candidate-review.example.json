@@ -4,7 +4,7 @@
     "route_source": "model_routes",
     "destination": "http://127.0.0.1:28003",
     "namespace": "fixture-k3-legacy",
-    "profile": "fixture-k3-native",
+    "profile": "kimi-k3-legacy-chat-v1",
     "version": "fixture-1",
     "endpoints": ["chat/completions"],
     "responses_history": "backend"

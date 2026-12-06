@@ -68,6 +68,17 @@ impl Binding {
             })
     }
     pub fn validate(&self, model: &str) -> Result<(), String> {
+        use crate::models::kimi_k3_chat;
+        if self.profile == kimi_k3_chat::PROFILE
+            && !(kimi_k3_chat::selected(model, self)
+                && self.endpoints == ["chat/completions"]
+                && self.media_owner() == "backend")
+        {
+            return Err(
+                "standalone K3 Chat profile requires its own native generic Chat-only binding"
+                    .into(),
+            );
+        }
         if self.max_stop_sequences == Some(0) {
             return Err("max_stop_sequences must be positive".into());
         }
@@ -188,6 +199,14 @@ impl Rules {
                 return Err("duplicate model differing only by case".into());
             }
             binding.validate(model)?;
+            if binding.profile == crate::models::kimi_k3_chat::PROFILE
+                && self.model_alias.iter().any(|(from, to)| {
+                    let to = to.as_str().unwrap_or_default();
+                    from.eq_ignore_ascii_case(model) != to.eq_ignore_ascii_case(model)
+                })
+            {
+                return Err("standalone K3 Chat binding cannot alias another model".into());
+            }
             let route = self
                 .model_routes
                 .get(model)

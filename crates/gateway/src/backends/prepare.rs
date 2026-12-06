@@ -77,6 +77,13 @@ pub async fn request(
     let mut labels = vec!["backend-contract".into()];
     let dynamo = binding.target == Target::Dynamo;
     let glm = models::glm::supports(model) && binding.profile == "official-first-v1";
+    if api == Api::Chat && models::kimi_k3_chat::selected(model, binding) {
+        models::kimi_k3_chat::apply(
+            body.as_object_mut()
+                .ok_or_else(|| ApiError::invalid("", "Expected an object."))?,
+        )?;
+        labels.push("kimi-k3-legacy-chat".into());
+    }
     if models::effort::normalize(
         body,
         model,

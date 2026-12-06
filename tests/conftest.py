@@ -1,4 +1,5 @@
 """Opt-in backends always bind loopback and use synthetic engine data."""
+import hashlib
 import json
 import importlib.util
 import io
@@ -54,9 +55,15 @@ def dynamo_http(tmp_path_factory):
 @pytest.fixture(scope="module")
 def router_http():
     source, binary = os.getenv("VLLM_ROUTER_SOURCE"), os.getenv("VLLM_ROUTER_BINARY")
-    if not source or not binary:
+    if not source and not binary:
         pytest.skip("set VLLM_ROUTER_SOURCE and VLLM_ROUTER_BINARY to the pinned Router")
+    if not source or not binary:
+        pytest.fail("set both VLLM_ROUTER_SOURCE and VLLM_ROUTER_BINARY from the same Router build")
     path = Path(source) / "tests/mooncake_dialogue_test.py"
+    pin = "621b7304a5b5454d6c2978d448b7e1c3a70bacba"
+    # Also support unpacked source archives, which have no .git metadata.
+    if hashlib.sha256(path.read_bytes()).hexdigest() != "bf8355ec918a904288bcb42cbed72e566401b46536893c9f9dd5ab8cfedb0d5d":
+        pytest.fail(f"Wrong Mooncake worker fixture: use VLLM_ROUTER_SOURCE from {pin} ({path})")
     spec = importlib.util.spec_from_file_location("router_http_fixture", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -151,6 +158,25 @@ def router_http():
         cls = module.MooncakeDialogueTest
         try:
             cls.setUpClass()
+            # The Router's package version does not distinguish incompatible builds.
+            # Probe the actual binary directly before attributing failures to Shim.
+            harness = cls()
+            for path, body in ((module.RESPONSES, {"input": "ping", "store": False, "max_output_tokens": 16}),
+                               (module.MESSAGES, {"messages": [module.user("ping")], "max_tokens": 16})):
+                start = len(cls.calls)
+                status, _ = harness.post(path, body)
+                roles = [call[0] for call in cls.calls[start:]]
+                if status != 200 or roles != ["P", "D"]:
+                    pytest.fail(f"Router contract preflight: {path} returned {status}, workers={roles}; "
+                                f"build VLLM_ROUTER_BINARY from {pin} (got {binary})")
+            start = len(cls.calls)
+            status, raw = harness.post(module.RESPONSES, {"input": "ping", "store": False, "max_output_tokens": 16,
+                "metadata": {"fixture_prefill_failure": {"status": "failed"}}})
+            roles = [call[0] for call in cls.calls[start:]]
+            if status != 503 or roles != ["P"] or json.loads(raw).get("error", {}).get("code") != "prefill_aborted":
+                pytest.fail(f"Router contract preflight: aborted prefill returned {status}, workers={roles}; "
+                            f"build VLLM_ROUTER_BINARY from {pin} (got {binary})")
+            cls.calls.clear()
             yield cls
         finally:
             cls.doClassCleanups()

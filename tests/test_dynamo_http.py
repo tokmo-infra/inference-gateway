@@ -89,7 +89,7 @@ def test_public_usage_and_backend_binding(dynamo_http, tmp_path, monkeypatch, pa
 
 
 @pytest.mark.parametrize("stream", (False, True))
-@pytest.mark.parametrize("matched", ("|HALT|", None, 2))
+@pytest.mark.parametrize("matched", ("|UNUSED|", None, 2))
 def test_messages_reports_engine_matched_stop(dynamo_http, tmp_path, monkeypatch, stream, matched):
     configure(tmp_path, monkeypatch, dynamo_http)
     (dynamo_http["root"] / "case.json").write_text(json.dumps({"stop_reason": matched}))
@@ -101,6 +101,7 @@ def test_messages_reports_engine_matched_stop(dynamo_http, tmp_path, monkeypatch
             reply = await client.post("/v1/messages", json=body)
             raw = await reply.text()
             assert reply.status == 200, raw
+            assert all("nvext" not in event for event in (events(raw) if stream else [json.loads(raw)]))
             value = next(e["delta"] for e in events(raw) if e["type"] == "message_delta") if stream else json.loads(raw)
             assert value["stop_reason"] == ("stop_sequence" if isinstance(matched, str) else "end_turn")
             assert value["stop_sequence"] == (matched if isinstance(matched, str) else None)

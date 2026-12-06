@@ -1,6 +1,7 @@
 pub mod diagnostics;
 pub mod errors;
 pub mod failure_reason;
+pub mod request_shape;
 pub mod responses;
 pub mod stream;
 pub mod tools;

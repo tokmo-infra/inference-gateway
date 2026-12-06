@@ -97,6 +97,8 @@ pub struct Context {
     upstream_status: Option<u16>,
     upstream_request_id: Option<String>,
     correlation: Value,
+    request_shape: Option<Value>,
+    upstream_request_shape: Option<Value>,
 }
 impl Context {
     pub fn new(headers: &HeaderMap) -> Self {
@@ -122,7 +124,19 @@ impl Context {
             upstream_status: None,
             upstream_request_id: None,
             correlation: Value::Object(correlation),
+            request_shape: None,
+            upstream_request_shape: None,
         }
+    }
+    pub fn received(&mut self, body: &Value, api: Api, typed_chat: bool) {
+        self.request_shape = Some(crate::protocol::request_shape::snapshot(
+            body, api, typed_chat,
+        ));
+    }
+    pub fn prepared(&mut self, body: &Value, api: Api, typed_chat: bool) {
+        self.upstream_request_shape = Some(crate::protocol::request_shape::snapshot(
+            body, api, typed_chat,
+        ));
     }
     pub fn local(&mut self, error: &ApiError) {
         self.reason = Some(summary::local(error));
@@ -152,7 +166,8 @@ impl Context {
             "model":summary::identifier(model),"stage":self.stage,"status":status,
             "http_status":self.http_status.unwrap_or(status),
             "upstream_status":self.upstream_status,"upstream_request_id":self.upstream_request_id,
-            "duration_ms":duration_ms,"error":reason,"request_body_recorded":false});
+            "duration_ms":duration_ms,"error":reason,"request_body_recorded":false,
+            "request_shape":self.request_shape,"upstream_request_shape":self.upstream_request_shape});
         if QUEUE.try_send(record).is_err() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
         }

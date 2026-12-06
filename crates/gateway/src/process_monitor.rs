@@ -206,6 +206,18 @@ impl Process {
     pub fn append_metrics(&self, out: &mut String, tls: &ListenerCount) {
         writeln!(out,"# HELP tokmo_shim_tls_connections Open public TLS connections after handshake.\n# TYPE tokmo_shim_tls_connections gauge\ntokmo_shim_tls_connections {}",tls.established()).unwrap();
 
+        let [global, per_ip] = tls.admission_rejections();
+        out.push_str("# HELP tokmo_shim_tls_connections_rejected_total TCP connections rejected by public TLS admission before handshake.\n# TYPE tokmo_shim_tls_connections_rejected_total counter\n");
+        for (reason, value) in [
+            ("pre_handshake_global", global),
+            ("pre_handshake_per_ip", per_ip),
+        ] {
+            writeln!(
+                out,
+                "tokmo_shim_tls_connections_rejected_total{{reason=\"{reason}\"}} {value}"
+            )
+            .unwrap();
+        }
         let f = self.files.lock().unwrap();
         for (name, help, val) in [
             (

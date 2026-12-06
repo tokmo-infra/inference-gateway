@@ -147,3 +147,42 @@ def test_history_channel_grants_are_explicit_and_disjoint(tmp_path):
     grant['wg_history_channels']['beta'] = ['a' * 64]
     directory = tmp_path/'reused'; directory.mkdir()
     blocked(directory, data, 'duplicate WG history credential')
+
+
+def shared_inputs():
+    data = inputs()
+    data[OPTION] = json.loads((ROOT/'configs/wg-history-shared-source-review.example.json').read_text())
+    return data, data[OPTION]['wg_history_shared_channels']['example-channel-a']
+
+
+def test_shared_history_review_output(tmp_path):
+    data, grant = shared_inputs()
+    result = run_cli(tmp_path, data)
+    assert result.returncode == 0, result.stderr
+    policy = json.loads((tmp_path/'candidate/callers.json').read_text())
+    assert policy['wg_history_shared_channels'] == {
+        'example-channel-a': {k: grant[k] for k in ('sources', 'bearer_sha256')}}
+    assert set(policy['callers']) == {'old-plain', 'existing-tls', 'example-tunnel-a', 'example-tunnel-b'}
+
+
+@pytest.mark.parametrize('fault,reason', [
+    ('one', 'two distinct'), ('three', 'two distinct'), ('unreviewed', 'two distinct'),
+    ('same', 'duplicate entry'), ('path', 'two distinct'), ('evidence', 'missing review evidence'),
+    ('held', 'duplicate WG history credential'), ('local', 'duplicate WG history credential'),
+    ('caller', 'duplicate WG history credential'), ('other', 'duplicate WG history credential'),
+])
+def test_shared_history_review_refuses_ambiguous_grants(tmp_path, fault, reason):
+    data, grant = shared_inputs()
+    sources = grant['sources']
+    rows = data[OPTION]['callers']
+    if fault == 'one': sources.pop()
+    elif fault == 'three': sources.append('192.0.2.47')
+    elif fault == 'unreviewed': sources[0] = '192.0.2.47'
+    elif fault == 'same': sources[1] = sources[0]
+    elif fault == 'evidence': del grant['evidence']
+    elif fault == 'path': rows['example-tunnel-b']['paths'] = [CHAT]
+    elif fault == 'held': data['old-callers']['callers']['unresolved']['key_sha256'] = grant['bearer_sha256']
+    elif fault == 'caller': grant['bearer_sha256'] = data['old-callers']['callers']['existing-tls']['key_sha256']
+    elif fault == 'local': rows['example-tunnel-a']['wg_history_channels'] = {'example': grant['bearer_sha256']}
+    elif fault == 'other': data[OPTION]['wg_history_shared_channels']['another-channel'] = grant
+    blocked(tmp_path, data, reason)

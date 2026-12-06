@@ -1274,20 +1274,26 @@ async fn process_inner(
                         {
                             return Err(history::missing());
                         }
-                        let partition = backends::opaque_id(
-                            &app.key,
-                            "wg-local-history/v1",
-                            &[
-                                &app.tenant,
-                                caller.as_ref().unwrap().name(),
-                                channel,
-                                &model,
-                                &binding.namespace,
-                                &binding.profile,
-                                &binding.version,
-                                binding.id.as_deref().unwrap_or(&model),
-                            ],
-                        );
+                        let mut parts = vec![app.tenant.as_str()];
+                        let purpose = match channel {
+                            ingress::HistoryChannel::Local(label) => {
+                                // Preserve the original row-local partition byte for byte.
+                                parts.extend([caller.as_ref().unwrap().name(), label.as_str()]);
+                                "wg-local-history/v1"
+                            }
+                            ingress::HistoryChannel::Shared(label) => {
+                                parts.push(label);
+                                "wg-shared-history/v1"
+                            }
+                        };
+                        parts.extend([
+                            model.as_str(),
+                            &binding.namespace,
+                            &binding.profile,
+                            &binding.version,
+                            binding.id.as_deref().unwrap_or(&model),
+                        ]);
+                        let partition = backends::opaque_id(&app.key, purpose, &parts);
                         cluster.contract_scope(&partition)
                     } else if binding.history_require_identity
                         && caller.is_none()

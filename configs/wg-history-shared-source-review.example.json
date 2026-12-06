@@ -1,0 +1,31 @@
+{
+  "callers": {
+    "example-tunnel-a": {
+      "evidence": "Synthetic peer A; replace with a reviewed exact socket source and its own ACL and limits.",
+      "plain_source_compat": true,
+      "listeners": ["plain"],
+      "src_cidrs": ["192.0.2.45/32"],
+      "paths": ["/v1/responses"],
+      "models": ["deepseek-v4.1-flash-1017", "kimi-k3.1-pro"],
+      "max_concurrency": 4,
+      "max_pending": 8
+    },
+    "example-tunnel-b": {
+      "evidence": "Synthetic peer B; independent source admission review required.",
+      "plain_source_compat": true,
+      "listeners": ["plain"],
+      "src_cidrs": ["192.0.2.46/32"],
+      "paths": ["/v1/responses"],
+      "models": ["deepseek-v4.1-flash-1017", "kimi-k3.1-pro"],
+      "max_concurrency": 4,
+      "max_pending": 8
+    }
+  },
+  "wg_history_shared_channels": {
+    "example-channel-a": {
+      "evidence": "Synthetic example only. Review exclusive bearer custody by this same channel on both peers and approve both exact addresses.",
+      "sources": ["192.0.2.45", "192.0.2.46"],
+      "bearer_sha256": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+    }
+  }
+}

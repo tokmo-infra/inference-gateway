@@ -35,7 +35,62 @@ impl Listener {
 struct File {
     #[serde(default = "default_status")]
     auth_fail_status: u16,
+    #[serde(deserialize_with = "unique_labels")]
     callers: BTreeMap<String, Policy>,
+    #[serde(default, deserialize_with = "unique_labels")]
+    wg_history_shared_channels: BTreeMap<String, SharedGrant>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SharedGrant {
+    sources: [IpAddr; 2],
+    bearer_sha256: Vec<String>,
+}
+
+// BTreeMap normally discards an earlier JSON entry with the same key. A
+// duplicated principal must not silently replace the first grant or source row.
+fn unique_labels<'de, D: serde::Deserializer<'de>, V: Deserialize<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, V>, D::Error> {
+    struct Unique<V>(std::marker::PhantomData<V>);
+    impl<'de, V: Deserialize<'de>> serde::de::Visitor<'de> for Unique<V> {
+        type Value = BTreeMap<String, V>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an object with distinct labels")
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(
+            self,
+            mut map: M,
+        ) -> Result<Self::Value, M::Error> {
+            let mut entries = BTreeMap::new();
+            while let Some((label, value)) = map.next_entry()? {
+                if entries.insert(label, value).is_some() {
+                    return Err(serde::de::Error::custom("duplicate principal label"));
+                }
+            }
+            Ok(entries)
+        }
+    }
+    d.deserialize_map(Unique(std::marker::PhantomData))
+}
+
+#[derive(Clone)]
+pub(super) enum HistoryChannel {
+    Local(String),
+    Shared(String),
+}
+
+struct HistoryGrant {
+    sources: Vec<IpAddr>,
+    identity: HistoryChannel,
+}
+
+fn valid_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 64
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 fn default_status() -> u16 {
     403
@@ -57,6 +112,7 @@ struct Policy {
     allow_keyless_src: bool,
     plain_source_compat: bool,
     legacy_binding_cache: bool,
+    #[serde(deserialize_with = "unique_labels")]
     wg_history_channels: BTreeMap<String, Vec<String>>,
     paths: Option<Vec<String>>,
     models: Option<Vec<String>>,
@@ -158,7 +214,7 @@ pub struct Registry {
     missing_status: u16,
     by_name: BTreeMap<String, Arc<Caller>>,
     by_digest: HashMap<[u8; 32], Arc<Caller>>,
-    history_keys: HashMap<[u8; 32], (Arc<Caller>, String)>,
+    history_keys: HashMap<[u8; 32], Arc<HistoryGrant>>,
     plain_sources: HashMap<IpAddr, Arc<Caller>>,
 }
 #[derive(Clone)]
@@ -167,7 +223,7 @@ pub struct VerifiedCaller {
     pub listener: Listener,
     pub auth: &'static str,
     request_scope: Option<uuid::Uuid>,
-    history_channel: Option<String>,
+    history_channel: Option<HistoryChannel>,
 }
 fn error(status: u16, code: &str, message: &str) -> ApiError {
     ApiError {
@@ -185,6 +241,26 @@ fn deny(status: u16, code: &str) -> ApiError {
     )
 }
 impl Registry {
+    fn add_history_grant(
+        &mut self,
+        hashes: &[String],
+        grant: HistoryGrant,
+    ) -> Result<(), &'static str> {
+        let (HistoryChannel::Local(label) | HistoryChannel::Shared(label)) = &grant.identity;
+        if !valid_label(label) || hashes.is_empty() {
+            return Err("invalid WG history channel");
+        }
+        let grant = Arc::new(grant);
+        for h in hashes {
+            let mut digest = [0; 32];
+            hex::decode_to_slice(h, &mut digest)
+                .map_err(|_| "invalid WG history credential hash")?;
+            if self.history_keys.insert(digest, grant.clone()).is_some() {
+                return Err("duplicate WG history credential");
+            }
+        }
+        Ok(())
+    }
     pub fn validate_wg_history(&self, enabled: bool) -> Result<(), &'static str> {
         if !enabled && !self.history_keys.is_empty() {
             return Err("WG history channels require the fresh local history domain");
@@ -237,11 +313,7 @@ impl Registry {
             plain_sources: HashMap::new(),
         };
         for (name, policy) in file.callers {
-            if (name.is_empty()
-                || name.len() > 64
-                || !name
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)))
+            if !valid_label(&name)
                 || policy.listeners().is_empty()
                 || policy.src_cidrs.is_empty()
                 || policy.src_cidrs.iter().any(|n| n.addr() != n.network())
@@ -297,27 +369,13 @@ impl Registry {
                 }
             }
             for (channel, hashes) in &caller.policy.wg_history_channels {
-                if channel.is_empty()
-                    || channel.len() > 64
-                    || !channel
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-                    || hashes.is_empty()
-                {
-                    return Err("invalid WG history channel");
-                }
-                for h in hashes {
-                    let mut digest = [0; 32];
-                    hex::decode_to_slice(h, &mut digest)
-                        .map_err(|_| "invalid WG history credential hash")?;
-                    if result
-                        .history_keys
-                        .insert(digest, (caller.clone(), channel.clone()))
-                        .is_some()
-                    {
-                        return Err("duplicate WG history credential");
-                    }
-                }
+                result.add_history_grant(
+                    hashes,
+                    HistoryGrant {
+                        sources: vec![caller.policy.src_cidrs[0].addr()],
+                        identity: HistoryChannel::Local(channel.clone()),
+                    },
+                )?;
             }
             if caller.policy.plain_source_compat {
                 result
@@ -325,6 +383,27 @@ impl Registry {
                     .insert(caller.policy.src_cidrs[0].addr(), caller.clone());
             }
             result.by_name.insert(name, caller);
+        }
+        for (channel, grant) in file.wg_history_shared_channels {
+            if grant.sources[0] == grant.sources[1]
+                || !grant.sources.iter().all(|ip| {
+                    result.plain_sources.get(ip).is_some_and(|c| {
+                        c.policy
+                            .paths
+                            .as_ref()
+                            .is_some_and(|p| p.iter().any(|s| s == "/v1/responses"))
+                    })
+                })
+            {
+                return Err("shared WG history requires two distinct reviewed Responses sources");
+            }
+            result.add_history_grant(
+                &grant.bearer_sha256,
+                HistoryGrant {
+                    sources: grant.sources.to_vec(),
+                    identity: HistoryChannel::Shared(channel),
+                },
+            )?;
         }
         if result
             .history_keys
@@ -437,13 +516,13 @@ impl Registry {
                             })
                         })
                 })
-                .filter(|_| !caller.policy.wg_history_channels.is_empty())
+                .filter(|_| !self.history_keys.is_empty())
                 .and_then(|b| {
                     self.history_keys
                         .get(&<[u8; 32]>::from(Sha256::digest(b.as_bytes())))
                 })
-                .filter(|(owner, _)| Arc::ptr_eq(owner, caller))
-                .map(|(_, id)| id.clone());
+                .filter(|grant| grant.sources.contains(&source))
+                .map(|grant| grant.identity.clone());
             return Ok(VerifiedCaller {
                 history_channel,
                 caller: caller.clone(),
@@ -487,8 +566,8 @@ impl Registry {
     }
 }
 impl VerifiedCaller {
-    pub(super) fn history_channel(&self) -> Option<&str> {
-        self.history_channel.as_deref()
+    pub(super) fn history_channel(&self) -> Option<&HistoryChannel> {
+        self.history_channel.as_ref()
     }
     pub fn name(&self) -> &str {
         &self.caller.name
@@ -601,6 +680,57 @@ mod compat_tests {
     }
     fn parse(rows: Value) -> Result<Registry, &'static str> {
         Registry::parse(&serde_json::to_vec(&json!({"callers":rows})).unwrap(), None)
+    }
+
+    #[test]
+    fn shared_grants_require_distinct_eligible_sources_and_exclusive_keys() {
+        let a = "192.0.2.5";
+        let b = "2001:db8::1";
+        let key = "ab".repeat(32);
+        let mut second = source();
+        second["src_cidrs"] = json!(["2001:db8::1/128"]);
+        let grant = json!({"sources":[a,b],"bearer_sha256":[key]});
+        let config = json!({"callers":{"a":source(),"b":second,"tls":keyed()},
+                            "wg_history_shared_channels":{"stable":grant}});
+        let load = |v: &Value| Registry::parse(&serde_json::to_vec(v).unwrap(), None);
+        assert!(load(&config).unwrap().validate_wg_history(false).is_err());
+        for peers in [
+            json!([a]),
+            json!([a, a]),
+            json!([a, b, b]),
+            json!([a, "192.0.2.9"]),
+            json!([a, "2001:db8::/64"]),
+            json!([b, "::ffff:192.0.2.5"]),
+        ] {
+            let mut bad = config.clone();
+            bad["wg_history_shared_channels"]["stable"]["sources"] = peers;
+            assert!(load(&bad).is_err());
+        }
+        for (ptr, replacement) in [
+            ("/callers/a/paths", json!(["/v1/chat/completions"])),
+            (
+                "/wg_history_shared_channels/stable/bearer_sha256",
+                json!([]),
+            ),
+            (
+                "/wg_history_shared_channels/stable/bearer_sha256",
+                keyed()["key_sha256"].clone(),
+            ),
+        ] {
+            let mut bad = config.clone();
+            *bad.pointer_mut(ptr).unwrap() = replacement;
+            assert!(load(&bad).is_err());
+        }
+        let mut bad = config.clone();
+        bad["callers"]["a"]["wg_history_channels"] = json!({"local":[key]});
+        assert!(load(&bad).is_err());
+        let mut bad = config.clone();
+        bad["wg_history_shared_channels"]["another"] = grant.clone();
+        assert!(load(&bad).is_err());
+        let duplicate = config
+            .to_string()
+            .replace("\"stable\":", &format!("\"stable\":{grant},\"stable\":"));
+        assert!(Registry::parse(duplicate.as_bytes(), None).is_err());
     }
     #[test]
     fn private_body_ceiling_does_not_expand_tls() {

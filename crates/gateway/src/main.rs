@@ -763,6 +763,12 @@ async fn run(
             && listener.local_addr()?.ip() == std::net::Ipv4Addr::LOCALHOST;
         let router = guarded(if local_probe {
             transport::with_owner_probe(router.clone())
+        } else if let Some((_, config)) = legacy_monitor.as_ref().filter(|_| candidate.is_some()) {
+            if config.on_plain_lan(listener.local_addr()?) {
+                config.plain_probe(router.clone())
+            } else {
+                router.clone()
+            }
         } else {
             router.clone()
         });
@@ -789,6 +795,16 @@ async fn run(
             app.clone(),
             transport::ingress::Listener::Tls,
         ));
+        let router = if legacy_monitor.is_some() {
+            let state = health.clone();
+            let app = app.clone();
+            let closing = shutdown.subscribe();
+            router.layer(axum::Extension(transport::TlsReadiness(Arc::new(
+                move || state.public_ready(&app, expected_tls_listeners, *closing.borrow()),
+            ))))
+        } else {
+            router
+        };
         for listener in tls_listeners {
             listeners.spawn(transport::tls::serve(
                 listener,

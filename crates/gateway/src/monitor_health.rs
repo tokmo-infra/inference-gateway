@@ -159,6 +159,20 @@ impl Health {
         c.errors += 1;
         c.last_error = Some(error.to_string());
     }
+    pub fn public_ready(&self, app: &App, expected: usize, closing: bool) -> bool {
+        !closing
+            && self.listening.all_up(expected)
+            && app.callers.is_some()
+            && !app.rules.load().model_routes.is_empty()
+            && self
+                .cert
+                .lock()
+                .unwrap()
+                .leaf
+                .as_ref()
+                .is_some_and(|l| l.usable(now()))
+    }
+
     pub fn snapshot(
         &self,
         app: &App,

@@ -1,6 +1,6 @@
 # Rust 统一入口：候选与切流
 
-候选使用独立的 tokmo-shim-ingress.service、规则、密钥、TLS 证书、账本、历史目录与失败目录。安装候选之前检查每个端口和路径不与现役进程重叠；此变更不包含生产配置。A2/62 主用，A1/61 仅在回环验证或维护交接时使用；正常流量只访问主机；云侧隧道的业务目的地址可以不同于公网 VIP，须分别核对两个监听。见 [主备候选、隔离验证和维护交接](primary-standby.md)。
+主备候选使用独立的 tokmo-shim-primary-standby.service（原通用 tokmo-shim-ingress.service 保留）、规则、密钥、TLS 证书、账本、历史目录与失败目录。安装候选之前检查每个端口和路径不与现役进程重叠；此变更不包含生产配置。A2/62 主用，A1/61 仅在回环验证或维护交接时使用；正常流量只访问主机；云侧隧道的业务目的地址可以不同于公网 VIP，须分别核对两个监听。见 [主备候选、隔离验证和维护交接](primary-standby.md)。
 
 - 新制品默认 SHIM_INGRESS_IMPLEMENTATION=rust，要求 SHIM_INGRESS_CALLERS_PATH、SHIM_TLS_CERT、SHIM_TLS_KEY 和可信模型绑定。TLS 默认 18443，管理端默认只在 127.0.0.1:18081 提供健康及指标。TLS 保留 Chat、Responses、Models 和最小健康探针；TLS 的 Messages 和 count_tokens 分别要求显式路径授权，Plain 保留已有路由。两者均校验实际 TCP 来源；不会信任客户端转发头。模型白名单使用规范名。证书和策略文件原子替换，配置有错时保持当前有效版本；准入额度的变化需要排空后重启。默认凭据错误 403。
 - 调用方文件见 configs/ingress-callers.example.json。每条 New API 渠道用独立凭据；不能用同一份凭据承诺对两个渠道隔离。生产不要使用免密，并保持 binding key 和部署标识在密钥轮换期间不变。

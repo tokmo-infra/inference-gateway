@@ -102,7 +102,7 @@ def lab(tmp_path):
         write(tmp_path/'rules', {'model_routes':routes,'backend_bindings':bindings})
         write(tmp_path/'callers', {'callers':{'source':COMPAT, 'channel':KEYED}})
         (tmp_path/'key').write_bytes(b'k'*32)
-        (tmp_path/'ledger').mkdir()
+        (tmp_path/'ledger').mkdir(mode=0o700)
         (tmp_path/'cert.cnf').write_text('[req]\nprompt=no\ndistinguished_name=dn\nx509_extensions=ext\n[dn]\nCN=localhost\n[ext]\nsubjectAltName=IP:127.0.0.1\n')
         subprocess.run(['openssl','req','-config','cert.cnf','-x509','-newkey','rsa:2048','-nodes','-days','1',
                         '-keyout','tls.key','-out','cert'],cwd=tmp_path,capture_output=True,check=True)
@@ -112,15 +112,15 @@ def lab(tmp_path):
             for s in listeners: s.bind(('127.0.0.1',0))
             plain,tls,mgmt = [s.getsockname()[1] for s in listeners]
         env = dict(SHIM_HOST='127.0.0.1',SHIM_PORT=str(plain),SHIM_TLS_PORT=str(tls),SHIM_MANAGEMENT_PORT=str(mgmt),
-                   SHIM_RUNTIME_THREADS='2',SHIM_REQUIRE_UNIFIED_INGRESS='1',SHIM_RULES_PATH='rules',
+                   SHIM_TLS_BIND='127.0.0.1',SHIM_RUNTIME_THREADS='2',SHIM_REQUIRE_UNIFIED_INGRESS='1',SHIM_RULES_PATH='rules',
                    SHIM_BINDING_KEY_FILE='key',SHIM_TLS_CERT='cert',SHIM_TLS_KEY='tls.key',SHIM_BINDING_TENANT='fixture',
                    SHIM_INGRESS_CALLERS_PATH='callers',SHIM_LEDGER_DIR='ledger',SHIM_FAILURE_LOG_ENABLE='0',
                    SHIM_HISTORY_ENABLE='1',SHIM_HISTORY_DIR='history',SHIM_HISTORY_NODE='fixture',SHIM_HISTORY_IDENTITY='bearer',
                    SHIM_HISTORY_CLUSTER_KEY_FILE='key',SHIM_MEDIA_ENABLE='1',SHIM_MEDIA_SOCKET=str(sockpath))
         @contextmanager
-        def gateway(binary, ready=True):
+        def gateway(binary, ready=True, extra_env=None):
             with (tmp_path/'log').open('w') as log:
-                proc = subprocess.Popen([binary],cwd=tmp_path,env=env,stdout=log,stderr=subprocess.STDOUT)
+                proc = subprocess.Popen([binary],cwd=tmp_path,env={**env, **(extra_env or {})},stdout=log,stderr=subprocess.STDOUT)
                 try:
                     if ready: wait(lambda: proc.poll() is None and request(mgmt,'/shim_health')[0]==200)
                     yield proc

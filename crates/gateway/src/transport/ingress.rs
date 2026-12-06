@@ -102,7 +102,7 @@ impl Policy {
     }
     fn valid_auth(&self) -> bool {
         if !self.plain_source_compat {
-            return !self.legacy_binding_cache
+            return (!self.legacy_binding_cache || self.listeners().contains(&Listener::Tls))
                 && (self.allow_keyless_src
                     || self.key_sha256.as_ref().is_some_and(|v| !v.is_empty()));
         }
@@ -203,7 +203,7 @@ impl Registry {
         let registry = Self::parse(&data, previous)?;
         if !cache_configured
             && registry
-                .plain_sources
+                .by_name
                 .values()
                 .any(|c| c.policy.legacy_binding_cache)
         {
@@ -425,7 +425,8 @@ impl VerifiedCaller {
         opaque_id(key, "ingress-channel/v1", &[deployment, self.name()])
     }
     pub(super) fn legacy_binding_cache(&self) -> bool {
-        self.ephemeral() && self.caller.policy.legacy_binding_cache
+        (self.ephemeral() || self.listener == Listener::Tls)
+            && self.caller.policy.legacy_binding_cache
     }
     pub fn ephemeral(&self) -> bool {
         self.request_scope.is_some()
@@ -582,7 +583,7 @@ mod compat_tests {
         assert!(parse(json!({"c":good,"tls":keyed()})).is_ok());
     }
     #[test]
-    fn shared_cache_is_opt_in_on_an_ephemeral_source_only() {
+    fn shared_cache_on_plain_is_restricted_to_an_ephemeral_source() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("callers");
         let mut row = source();
@@ -613,13 +614,42 @@ mod compat_tests {
             auth(&new).tenant("new", b"key")
         );
         for mut bad in [
-            keyed(),
+            {
+                let mut row = keyed();
+                row["listeners"] = json!(["plain"]);
+                row
+            },
             json!({"allow_keyless_src":true,"src_cidrs":["192.0.2.5/32"]}),
         ] {
             bad["legacy_binding_cache"] = json!(true);
             write(&bad);
             assert!(Registry::load(&path, None, true).is_err());
         }
+    }
+
+    #[test]
+    fn tls_cache_is_checked_after_authentication_and_never_enables_ordinary_plain() {
+        let mut row = keyed();
+        row["listeners"] = json!(["plain", "tls"]);
+        row["legacy_binding_cache"] = json!(true);
+        let src = json!({"allow_keyless_src":true,"listeners":["tls"],"src_cidrs":["192.0.2.8/32"],"legacy_binding_cache":true});
+        let registry = parse(json!({"channel":row,"src":src})).unwrap();
+        let mut h = HeaderMap::new();
+        h.insert("authorization", "Bearer known".parse().unwrap());
+        let ip = "192.0.2.5".parse().unwrap();
+        let other = "192.0.2.8".parse().unwrap();
+        let tls = registry.authenticate(&h, ip, Listener::Tls).unwrap();
+        let plain = registry.authenticate(&h, ip, Listener::Plain).unwrap();
+        assert!(tls.legacy_binding_cache() && !tls.ephemeral() && !plain.legacy_binding_cache());
+        assert_eq!(tls.tenant("d", b"k"), plain.tenant("d", b"k"));
+        assert!(registry.authenticate(&h, other, Listener::Tls).is_err());
+        h.clear();
+        assert!(registry.authenticate(&h, ip, Listener::Tls).is_err());
+        let src = registry.authenticate(&h, other, Listener::Tls).unwrap();
+        assert!(src.legacy_binding_cache() && !src.ephemeral());
+        assert_ne!(src.tenant("d", b"k"), tls.tenant("d", b"k"));
+        h.insert("authorization", "Bearer unknown".parse().unwrap());
+        assert!(registry.authenticate(&h, other, Listener::Tls).is_err());
     }
 
     #[test]

@@ -52,17 +52,7 @@ pub(super) fn cache_only_input(body: &mut Value, api: Api) -> Result<(), ApiErro
     Ok(())
 }
 
-pub(super) fn stateless_input(body: &mut Value) -> Result<(), ApiError> {
-    let obj = body.as_object_mut().expect("validated request object");
-    for key in [
-        "previous_response_id",
-        "conversation",
-        "previous_input_messages",
-    ] {
-        if obj.remove(key).is_some_and(|v| !v.is_null()) {
-            return Err(history::missing());
-        }
-    }
+pub(super) fn reject_backend_references(input: &Value) -> Result<(), ApiError> {
     fn reference(item: &Value) -> bool {
         item["type"] == "item_reference"
             || (!item["id"].is_null()
@@ -97,7 +87,6 @@ pub(super) fn stateless_input(body: &mut Value) -> Result<(), ApiError> {
                     })
                 }))
     }
-    let input = obj.get("input").unwrap_or(&Value::Null);
     if reference(input)
         || input.as_array().is_some_and(|items| {
             items.iter().any(|item| {
@@ -110,6 +99,22 @@ pub(super) fn stateless_input(body: &mut Value) -> Result<(), ApiError> {
     {
         return Err(history::missing());
     }
+    Ok(())
+}
+
+pub(super) fn stateless_input(body: &mut Value) -> Result<(), ApiError> {
+    let obj = body.as_object_mut().expect("validated request object");
+    for key in [
+        "previous_response_id",
+        "conversation",
+        "previous_input_messages",
+    ] {
+        if obj.remove(key).is_some_and(|v| !v.is_null()) {
+            return Err(history::missing());
+        }
+    }
+    let input = obj.get("input").unwrap_or(&Value::Null);
+    reject_backend_references(input)?;
     for key in ["store", "background"] {
         if obj.get(key).is_some_and(|v| v != false) {
             return Err(ApiError::invalid(

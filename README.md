@@ -1,4 +1,4 @@
-> 2026-12-06 K31 Responses 历史接入：A1/A2 使用最小核心补丁 `fe77e71b`，二进制 SHA256 `df32873b405e54c4c01a1a0b940725ce6259fff273a52da621f222a29c8e0cdb`。GitHub 同步源码为 `dfa6bf64`，其中统一入口开发尚未在本次生产发布中启用。生产继续保留旧 HTTP/TLS 入口、媒体 Worker、VIP 和原历史数据库。详见 `docs/response-history.md`、`sources.lock.json` 与 prod-config 待审交付记录。
+> 2026-12-06 失败原因日志：A1/A2 已逐台排空更新 Rust 核心到 `0f788e7e`，二进制 SHA256 `052dce9b07121b847f59d6ef8c090153052b6ba441086ca29d477e9ec96d5049`。失败摘要私有落盘，24 小时清理、每节点 1 GiB 上限；不保存请求正文。GitHub 主线同步为 `6b0124fe`，统一 Rust 入口仍未上线。原 HTTP/TLS、媒体 Worker、VIP、模型进程和历史存储均保留。详见 `docs/failure-reasons.md`、`sources.lock.json` 与 prod-config 待审交付。
 
 # inference-gateway · 推理网关
 

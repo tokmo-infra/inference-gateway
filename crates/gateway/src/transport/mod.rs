@@ -1250,6 +1250,22 @@ async fn process_inner(
                     .remove("previous_input_messages");
             }
         }
+        // Shim-owned history has already been authorized and expanded. A shared prefix
+        // never authorizes a native backend to resolve stored items, prompts or async jobs.
+        if legacy_cache && public_tls && api == Api::Responses {
+            plain_compat::reject_backend_references(&body["input"])?;
+            for field in ["prompt", "background"] {
+                if body
+                    .get(field)
+                    .is_some_and(|v| !v.is_null() && (field != "background" || v != false))
+                {
+                    return Err(ApiError::invalid(
+                        field,
+                        "Backend stored prompts and background jobs are not enabled.",
+                    ));
+                }
+            }
+        }
         let mut labels = backends::prepare::request_scoped(
             &mut body,
             &model,
@@ -1285,7 +1301,7 @@ async fn process_inner(
         } else {
             None
         };
-        if anonymous {
+        if anonymous || legacy_cache {
             plain_compat::finish_wire(
                 &mut body,
                 api,

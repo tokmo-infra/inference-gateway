@@ -24,6 +24,31 @@ fn number(name: &str, default: usize, min: usize, max: usize) -> Result<usize, E
     }
     Ok(value)
 }
+fn tls_seconds(name: &str, default: &str, zero_allowed: bool) -> Result<Duration, Error> {
+    let seconds = env(name, default).parse::<f64>()?;
+    if !seconds.is_finite() || !(0.0..=86400.0).contains(&seconds) {
+        return Err(format!("invalid {name}").into());
+    }
+    let duration = Duration::from_secs_f64(seconds);
+    if !zero_allowed && duration.is_zero() {
+        return Err(format!("invalid {name}").into());
+    }
+    Ok(duration)
+}
+fn tls_limits() -> Result<(transport::listener::TlsLimit, transport::tls::Timeouts), Error> {
+    let first = tls_seconds("SHIM_TLS_FIRST_REQ_S", "15", true)?;
+    Ok((
+        transport::listener::TlsLimit::new(
+            number("SHIM_TLS_MAX_CONN", 2048, 1, 1000000)?,
+            number("SHIM_TLS_MAX_CONN_PER_IP", 512, 1, 1000000)?,
+        ),
+        transport::tls::Timeouts {
+            handshake: tls_seconds("SHIM_TLS_HANDSHAKE_S", "10", false)?,
+            first_request: (!first.is_zero()).then_some(first),
+            keepalive: tls_seconds("SHIM_TLS_KEEPALIVE", "120", true)?,
+        },
+    ))
+}
 fn key(name: &str) -> Result<Vec<u8>, Error> {
     let path = std::env::var(name).map_err(|_| format!("missing {name}"))?;
     let data = std::fs::read(path)?;
@@ -231,6 +256,7 @@ async fn run(workers: usize, arg: Option<&str>, extra_args: bool) -> Result<(), 
     if unified && placement != "strict-local" {
         return Err("unified ingress requires strict-local history placement".into());
     }
+    let tls_policy = unified.then(tls_limits).transpose()?;
     if let Some((c, plan)) = candidate.as_deref().zip(plan.as_ref()) {
         if !unified {
             return Err("primary-standby requires caller policies".into());
@@ -341,14 +367,6 @@ async fn run(workers: usize, arg: Option<&str>, extra_args: bool) -> Result<(), 
         1,
         1000000,
     )?));
-    let tls_acceptor = if unified {
-        Some(transport::listener::TlsLimit::new(
-            number("SHIM_TLS_MAX_CONN", 2048, 1, 1000000)?,
-            number("SHIM_TLS_MAX_CONN_PER_IP", 512, 1, 1000000)?,
-        ))
-    } else {
-        None
-    };
     let socket_names = plan
         .as_ref()
         .map(|plan| {
@@ -607,26 +625,20 @@ async fn run(workers: usize, arg: Option<&str>, extra_args: bool) -> Result<(), 
             .into_future(),
         );
     }
-    if let Some((tls, acceptor)) = tls.zip(tls_acceptor) {
+    if let Some((tls, (limits, timeouts))) = tls.zip(tls_policy) {
         let router = guarded(transport::public_router(
             app.clone(),
             transport::ingress::Listener::Tls,
         ));
         for listener in tls_listeners {
-            let tls = tls.clone();
-            let handle = axum_server::Handle::new();
-            tls_handles.push(handle.clone());
-            let acceptor = acceptor.clone();
-            let service = router
-                .clone()
-                .into_make_service_with_connect_info::<transport::listener::Peer>();
-            listeners.spawn(async move {
-                axum_server::from_tcp_rustls(listener, tls)
-                    .map(|tls| tls.acceptor(acceptor))
-                    .handle(handle)
-                    .serve(service)
-                    .await
-            });
+            listeners.spawn(transport::tls::serve(
+                listener,
+                tls.clone(),
+                limits.clone(),
+                timeouts,
+                router.clone(),
+                shutdown.subscribe(),
+            ));
         }
     }
     if let Some(listener) = management {

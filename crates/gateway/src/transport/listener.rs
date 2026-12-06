@@ -137,38 +137,28 @@ impl TlsLimit {
             per_ip,
         }
     }
-}
-impl<S> axum_server::accept::Accept<TcpStream, S> for TlsLimit {
-    type Stream = Connection;
-    type Service = S;
-    type Future = std::future::Ready<io::Result<(Self::Stream, S)>>;
-    fn accept(&self, inner: TcpStream, service: S) -> Self::Future {
-        std::future::ready((|| {
-            let denied = || io::Error::other("TLS connection limit");
-            let permit = self
-                .slots
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| denied())?;
-            let source = inner.peer_addr()?.ip().to_canonical();
-            inner.set_nodelay(true)?;
-            let mut counts = self.counts.lock().unwrap();
-            let count = counts.entry(source).or_default();
-            if *count >= self.per_ip {
-                return Err(denied());
-            }
-            *count += 1;
-            Ok((
-                Connection {
-                    inner,
-                    _permit: permit,
-                    _source: Some(SourcePermit {
-                        source,
-                        counts: self.counts.clone(),
-                    }),
-                },
-                service,
-            ))
-        })())
+    pub(super) fn admit(&self, inner: TcpStream, address: SocketAddr) -> io::Result<Connection> {
+        let denied = || io::Error::other("TLS connection limit");
+        let permit = self
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| denied())?;
+        let source = address.ip().to_canonical();
+        inner.set_nodelay(true)?;
+        let mut counts = self.counts.lock().unwrap();
+        let count = counts.entry(source).or_default();
+        if *count >= self.per_ip {
+            return Err(denied());
+        }
+        *count += 1;
+        Ok(Connection {
+            inner,
+            _permit: permit,
+            _source: Some(SourcePermit {
+                source,
+                counts: self.counts.clone(),
+            }),
+        })
     }
 }

@@ -287,6 +287,252 @@ class PrimaryStandby(unittest.TestCase):
             if proc.poll() is None:
                 proc.kill(); proc.wait()
 
+    @contextlib.contextmanager
+    def tls_stage(self, **overrides):
+        env = dict(self.env, SHIM_INGRESS_IMPLEMENTATION='primary-standby', **overrides)
+        with (self.root/'serving.log').open('w') as log:
+            proc = subprocess.Popen([LAUNCH], env=env, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            self.wait_until(lambda: self.get(self.mgmt, '/shim_health')[0] == 200, proc)
+            yield proc
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=4)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+
+    def assert_tls_closed(self, sock):
+        sock.settimeout(3)
+        try:
+            self.assertEqual(sock.recv(1), b'')
+        except (ConnectionResetError, ssl.SSLEOFError):
+            pass
+
+    def test_tls_handshake_first_header_keepalive_and_quotas(self):
+        def tcp():
+            return socket.create_connection(('127.0.0.1', self.tls), timeout=3)
+
+        def tls():
+            return self.ctx.wrap_socket(tcp(), server_hostname='127.0.0.1')
+
+        with self.tls_stage(SHIM_TLS_HANDSHAKE_S='.25', SHIM_TLS_FIRST_REQ_S='.6',
+                            SHIM_TLS_KEEPALIVE='.35', SHIM_TLS_MAX_CONN='4',
+                            SHIM_TLS_MAX_CONN_PER_IP='1'):
+            # Pre-handshake sockets and established TLS connections both count.
+            with tcp() as stalled:
+                time.sleep(.08)
+                with tcp() as excess:
+                    self.assert_tls_closed(excess)
+                self.assert_tls_closed(stalled)
+            with tls() as partial:
+                partial.sendall(b'GET /shim_health HTTP/1.1\r\nHost: localhost\r\n')
+                # A partial header doesn't cancel the first request deadline.
+                self.assert_tls_closed(partial)
+            with tls() as silent:
+                self.assert_tls_closed(silent)
+            with contextlib.closing(self.connection(self.tls)) as c:
+                c.request('GET', '/shim_health')
+                self.assertEqual(c.getresponse().read(), b'{"ok":true}')
+                underlying = c.sock
+                c.request('GET', '/shim_health')
+                self.assertEqual(c.getresponse().read(), b'{"ok":true}')
+                self.assertIs(c.sock, underlying)
+                self.assert_tls_closed(underlying)
+            # No socket budget leak after a first request or idle timeout.
+            self.assertEqual(self.get(self.tls, '/shim_health')[0], 200)
+        with self.tls_stage(SHIM_TLS_FIRST_REQ_S='0', SHIM_TLS_KEEPALIVE='.15'):
+            with contextlib.closing(self.connection(self.tls)) as c:
+                c.connect()
+                time.sleep(.35)
+                c.request('GET', '/shim_health')
+                self.assertEqual(c.getresponse().status, 200)
+                self.assert_tls_closed(c.sock)
+
+    def test_tls_inflight_on_reused_socket_survives_idle_timeout_and_drains(self):
+        release = threading.Event()
+        cancelled = threading.Event()
+        calls = []
+
+        class Backend(BaseHTTPRequestHandler):
+            def do_POST(handler):
+                payload = json.loads(handler.rfile.read(int(handler.headers['Content-Length'])))
+                calls.append(payload['messages'][0]['content'])
+                handler.send_response(200)
+                handler.send_header('Content-Type', 'text/event-stream')
+                handler.end_headers()
+                handler.wfile.write(b'data: {"id":"local","object":"chat.completion.chunk","model":"fixture",'
+                                    b'"choices":[{"index":0,"delta":{"content":"first"},"finish_reason":null}]}\n\n')
+                handler.wfile.flush()
+                if calls[-1] == 'cancel':
+                    handler.connection.settimeout(4)
+                    if not handler.connection.recv(1):
+                        cancelled.set()
+                    return
+                if release.wait(8):
+                    handler.wfile.write(b'data: {"id":"local","object":"chat.completion.chunk","model":"fixture",'
+                                        b'"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
+                                        b'data: [DONE]\n\n')
+
+            def log_message(self, *_args):
+                pass
+
+        def send(c, marker, pause_upload=False):
+            content = json.dumps({'model': 'fixture', 'stream': True,
+                                  'messages': [{'role': 'user', 'content': marker}]}).encode()
+            if pause_upload:
+                c.putrequest('POST', '/v1/chat/completions')
+                c.putheader('Content-Type', 'application/json')
+                c.putheader('x-api-key', 'fixture')
+                c.putheader('Content-Length', str(len(content)))
+                c.endheaders()
+                time.sleep(.55)  # complete headers, but still reading the body
+                c.send(content)
+            else:
+                c.request('POST', '/v1/chat/completions', content,
+                          {'Content-Type': 'application/json', 'x-api-key': 'fixture'})
+            response = c.getresponse()
+            return response
+
+        with ThreadingHTTPServer(('127.0.0.1', 0), Backend) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            # Use the regular unified listener; the primary-standby suite also
+            # exercises the same TLS server during anchor loss and rule reload.
+            env = {k: v for k, v in self.env.items() if not k.startswith('SHIM_PRIMARY_STANDBY_')}
+            env.update(SHIM_INGRESS_IMPLEMENTATION='rust', SHIM_HOST='127.0.0.1', SHIM_PORT=str(self.http),
+                       SHIM_TLS_PORT=str(self.tls), SHIM_MANAGEMENT_PORT=str(self.mgmt),
+                       SHIM_TLS_FIRST_REQ_S='0', SHIM_TLS_KEEPALIVE='.2')
+            acl = json.loads((self.root/'callers').read_text())
+            acl['callers']['fixture'].update(max_concurrency=1, max_pending=2)
+            self.write('callers', acl)
+            self.write('rules', rules('fixture', f'http://127.0.0.1:{server.server_port}'))
+            proc = subprocess.Popen([LAUNCH], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                self.wait_until(lambda: self.get(self.mgmt, '/shim_health')[0] == 200, proc)
+                with contextlib.closing(self.connection(self.tls)) as c:
+                    response = send(c, 'cancel')
+                    self.assertEqual(response.status, 200)
+                    self.assertIn(b'first', response.readline())
+                    response.close()
+                self.assertTrue(cancelled.wait(4), 'TLS disconnect must release the upstream')
+                with contextlib.closing(self.connection(self.tls)) as c:
+                    c.request('GET', '/shim_health')
+                    self.assertEqual(c.getresponse().read(), b'{"ok":true}')
+                    underlying = c.sock
+                    response = send(c, 'drain', pause_upload=True)
+                    self.assertEqual(response.status, 200)
+                    self.assertIs(c.sock, underlying, 'request must use the original TLS connection')
+                    self.assertIn(b'first', response.readline())
+                    time.sleep(.4)  # quiet longer than the reuse limit
+                    with contextlib.closing(self.connection(self.tls)) as excess:
+                        self.assertEqual(send(excess, 'over-limit').status, 429)
+                    with socket.create_connection(('127.0.0.1', self.tls), timeout=3) as raw:
+                        with self.ctx.wrap_socket(raw, server_hostname='127.0.0.1') as partial:
+                            partial.sendall(b'GET /shim_health HTTP/1.1\r\nHost: localhost\r\n')
+                            partial.settimeout(.25)
+                            with self.assertRaises(socket.timeout):
+                                partial.recv(1)
+                            proc.terminate()
+                            self.wait_until(lambda: not self.reachable('127.0.0.1', self.tls), proc)
+                            self.assert_tls_closed(partial)
+                            self.assertIsNone(proc.poll(), 'SSE must still be draining')
+                            release.set()
+                            self.assertIn(b'[DONE]', response.read())
+                self.assertEqual(proc.wait(timeout=5), 0)
+                self.assertEqual(calls, ['cancel', 'drain'], 'one upstream dispatch per admitted request')
+            finally:
+                release.set()
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait()
+                server.shutdown()
+                worker.join()
+
+    def test_tls_http2_alpn_and_first_request_deadline(self):
+        ctx = ssl.create_default_context(cafile=str(self.root/'cert'))
+        ctx.set_alpn_protocols(['h2'])
+
+        @contextlib.contextmanager
+        def h2():
+            with socket.create_connection(('127.0.0.1', self.tls), timeout=3) as raw:
+                with ctx.wrap_socket(raw, server_hostname='127.0.0.1') as conn:
+                    self.assertEqual(conn.selected_alpn_protocol(), 'h2')
+                    yield conn
+
+        def frame(kind, flags, stream, payload=b''):
+            return len(payload).to_bytes(3, 'big') + bytes([kind, flags]) + stream.to_bytes(4, 'big') + payload
+
+        def preface(conn):
+            conn.sendall(b'PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n' + frame(4, 0, 0))
+
+        def read_frame(reader):
+            header = reader.read(9)
+            self.assertEqual(len(header), 9)
+            size = int.from_bytes(header[:3], 'big')
+            kind, flags = header[3:5]
+            stream = int.from_bytes(header[5:], 'big')
+            payload = reader.read(size)
+            self.assertEqual(len(payload), size)
+            return kind, flags, stream, payload
+
+        def get_health(conn, reader, stream):
+            # HPACK: indexed GET and https; literal :path and :authority.
+            conn.sendall(frame(1, 5, stream, b'\x82\x87\x04\x0c/shim_health\x01\x09localhost'))
+            body = bytearray()
+            while True:
+                kind, flags, source, payload = read_frame(reader)
+                if kind == 4 and flags == 0:
+                    conn.sendall(frame(4, 1, 0))
+                if source == stream and kind == 0:
+                    body.extend(payload)
+                    if flags & 1:
+                        return bytes(body)
+
+        with self.tls_stage(SHIM_TLS_FIRST_REQ_S='.6', SHIM_TLS_KEEPALIVE='.15') as proc:
+            with h2() as conn:
+                # SETTINGS alone do not count as an application request.
+                preface(conn)
+                while conn.recv(4096):
+                    pass
+            with h2() as conn, conn.makefile('rb') as reader:
+                preface(conn)
+                self.assertEqual(get_health(conn, reader, 1), b'{"ok":true}')
+                time.sleep(.7)
+                self.assertEqual(get_health(conn, reader, 3), b'{"ok":true}')
+            # A peer that never sends the HTTP/2 preface cannot hold a drain.
+            with h2() as conn:
+                proc.terminate()
+                self.assertEqual(proc.wait(timeout=3), 0)
+                # Hyper may already have sent its server SETTINGS frame.
+                while conn.recv(4096):
+                    pass
+
+        with self.tls_stage() as proc, h2() as conn, conn.makefile('rb') as reader:
+            preface(conn)
+            self.assertEqual(get_health(conn, reader, 1), b'{"ok":true}')
+            proc.terminate()
+            # No active streams. Withhold the graceful GOAWAY PONG until the
+            # gateway reports the wait, then let graceful shutdown complete.
+            goaway = False
+            while True:
+                kind, flags, stream, payload = read_frame(reader)
+                if kind == 7:
+                    self.assertEqual(int.from_bytes(payload[:4], 'big'), 2**31 - 1)
+                    goaway = True
+                if kind == 6 and not flags & 1:
+                    self.assertEqual(stream, 0)
+                    self.assertEqual(len(payload), 8)
+                    break
+            self.assertTrue(goaway, 'initial GOAWAY must precede PING')
+            self.wait_until(lambda: 'public TLS HTTP/2 drain: still waiting' in
+                            (self.root/'serving.log').read_text(), proc)
+            self.assertIsNone(proc.poll())
+            conn.sendall(frame(6, 1, 0, payload))
+            self.assertEqual(proc.wait(timeout=3), 0)
+
     def serving_fixture(self):
         if not TEST_BINARY:
             self.skipTest('set RUST_SHIM_TEST_BINARY to the cargo test gateway executable')

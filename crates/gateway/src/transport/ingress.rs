@@ -56,6 +56,7 @@ struct Policy {
     allow_keyless_src: bool,
     plain_source_compat: bool,
     legacy_binding_cache: bool,
+    wg_history_channels: BTreeMap<String, Vec<String>>,
     paths: Option<Vec<String>>,
     models: Option<Vec<String>>,
     max_concurrency: usize,
@@ -75,6 +76,7 @@ impl Default for Policy {
             allow_keyless_src: false,
             plain_source_compat: false,
             legacy_binding_cache: false,
+            wg_history_channels: BTreeMap::new(),
             paths: None,
             models: None,
             max_concurrency: 0,
@@ -102,7 +104,8 @@ impl Policy {
     }
     fn valid_auth(&self) -> bool {
         if !self.plain_source_compat {
-            return (!self.legacy_binding_cache || self.listeners().contains(&Listener::Tls))
+            return self.wg_history_channels.is_empty()
+                && (!self.legacy_binding_cache || self.listeners().contains(&Listener::Tls))
                 && (self.allow_keyless_src
                     || self.key_sha256.as_ref().is_some_and(|v| !v.is_empty()));
         }
@@ -154,6 +157,7 @@ pub struct Registry {
     missing_status: u16,
     by_name: BTreeMap<String, Arc<Caller>>,
     by_digest: HashMap<[u8; 32], Arc<Caller>>,
+    history_keys: HashMap<[u8; 32], (Arc<Caller>, String)>,
     plain_sources: HashMap<IpAddr, Arc<Caller>>,
 }
 #[derive(Clone)]
@@ -162,6 +166,7 @@ pub struct VerifiedCaller {
     pub listener: Listener,
     pub auth: &'static str,
     request_scope: Option<uuid::Uuid>,
+    history_channel: Option<String>,
 }
 fn error(status: u16, code: &str, message: &str) -> ApiError {
     ApiError {
@@ -179,6 +184,12 @@ fn deny(status: u16, code: &str) -> ApiError {
     )
 }
 impl Registry {
+    pub fn validate_wg_history(&self, enabled: bool) -> Result<(), &'static str> {
+        if !enabled && !self.history_keys.is_empty() {
+            return Err("WG history channels require the fresh local history domain");
+        }
+        Ok(())
+    }
     pub fn caller_count(&self) -> usize {
         self.by_name.len()
     }
@@ -221,6 +232,7 @@ impl Registry {
             missing_status: file.auth_fail_status,
             by_name: BTreeMap::new(),
             by_digest: HashMap::new(),
+            history_keys: HashMap::new(),
             plain_sources: HashMap::new(),
         };
         for (name, policy) in file.callers {
@@ -278,12 +290,42 @@ impl Registry {
                     return Err("duplicate caller key hash");
                 }
             }
+            for (channel, hashes) in &caller.policy.wg_history_channels {
+                if channel.is_empty()
+                    || channel.len() > 64
+                    || !channel
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+                    || hashes.is_empty()
+                {
+                    return Err("invalid WG history channel");
+                }
+                for h in hashes {
+                    let mut digest = [0; 32];
+                    hex::decode_to_slice(h, &mut digest)
+                        .map_err(|_| "invalid WG history credential hash")?;
+                    if result
+                        .history_keys
+                        .insert(digest, (caller.clone(), channel.clone()))
+                        .is_some()
+                    {
+                        return Err("duplicate WG history credential");
+                    }
+                }
+            }
             if caller.policy.plain_source_compat {
                 result
                     .plain_sources
                     .insert(caller.policy.src_cidrs[0].addr(), caller.clone());
             }
             result.by_name.insert(name, caller);
+        }
+        if result
+            .history_keys
+            .keys()
+            .any(|k| result.by_digest.contains_key(k))
+        {
+            return Err("WG history credential cannot also be a caller key");
         }
         for (source, compat) in &result.plain_sources {
             if result.by_name.values().any(|other| {
@@ -374,7 +416,30 @@ impl Registry {
             {
                 return Err(deny(self.missing_status, "invalid_caller_key"));
             }
+            // Source admission stays ephemeral. Only an unambiguous, separately enrolled bearer
+            // can establish a history channel; it never changes the caller, media or cache scope.
+            let history_channel = bearer
+                .filter(|b| {
+                    (32..=512).contains(&b.len())
+                        && b.bytes().all(|v| v.is_ascii_graphic() && v != b',')
+                        && !headers.contains_key("x-api-key")
+                        && !headers.contains_key("x-tokmo-caller-key")
+                        && !headers.get_all("connection").iter().any(|v| {
+                            v.to_str().map_or(true, |s| {
+                                s.split(',')
+                                    .any(|s| s.trim().eq_ignore_ascii_case("authorization"))
+                            })
+                        })
+                })
+                .filter(|_| !caller.policy.wg_history_channels.is_empty())
+                .and_then(|b| {
+                    self.history_keys
+                        .get(&<[u8; 32]>::from(Sha256::digest(b.as_bytes())))
+                })
+                .filter(|(owner, _)| Arc::ptr_eq(owner, caller))
+                .map(|(_, id)| id.clone());
             return Ok(VerifiedCaller {
+                history_channel,
                 caller: caller.clone(),
                 listener,
                 auth: "plain_source_compat",
@@ -411,10 +476,14 @@ impl Registry {
             listener,
             auth,
             request_scope: None,
+            history_channel: None,
         })
     }
 }
 impl VerifiedCaller {
+    pub(super) fn history_channel(&self) -> Option<&str> {
+        self.history_channel.as_deref()
+    }
     pub fn name(&self) -> &str {
         &self.caller.name
     }

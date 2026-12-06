@@ -103,12 +103,18 @@ pub(super) fn reject_backend_references(input: &Value) -> Result<(), ApiError> {
 }
 
 pub(super) fn stateless_input(body: &mut Value) -> Result<(), ApiError> {
+    responses_input(body, false)
+}
+pub(super) fn responses_input(body: &mut Value, local_history: bool) -> Result<(), ApiError> {
     let obj = body.as_object_mut().expect("validated request object");
     for key in [
         "previous_response_id",
         "conversation",
         "previous_input_messages",
     ] {
+        if local_history && key == "previous_response_id" {
+            continue;
+        }
         if obj.remove(key).is_some_and(|v| !v.is_null()) {
             return Err(history::missing());
         }
@@ -116,6 +122,9 @@ pub(super) fn stateless_input(body: &mut Value) -> Result<(), ApiError> {
     let input = obj.get("input").unwrap_or(&Value::Null);
     reject_backend_references(input)?;
     for key in ["store", "background"] {
+        if local_history && key == "store" {
+            continue;
+        }
         if obj.get(key).is_some_and(|v| v != false) {
             return Err(ApiError::invalid(
                 key,
@@ -137,7 +146,9 @@ pub(super) fn stateless_input(body: &mut Value) -> Result<(), ApiError> {
             "Send inline input rather than a stored prompt.",
         ));
     }
-    obj.insert("store".into(), json!(false));
+    if !local_history {
+        obj.insert("store".into(), json!(false));
+    }
     Ok(())
 }
 

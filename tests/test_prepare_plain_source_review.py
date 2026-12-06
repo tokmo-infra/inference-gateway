@@ -134,3 +134,16 @@ def test_rollback_binary_rejects_generated_policy(tmp_path):
                             "SHIM_RULES_PATH": str(candidate / "rules.json"), "SHIM_BINDING_TENANT": "fixture",
                             "SHIM_BINDING_KEY_FILE": str(key), "SHIM_INGRESS_CALLERS_PATH": str(candidate / "callers.json")})
     assert result.returncode > 0 and "invalid caller policy" in result.stderr
+
+
+def test_history_channel_grants_are_explicit_and_disjoint(tmp_path):
+    data = inputs()
+    grant = data[OPTION]['callers'][TEST]
+    grant['wg_history_channels'] = {'alpha': ['a' * 64], 'beta': ['b' * 64]}
+    result = run_cli(tmp_path, data)
+    assert result.returncode == 0, result.stderr
+    policy = json.loads((tmp_path/'candidate/callers.json').read_text())
+    assert policy['callers'][TEST]['wg_history_channels'] == grant['wg_history_channels']
+    grant['wg_history_channels']['beta'] = ['a' * 64]
+    directory = tmp_path/'reused'; directory.mkdir()
+    blocked(directory, data, 'duplicate WG history credential')

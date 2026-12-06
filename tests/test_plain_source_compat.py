@@ -118,9 +118,9 @@ def lab(tmp_path):
                    SHIM_HISTORY_ENABLE='1',SHIM_HISTORY_DIR='history',SHIM_HISTORY_NODE='fixture',SHIM_HISTORY_IDENTITY='bearer',
                    SHIM_HISTORY_CLUSTER_KEY_FILE='key',SHIM_MEDIA_ENABLE='1',SHIM_MEDIA_SOCKET=str(sockpath))
         @contextmanager
-        def gateway(binary, ready=True, extra_env=None):
+        def gateway(binary, ready=True, extra_env=None, **overrides):
             with (tmp_path/'log').open('w') as log:
-                proc = subprocess.Popen([binary],cwd=tmp_path,env={**env, **(extra_env or {})},stdout=log,stderr=subprocess.STDOUT)
+                proc = subprocess.Popen([binary],cwd=tmp_path,env={**env, **(extra_env or {}), **overrides},stdout=log,stderr=subprocess.STDOUT)
                 try:
                     if ready: wait(lambda: proc.poll() is None and request(mgmt,'/shim_health')[0]==200)
                     yield proc

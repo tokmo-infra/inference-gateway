@@ -193,7 +193,7 @@ def check_acl_and_limits(row, name, rules, aliases):
     require(type(wait) in (int, float) and 0 <= wait <= 3600, f"{name}: invalid max_wait_s")
 
 
-def add_plain_sources(document, old, result, rules, aliases, sources):
+def add_plain_sources(document, old, result, rules, aliases, sources, digests):
     grants = obj(obj(document, "plain source review", {"callers"}).get("callers"), "reviewed sources")
     require(grants, "plain source review has no grants")
     reserved = {name.lower() for name in old}
@@ -208,7 +208,7 @@ def add_plain_sources(document, old, result, rules, aliases, sources):
                 occupied.append(source_network(cidr, name))
 
     allowed = {"evidence", "plain_source_compat", "listeners", "src_cidrs", "paths", "models",
-               "max_wait_s", "max_body_bytes"} | COUNTS
+               "max_wait_s", "max_body_bytes", "wg_history_channels"} | COUNTS
     for name, grant in grants.items():
         require(re.fullmatch(r"[A-Za-z0-9._-]{1,64}", name), "invalid plain source caller ID")
         require(name.lower() not in reserved, f"{name}: caller name already reserved")
@@ -231,6 +231,15 @@ def add_plain_sources(document, old, result, rules, aliases, sources):
                 f"{name}: explicit nonempty paths and model names required")
         require(row.get("max_concurrency", 0) > 0 and row.get("max_pending", 0) > 0,
                 f"{name}: explicit positive max_concurrency and max_pending required")
+        if "wg_history_channels" in row:
+            channels = obj(row["wg_history_channels"], "WG history channels")
+            require(channels and "/v1/responses" in row["paths"], "WG history requires channels and Responses access")
+            for channel, hashes in channels.items():
+                require(re.fullmatch(r"[A-Za-z0-9._-]{1,64}", channel), "invalid WG history channel")
+                for digest in strings(hashes, "WG history credential hashes"):
+                    require(re.fullmatch(r"[0-9a-fA-F]{64}", digest) and digest.lower() not in digests,
+                            "invalid or duplicate WG history credential hash")
+                    digests.add(digest.lower())
         result[name] = row
         reserved.add(name.lower())
         occupied.append(net)
@@ -289,7 +298,7 @@ def prepare_callers(old, reviews, rules, plain_source_review=None):
             sources.append((name, net, listeners, keyless))
         result[name] = row
     if plain_source_review is not None:
-        add_plain_sources(plain_source_review, entries, result, rules, aliases, sources)
+        add_plain_sources(plain_source_review, entries, result, rules, aliases, sources, digests)
     require(result, "all callers held; no usable candidate")
     return {"auth_fail_status": status, "callers": result}
 

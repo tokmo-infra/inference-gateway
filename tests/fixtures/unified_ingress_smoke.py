@@ -132,7 +132,7 @@ def suite(binary, migrate, large=False, drain=0, log_failure=False, media_worker
         rules = {"model_routes":{m:url for m in (DS,FLASH,KIMI)},"canonical_models":[DS,FLASH,KIMI],"model_alias":{"ds":DS},
                  "backend_bindings":{DS:binding("dynamo-contract","ds", session_affinity_header="X-Session-ID", measured_usage=True,responses_history="shim",history_store="shared"),
                     FLASH:binding("legacy","flash",responses_history="backend", responses_effort_in_template=True),
-                    KIMI:binding("router-contract","kimi",responses_history="stateless", router_media_disabled=True)}}
+                    KIMI:binding("router-contract","kimi",responses_history="shim", history_store="shared", history_require_identity=True, router_media_disabled=True)}}
         write(root / "rules.json", rules)
         policy = lambda n, **extra: dict(key_sha256=[hashlib.sha256(KEYS[n].encode()).hexdigest()], src_cidrs=["127.0.0.1/32"], listeners=["tls","plain"][0:2], **extra)
         callers = {"a":policy("a", deepseek_large_media=True, max_concurrency=1, max_pending=2, max_queue=1, max_wait_s=.2, force_include_usage=True),
@@ -270,6 +270,12 @@ def suite(binary, migrate, large=False, drain=0, log_failure=False, media_worker
             code,_,body = http(RESPONSES,"a",{"model":DS,"input":"continuation","previous_response_id":old_id})
             assert code == 200 and json.loads(body)["id"].startswith("resp_shim_test61_"), body
             assert "offline history" in json.dumps(upstream.calls[-1][2]["input"])
+            code,_,body = http(RESPONSES,"a",{"model":KIMI,"input":"K31 caller history"})
+            assert code == 200 and json.loads(body)["store"] is True, body
+            kimi_id = json.loads(body)["id"]
+            assert http(RESPONSES,"b",{"model":KIMI,"input":"forbidden","previous_response_id":kimi_id})[0] == 404
+            assert http(RESPONSES,"a",{"model":KIMI,"input":"continue","previous_response_id":kimi_id})[0] == 200
+            assert "K31 caller history" in json.dumps(upstream.calls[-1][2]["input"])
             code,_,body = http(RESPONSES,"a",{"model":DS,"input":"new root"})
             assert code == 200 and json.loads(body)["id"].startswith("resp_shim_test62_")
             client, response = http(CHAT,"a",chat(stream=True,metadata={"case":"queued"}),opened=True)

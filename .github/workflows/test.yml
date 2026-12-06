@@ -32,6 +32,8 @@ jobs:
       - if: matrix.python == '3.12'
         run: cargo +1.95.0 build --locked --bin tokmo-gateway
       - if: matrix.python == '3.12'
+        run: python tests/fixtures/kimi_history_smoke.py target/debug/tokmo-gateway
+      - if: matrix.python == '3.12'
         run: python tests/fixtures/unified_ingress_smoke.py target/debug/tokmo-gateway deploy/history/migrate.py --large --media-worker
       - run: python -m pytest -q ${{ matrix.tests }}
         env:

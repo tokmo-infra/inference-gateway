@@ -803,7 +803,16 @@ async fn process_inner(
                     app.history_models.contains("*")
                         || app.history_models.contains(&model.to_lowercase())
                 }) {
-                    let scope = cluster.contract_scope(&bound.scope);
+                    // Unified ingress already includes its authenticated caller
+                    // in bound.scope; legacy delegation supplies a signed proof.
+                    let scope = if binding.history_require_identity
+                        && caller.is_none()
+                        && (body["store"] != false || !body["previous_response_id"].is_null())
+                    {
+                        cluster.signed_contract_scope(&bound.scope, &parts.headers)?
+                    } else {
+                        cluster.contract_scope(&bound.scope)
+                    };
                     turn = Turn::prepare(
                         cluster.clone(),
                         &mut body,

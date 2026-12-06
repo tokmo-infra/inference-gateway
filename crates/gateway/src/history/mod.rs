@@ -324,6 +324,23 @@ impl Cluster {
     pub fn contract_scope(&self, binding_scope: &str) -> String {
         digest(&self.key, b"contract-binding/v1", binding_scope.as_bytes())
     }
+    pub fn signed_contract_scope(
+        &self,
+        binding_scope: &str,
+        headers: &http::HeaderMap,
+    ) -> Result<String> {
+        // Do not silently fall back to unverified client credentials when a
+        // deployment explicitly requires the edge's signed identity.
+        if self.identity_key.is_none() {
+            return Err(unavailable());
+        }
+        let caller_scope = self.scope(headers)?;
+        Ok(digest(
+            &self.key,
+            b"contract-caller/v1",
+            &encode(&json!([binding_scope, caller_scope])),
+        ))
+    }
     pub async fn new(
         directory: PathBuf,
         node: String,

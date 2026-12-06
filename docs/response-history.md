@@ -50,3 +50,7 @@ K31 可显式配置 `responses_history=shim`、`history_store=shared` 和
 不可用时明确失败。真实模型、媒体和逐台切换仍须单独验收。
 
 Dynamo 的真实 usage 投影、工具恢复和流终态校验先完成，再提交历史。提交失败时 JSON 返回明确错误，SSE 只发送 error，不制造 completed 或 `[DONE]`；已经生成的增量不回收。无状态请求不写库；续轮 `store=false` 可读父记录，但新 ID 不可再次续接。
+
+## Recover using a client-held transcript
+
+On a definite HTTP 404 with error.code=response_not_found and error.param=previous_response_id, a caller that retained the conversation can start a fresh root. Send the original instructions and model, omit previous_response_id, and provide the complete ordered input, including prior assistant outputs, tool calls, matching call IDs/results, and the current turn once. Set store=true to allow later continuation. Persist the new response ID only on successful completion. This is a new generation, not a transparent restoration of the old ID. Do not retry automatically on an ambiguous timeout or partial stream; do not re-execute tools to reconstruct their outputs. A caller without the transcript must stay on the authorized legacy path or start over.

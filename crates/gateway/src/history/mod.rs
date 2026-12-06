@@ -29,7 +29,7 @@ pub fn missing() -> ApiError {
     ApiError {
         status: 404,
         code: "response_not_found".into(),
-        message: "The previous response was not found or expired.".into(),
+        message: "The previous response is unavailable. To start a new conversation, omit previous_response_id and send the full conversation in input, including any tool calls and results.".into(),
         param: Some("previous_response_id".into()),
     }
 }

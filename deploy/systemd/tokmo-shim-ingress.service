@@ -9,7 +9,8 @@ Group=shim
 WorkingDirectory=/opt/shim-ingress
 Environment=SHIM_HOME=/opt/shim-ingress/current
 Environment=SHIM_INGRESS_IMPLEMENTATION=rust
-Environment=SHIM_FAILURE_LOG_DIR=/var/log/shim-ingress-private/rust
+Environment=SHIM_FAILURE_LOG_DIR=/var/log/shim-failure-requests
+Environment=SHIM_FAILURE_REASON_DIR=/var/log/shim-failure-reasons
 Environment=SHIM_LEDGER_DIR=/var/log/shim-ingress-private/usage
 EnvironmentFile=/etc/shim/ingress.env
 ExecStart=/opt/shim-ingress/current/scripts/start-shim
@@ -21,6 +22,8 @@ NoNewPrivileges=true
 PrivateTmp=true
 StateDirectory=shim-ingress-history
 StateDirectoryMode=0700
+LogsDirectory=shim-failure-requests shim-failure-reasons shim-ingress-private/usage
+LogsDirectoryMode=0700
 
 [Install]
 WantedBy=multi-user.target

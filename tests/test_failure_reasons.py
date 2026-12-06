@@ -124,7 +124,7 @@ def test_local_and_upstream_reasons_are_preserved_privately(api, persistent, tmp
                 assert 'shim_failure_reason_write_errors_total 0' in text
                 assert f'shim_failure_reason_persistent {int(persistent)}' in text
                 assert 'shim_failure_reason_writer_available 1' in text
-                assert 'shim_failure_reason_retention_seconds 86400' in text
+                assert 'shim_failure_reason_retention_seconds 604800' in text
                 assert 'shim_failure_reason_max_bytes 1073741824' in text
     asyncio.run(run())
 

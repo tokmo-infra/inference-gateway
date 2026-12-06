@@ -237,49 +237,49 @@ async fn run(workers: usize) -> Result<(), Error> {
         },
     ) == "1"
     {
-        let dir =
-            PathBuf::from(configured_dir.unwrap_or_else(|| "/var/log/shim-failures/rust".into()));
-        let node = env("SHIM_FAILURE_LOG_NODE", &env("HOSTNAME", "unconfigured"));
-        let exclusive = env("SHIM_FAILURE_LOG_EXCLUSIVE", "0") == "1";
-        let backups = number("SHIM_FAILURE_LOG_BACKUPS", 7, 0, 31)?;
-        let mib = 1024 * 1024;
-        match transport::failure_log::FailureLog::start(
-            dir,
-            node,
-            if unified {
-                192 * mib
-            } else {
-                number("SHIM_FAILURE_LOG_BODY_MIB", 32, 1, 256)? * mib
-            },
-            number(
-                "SHIM_FAILURE_LOG_MEMORY_MIB",
-                if unified { 512 } else { 128 },
-                1,
-                1024,
-            )? * mib,
-            number(
-                "SHIM_FAILURE_LOG_FILE_MIB",
-                if exclusive {
-                    8192
-                } else if unified {
-                    5120
+        let start = || -> Result<transport::failure_log::FailureLog, Error> {
+            let dir = PathBuf::from(
+                configured_dir.unwrap_or_else(|| transport::failure_log::DEFAULT_DIR.into()),
+            );
+            let node = env("SHIM_FAILURE_LOG_NODE", &env("HOSTNAME", "unconfigured"));
+            let backups = number(
+                "SHIM_FAILURE_LOG_BACKUPS",
+                transport::failure_log::DEFAULT_BACKUPS,
+                0,
+                31,
+            )?;
+            let mib = 1024 * 1024;
+            Ok(transport::failure_log::FailureLog::start(
+                dir,
+                node,
+                if unified {
+                    192 * mib
                 } else {
-                    1536
+                    number("SHIM_FAILURE_LOG_BODY_MIB", 32, 1, 256)? * mib
                 },
-                1,
-                65536,
-            )? as u64
-                * mib as u64,
-            backups,
-            exclusive,
-        ) {
+                number(
+                    "SHIM_FAILURE_LOG_MEMORY_MIB",
+                    if unified { 512 } else { 128 },
+                    1,
+                    1024,
+                )? * mib,
+                number(
+                    "SHIM_FAILURE_LOG_FILE_MIB",
+                    transport::failure_log::DEFAULT_FILE_MIB,
+                    1,
+                    65536,
+                )? as u64
+                    * mib as u64,
+                backups,
+            )?)
+        };
+        match start() {
             Ok(log) => Some(log),
-            Err(e) if unified => {
-                eprintln!("failure capture unavailable: {:?}", e.kind());
+            Err(e) => {
+                eprintln!("failure capture unavailable: {e}");
                 failure_log_unavailable = true;
                 None
             }
-            Err(e) => return Err(e.into()),
         }
     } else {
         None

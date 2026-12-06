@@ -1,5 +1,6 @@
-//! Bounded asynchronous diagnostic records with optional private 24-hour files.
+//! Bounded asynchronous diagnostic records with optional private seven-day files.
 mod files;
+pub const MAX_BYTES: u64 = 1 << 30;
 use crate::{
     error::ApiError,
     protocol::{Api, failure_reason as summary},
@@ -87,7 +88,7 @@ pub fn metrics() -> String {
         u8::from(PERSISTENT.load(Ordering::Relaxed)),
         u8::from(AVAILABLE.load(Ordering::Relaxed)),
         files::RETENTION_SECONDS,
-        files::MAX_BYTES,
+        MAX_BYTES,
     )
 }
 pub struct Context {

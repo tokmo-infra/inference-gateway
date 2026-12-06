@@ -15,6 +15,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub const ORDINARY_BODY: usize = 16 * 1024 * 1024;
 pub const LARGE_BODY: usize = 192 * 1024 * 1024;
+const PRIVATE_BODY: usize = 256 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -253,7 +254,12 @@ impl Registry {
                 .into_iter()
                 .any(|n| n > 1_000_000)
                 || !(0.0..=3600.).contains(&policy.max_wait_s)
-                || policy.max_body_bytes > LARGE_BODY
+                || policy.max_body_bytes
+                    > if policy.plain_source_compat {
+                        PRIVATE_BODY
+                    } else {
+                        LARGE_BODY
+                    }
             {
                 return Err("invalid caller policy");
             }
@@ -595,6 +601,26 @@ mod compat_tests {
     }
     fn parse(rows: Value) -> Result<Registry, &'static str> {
         Registry::parse(&serde_json::to_vec(&json!({"callers":rows})).unwrap(), None)
+    }
+    #[test]
+    fn private_body_ceiling_does_not_expand_tls() {
+        let mut private = source();
+        private["max_body_bytes"] = json!(PRIVATE_BODY);
+        let registry = parse(json!({"wg":private})).unwrap();
+        let caller = registry
+            .authenticate(
+                &HeaderMap::new(),
+                "192.0.2.5".parse().unwrap(),
+                Listener::Plain,
+            )
+            .unwrap();
+        assert_eq!(caller.body_limit(), PRIVATE_BODY);
+        assert_eq!(caller.non_media_body_limit(), PRIVATE_BODY);
+        private["max_body_bytes"] = json!(PRIVATE_BODY + 1);
+        assert!(parse(json!({"wg":private})).is_err());
+        let mut tls = keyed();
+        tls["max_body_bytes"] = json!(LARGE_BODY + 1);
+        assert!(parse(json!({"tls":tls})).is_err());
     }
     #[test]
     fn compat_requires_explicit_nonoverlapping_source_and_acl() {

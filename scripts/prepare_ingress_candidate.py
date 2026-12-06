@@ -187,7 +187,8 @@ def check_acl_and_limits(row, name, rules, aliases):
     for field in FLAGS & row.keys():
         require(type(row[field]) is bool, f"{name}: invalid {field}")
     for field in (COUNTS | {"max_body_bytes"}) & row.keys():
-        limit = 192 << 20 if field == "max_body_bytes" else 1_000_000
+        body_mib = 256 if row.get("plain_source_compat") is True else 192
+        limit = (body_mib << 20) if field == "max_body_bytes" else 1_000_000
         require(type(row[field]) is int and 0 <= row[field] <= limit, f"{name}: invalid {field}")
     wait = row.get("max_wait_s", 0)
     require(type(wait) in (int, float) and 0 <= wait <= 3600, f"{name}: invalid max_wait_s")

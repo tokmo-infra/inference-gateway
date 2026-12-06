@@ -7,6 +7,7 @@ pub mod ledger;
 pub mod listener;
 pub mod metrics;
 mod plain_compat;
+pub mod tls;
 use crate::{
     backends,
     config::{Rules, Target},

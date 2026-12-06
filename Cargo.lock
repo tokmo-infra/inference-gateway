@@ -1585,6 +1585,8 @@ dependencies = [
  "hex",
  "hmac",
  "http",
+ "hyper",
+ "hyper-util",
  "ipnet",
  "libc",
  "md-5",
@@ -1599,6 +1601,8 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-rustls",
+ "tower-service",
  "url",
  "uuid",
 ]

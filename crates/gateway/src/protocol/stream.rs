@@ -21,6 +21,45 @@ fn count(v: &Value) -> Result<u64> {
         .ok_or(ProtocolFailure("missing or invalid measured usage"))
 }
 
+/// Some Kimi Chat responses put the measured hit count directly in usage.
+/// OpenAI consumers read prompt_tokens_details; keep the native field too.
+pub fn kimi_chat_cache(value: &mut Value) {
+    let Some(usage) = value.get_mut("usage").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let Some(cached) = usage.get("cached_tokens").and_then(Value::as_u64) else {
+        return;
+    };
+    let Some(prompt) = usage.get("prompt_tokens").and_then(Value::as_u64) else {
+        return;
+    };
+    if cached > prompt
+        || [
+            usage.get("prompt_cache_hit_tokens"),
+            usage
+                .get("input_tokens_details")
+                .and_then(|v| v.get("cached_tokens")),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|v| !v.is_null() && v.as_u64() != Some(cached))
+    {
+        return;
+    }
+    let details = usage
+        .entry("prompt_tokens_details")
+        .or_insert_with(|| json!({}));
+    if details.is_null() {
+        *details = json!({});
+    }
+    if let Some(fields) = details.as_object_mut() {
+        // Even an explicit measured zero takes priority over a vendor alias.
+        if fields.get("cached_tokens").is_none_or(Value::is_null) {
+            fields.insert("cached_tokens".into(), json!(cached));
+        }
+    }
+}
+
 pub fn measured_usage(value: &Value, api: Api, deepseek: bool) -> Result<Value> {
     let mut usage = value
         .as_object()
@@ -172,6 +211,7 @@ pub struct Projector {
     pub include_usage: bool,
     pub require_measured_usage: bool,
     pub native: bool,
+    pub kimi_router_chat: bool,
     pub max_bytes: usize,
     pub response_metadata: Map<String, Value>,
     pub completed_response: Option<Value>,
@@ -196,6 +236,7 @@ impl Projector {
         Self {
             api,
             native,
+            kimi_router_chat: false,
             deepseek,
             include_usage,
             require_measured_usage: !native,
@@ -543,6 +584,9 @@ impl Projector {
         }
         match self.api {
             Api::Chat => {
+                if self.kimi_router_chat {
+                    kimi_chat_cache(&mut value);
+                }
                 let choices = value
                     .get("choices")
                     .and_then(Value::as_array)

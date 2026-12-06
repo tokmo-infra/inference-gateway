@@ -1,5 +1,6 @@
 pub mod bandwidth;
 pub mod budget;
+pub mod failure_reason;
 pub mod listener;
 pub mod metrics;
 use crate::{
@@ -188,6 +189,7 @@ pub fn error_response(error: ApiError, api: Api, id: &str) -> Response {
     response
 }
 struct Observation {
+    failure: failure_reason::Context,
     start: Instant,
     stats: Arc<metrics::Metrics>,
     id: String,
@@ -207,6 +209,15 @@ struct Observation {
 impl Drop for Observation {
     fn drop(&mut self) {
         let status = if !self.complete { 499 } else { self.status };
+        if status >= 400 {
+            self.failure.emit(
+                &self.id,
+                &self.path,
+                &self.model,
+                status,
+                self.start.elapsed().as_millis(),
+            );
+        }
         if status == 499 {
             self.stats.cancelled.fetch_add(1, Ordering::Relaxed);
         } else {
@@ -236,6 +247,7 @@ impl Drop for Observation {
     }
 }
 pub fn router(app: Arc<App>) -> Router {
+    failure_reason::initialize();
     Router::new()
         .route("/shim_health", get(health))
         .route("/metrics", get(metrics))
@@ -263,6 +275,7 @@ async fn metrics(State(app): State<Arc<App>>) -> String {
     if let Some(b) = &app.bandwidth {
         text.push_str(&format!("shim_media_budget_payload_bytes_per_second {}\nshim_media_budget_charged_bytes_total {}\nshim_media_budget_wait_seconds_total {}\n",b.payload_bytes_per_second(),b.charged_bytes.load(Ordering::Relaxed),b.wait_us.load(Ordering::Relaxed)as f64/1e6));
     }
+    text.push_str(&failure_reason::metrics());
     text
 }
 async fn models(State(app): State<Arc<App>>) -> Json<Value> {
@@ -287,11 +300,21 @@ async fn handle(
         Ok(p) => p,
         Err(_) => {
             app.metrics.rejected.fetch_add(1, Ordering::Relaxed);
+            let mut diagnostic = failure_reason::Context::new(request.headers());
+            diagnostic.local(&budget::overloaded());
+            diagnostic.emit(
+                &id,
+                request.uri().path(),
+                "-",
+                429,
+                start.elapsed().as_millis(),
+            );
             return error_response(budget::overloaded(), api, &id);
         }
     };
     app.metrics.started.fetch_add(1, Ordering::Relaxed);
     let observation = Observation {
+        failure: failure_reason::Context::new(request.headers()),
         start,
         stats: app.metrics.clone(),
         id: id.clone(),
@@ -385,14 +408,21 @@ async fn process(
 ) -> Result<Response> {
     let result = process_inner(app, request, api, &mut obs).await;
     match result {
-        Ok((response, Some(stream_state))) => Ok(stream_response(response, stream_state, obs)),
+        Ok((response, Some(stream_state))) => {
+            obs.failure.http_status = Some(response.status().as_u16());
+            Ok(stream_response(response, stream_state, obs))
+        }
         Ok((response, None)) => {
             obs.status = response.status().as_u16();
+            obs.failure.http_status = Some(obs.status);
             obs.complete = true;
             Ok(response)
         }
         Err(error) => {
             obs.status = error.status;
+            if obs.failure.reason.is_none() {
+                obs.failure.local(&error);
+            }
             obs.complete = true;
             Err(error)
         }
@@ -416,6 +446,7 @@ async fn process_inner(
     let (parts, body) = request.into_parts();
     let rules = app.rules.load_full();
     let mut reservation = app.body_budget.reservation();
+    obs.failure.stage = "request_read";
     let raw = wait(
         Some(obs.start + Duration::from_secs(900)),
         read_request(body, &mut reservation),
@@ -426,11 +457,13 @@ async fn process_inner(
         .input_bytes
         .fetch_add(raw.len() as u64, Ordering::Relaxed);
     app.metrics.observe(0, obs.start.elapsed());
+    obs.failure.stage = "json_parse";
     let mut body: Value = cpu(&app, move || {
         serde_json::from_slice(&raw)
             .map_err(|_| ApiError::invalid("", "Invalid JSON request body."))
     })
     .await?;
+    obs.failure.stage = "request_validation";
     if !body.is_object() {
         return Err(ApiError::invalid("", "Request body must be an object."));
     }
@@ -480,6 +513,7 @@ async fn process_inner(
         &obs.id,
         &parts.headers,
     )?;
+    obs.failure.stage = "request_prepare";
     let (body, labels, restore, turn, up) = wait(preparation_deadline, async {
         // Media type is known only after JSON parsing. Charge its received payload
         // before processing, then pace its outgoing body; never throttle text-only input.
@@ -590,6 +624,7 @@ async fn process_inner(
     } else {
         reqwest::Body::from(payload)
     };
+    obs.failure.stage = "upstream_send";
     let mut upstream = wait(preparation_deadline, async {
         app.client
             .post(url)
@@ -605,6 +640,8 @@ async fn process_inner(
     drop(reservation);
     app.metrics.observe(3, sent.elapsed());
     let status = upstream.status();
+    obs.failure
+        .upstream_headers(status.as_u16(), upstream.headers());
     let mut response = Response::builder().status(status);
     let headers = response.headers_mut().unwrap();
     let nominated: Vec<_> = upstream
@@ -634,6 +671,7 @@ async fn process_inner(
         headers.insert("x-shim-route", header(&up));
     }
     if !status.is_success() {
+        obs.failure.stage = "upstream_http_error";
         let raw = read_response(
             &mut upstream,
             &obs.id,
@@ -643,6 +681,7 @@ async fn process_inner(
             None,
         )
         .await?;
+        obs.failure.upstream_body(&raw, api);
         let error = errors::from_body(status.as_u16(), &raw).error;
         if status == 400 {
             let mut envelope = error.envelope(matches!(api, Api::Messages | Api::CountTokens));
@@ -696,6 +735,7 @@ async fn process_inner(
         ));
     }
     let mut reservation = app.stream_budget.reservation();
+    obs.failure.stage = "upstream_read";
     let raw = read_response(
         &mut upstream,
         &obs.id,
@@ -707,6 +747,7 @@ async fn process_inner(
     .await?;
     let dynamo = binding.target == Target::Dynamo;
     let shim_history = binding.history_owner(&model) == "shim";
+    obs.failure.stage = "response_projection";
     let mut value: Value = cpu(&app, move || {
         let mut value: Value = serde_json::from_slice(&raw).map_err(|_| ApiError::backend())?;
         if dynamo {
@@ -800,6 +841,7 @@ fn stream_response(
     mut state: StreamState,
     mut obs: Observation,
 ) -> Response {
+    obs.failure.stage = "stream";
     response
         .headers_mut()
         .insert("cache-control", HeaderValue::from_static("no-cache"));
@@ -816,7 +858,10 @@ fn stream_response(
                 let buffered=state.projector.buffered()+state.tools.as_ref().map_or(0,ToolStream::buffered)+state.history.as_ref().map_or(0,history::events::Events::buffered);
                 state.reservation.resize((buffered+chunk.len()).saturating_mul(8)+65536)?;
                 let data=if let Some(tools)=&mut state.tools{tools.feed(&chunk,final_chunk)?}else{chunk.to_vec()};
-                let data=state.projector.feed(&data,final_chunk).map_err(|_|ApiError::backend())?;
+                let data=state.projector.feed(&data,final_chunk).map_err(|error|{
+                    obs.failure.reason=Some(json!({"code":"stream_protocol_error","message":error.0}));
+                    ApiError::backend()
+                })?;
                 let data=if let Some(history)=&mut state.history{history.feed(&data)?}else{data};
                 let buffered=state.projector.buffered()+state.tools.as_ref().map_or(0,ToolStream::buffered)+state.history.as_ref().map_or(0,history::events::Events::buffered);
                 state.reservation.resize((buffered+data.len()).saturating_mul(8)+65536)?;Ok(data)
@@ -830,8 +875,10 @@ fn stream_response(
             tokio::task::yield_now().await;
         }
         if let Some(error)=failure {
+            if obs.failure.reason.is_none(){obs.failure.local(&error);}
             obs.status=error.status;let api=state.projector.api;let data=crate::protocol::stream::encode_event(if api==Api::Chat{""}else{"error"},&errors::neutral_stream_error(api));yield Ok(Bytes::from(data));
-        }else{obs.status=if state.projector.failed{502}else{200};}
+        }else{obs.status=if state.projector.failed{502}else{200};
+            if state.projector.failed{obs.failure.reason=state.projector.failure_reason.take();}}
         obs.complete=true;
         drop(obs);
     };

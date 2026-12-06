@@ -73,6 +73,27 @@ pub async fn request(
     media: &media::Adapter,
     history_expanded: bool,
 ) -> Result<Vec<String>> {
+    request_scoped(
+        body,
+        model,
+        api,
+        binding,
+        super::BindingScope::new(tenant, key),
+        media,
+        history_expanded,
+    )
+    .await
+}
+
+pub async fn request_scoped(
+    body: &mut Value,
+    model: &str,
+    api: Api,
+    binding: &Binding,
+    scope: super::BindingScope<'_>,
+    media: &media::Adapter,
+    history_expanded: bool,
+) -> Result<Vec<String>> {
     body["model"] = json!(model);
     let mut labels = vec!["backend-contract".into()];
     let dynamo = binding.target == Target::Dynamo;
@@ -223,8 +244,12 @@ pub async fn request(
         }
         media_wire(body, api, true, binding.dynamo_chat_video)?;
     }
-    let scope = opaque_id(key, "media-worker", &[tenant, &binding.namespace]);
-    let transform = media.transform(body, api, binding.media_owner(), Some(&scope[3..]));
+    let worker_scope = opaque_id(
+        scope.key,
+        "media-worker",
+        &[scope.tenant, &binding.namespace],
+    );
+    let transform = media.transform(body, api, binding.media_owner(), Some(&worker_scope[3..]));
     let rewrites = if model == "kimi-k3.1-pro" {
         tokio::time::timeout(std::time::Duration::from_secs(210), transform)
             .await
@@ -242,6 +267,7 @@ pub async fn request(
     }
     labels.extend(rewrites);
     if binding.target == Target::Router {
+        let (tenant, key) = scope.cache();
         let mut parts = vec![tenant, binding.namespace.as_str()];
         if !body["cache_salt"].is_null() {
             let salt = body["cache_salt"]

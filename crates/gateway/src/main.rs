@@ -12,6 +12,7 @@ use std::{
 };
 use tokio::sync::Semaphore;
 use tokmo_gateway::{
+    backends::LegacyBindingCache,
     config::Rules,
     history::Cluster,
     media,
@@ -241,6 +242,7 @@ struct IngressInputs {
     rules: Rules,
     tenant: String,
     binding_key: Vec<u8>,
+    legacy_cache: Option<LegacyBindingCache>,
     callers_path: Option<PathBuf>,
     callers: Option<transport::ingress::Registry>,
     placement: String,
@@ -258,10 +260,29 @@ fn ingress_inputs(
     }
     let binding_key = key("SHIM_BINDING_KEY_FILE")?;
     let callers_path = std::env::var_os("SHIM_INGRESS_CALLERS_PATH").map(PathBuf::from);
+    let legacy_cache = match (
+        std::env::var_os("SHIM_LEGACY_CACHE_BINDING_TENANT"),
+        std::env::var_os("SHIM_LEGACY_CACHE_BINDING_KEY_FILE"),
+    ) {
+        (None, None) => None,
+        (Some(tenant), Some(_)) if callers_path.is_some() => Some(LegacyBindingCache::new(
+            tenant
+                .into_string()
+                .map_err(|_| "invalid legacy cache tenant")?,
+            key("SHIM_LEGACY_CACHE_BINDING_KEY_FILE")?,
+        )?),
+        _ => return Err("legacy cache requires unified ingress, a tenant and a key file".into()),
+    };
     let (callers, callers_loaded) = callers_path
         .as_ref()
         .map(|path| {
-            process_monitor::read(path, |p| Ok(transport::ingress::Registry::load(p, None)?))
+            process_monitor::read(path, |p| {
+                Ok(transport::ingress::Registry::load(
+                    p,
+                    None,
+                    legacy_cache.is_some(),
+                )?)
+            })
         })
         .transpose()?
         .unzip();
@@ -307,6 +328,7 @@ fn ingress_inputs(
         rules,
         tenant,
         binding_key,
+        legacy_cache,
         callers_path,
         callers,
         placement,
@@ -394,6 +416,7 @@ async fn run(
         rules,
         tenant,
         binding_key,
+        legacy_cache,
         callers_path,
         callers,
         placement,
@@ -482,6 +505,7 @@ async fn run(
             .collect(),
         tenant,
         key: binding_key,
+        legacy_cache,
         body_budget: Budget::new(memory),
         stream_budget: Budget::new(stream_memory),
         slots: Arc::new(Semaphore::new(max_inflight)),
@@ -730,7 +754,11 @@ async fn run(
                     loaded,
                     move |p| {
                         let old = reload.callers.as_ref().unwrap().load_full();
-                        Ok(transport::ingress::Registry::load(p, Some(&old))?)
+                        Ok(transport::ingress::Registry::load(
+                            p,
+                            Some(&old),
+                            reload.legacy_cache.is_some(),
+                        )?)
                     },
                     |r| app.callers.as_ref().unwrap().store(Arc::new(r)),
                 )

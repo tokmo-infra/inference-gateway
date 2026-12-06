@@ -55,6 +55,7 @@ struct Policy {
     listeners: Option<Vec<Listener>>,
     allow_keyless_src: bool,
     plain_source_compat: bool,
+    legacy_binding_cache: bool,
     paths: Option<Vec<String>>,
     models: Option<Vec<String>>,
     max_concurrency: usize,
@@ -73,6 +74,7 @@ impl Default for Policy {
             listeners: None,
             allow_keyless_src: false,
             plain_source_compat: false,
+            legacy_binding_cache: false,
             paths: None,
             models: None,
             max_concurrency: 0,
@@ -100,8 +102,9 @@ impl Policy {
     }
     fn valid_auth(&self) -> bool {
         if !self.plain_source_compat {
-            return self.allow_keyless_src
-                || self.key_sha256.as_ref().is_some_and(|v| !v.is_empty());
+            return !self.legacy_binding_cache
+                && (self.allow_keyless_src
+                    || self.key_sha256.as_ref().is_some_and(|v| !v.is_empty()));
         }
         // An old binary ignores the new field. Missing keys and disabled legacy
         // keyless auth deliberately make this row invalid to its old parser.
@@ -191,9 +194,22 @@ impl Registry {
                 )
             })
     }
-    pub fn load(path: &Path, previous: Option<&Self>) -> Result<Self, &'static str> {
+    pub fn load(
+        path: &Path,
+        previous: Option<&Self>,
+        cache_configured: bool,
+    ) -> Result<Self, &'static str> {
         let data = std::fs::read(path).map_err(|_| "cannot read caller configuration")?;
-        Self::parse(&data, previous)
+        let registry = Self::parse(&data, previous)?;
+        if !cache_configured
+            && registry
+                .plain_sources
+                .values()
+                .any(|c| c.policy.legacy_binding_cache)
+        {
+            return Err("legacy_binding_cache requires explicit legacy cache tenant and key file");
+        }
+        Ok(registry)
     }
     fn parse(data: &[u8], previous: Option<&Self>) -> Result<Self, &'static str> {
         let file: File =
@@ -408,6 +424,9 @@ impl VerifiedCaller {
         }
         opaque_id(key, "ingress-channel/v1", &[deployment, self.name()])
     }
+    pub(super) fn legacy_binding_cache(&self) -> bool {
+        self.ephemeral() && self.caller.policy.legacy_binding_cache
+    }
     pub fn ephemeral(&self) -> bool {
         self.request_scope.is_some()
     }
@@ -562,6 +581,47 @@ mod compat_tests {
         }
         assert!(parse(json!({"c":good,"tls":keyed()})).is_ok());
     }
+    #[test]
+    fn shared_cache_is_opt_in_on_an_ephemeral_source_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("callers");
+        let mut row = source();
+        let write = |row: &Value| {
+            std::fs::write(
+                &path,
+                serde_json::to_vec(&json!({"callers":{"c":row}})).unwrap(),
+            )
+            .unwrap()
+        };
+        write(&row);
+        let old = Registry::load(&path, None, false).unwrap();
+        row["legacy_binding_cache"] = json!(true);
+        write(&row);
+        assert!(Registry::load(&path, None, false).is_err());
+        assert!(Registry::load(&path, Some(&old), false).is_err());
+        let new = Registry::load(&path, Some(&old), true).unwrap();
+        let ip = "192.0.2.5".parse().unwrap();
+        let auth = |registry: &Registry| {
+            registry
+                .authenticate(&HeaderMap::new(), ip, Listener::Plain)
+                .unwrap()
+        };
+        assert!(!auth(&old).legacy_binding_cache());
+        assert!(auth(&new).ephemeral() && auth(&new).legacy_binding_cache());
+        assert_ne!(
+            auth(&new).tenant("new", b"key"),
+            auth(&new).tenant("new", b"key")
+        );
+        for mut bad in [
+            keyed(),
+            json!({"allow_keyless_src":true,"src_cidrs":["192.0.2.5/32"]}),
+        ] {
+            bad["legacy_binding_cache"] = json!(true);
+            write(&bad);
+            assert!(Registry::load(&path, None, true).is_err());
+        }
+    }
+
     #[test]
     fn known_credentials_never_fall_back_and_only_compat_is_ephemeral() {
         let r=parse(json!({"c":source(),"t":keyed(),"old":{"allow_keyless_src":true,"src_cidrs":["192.0.2.6/32"]}})).unwrap();

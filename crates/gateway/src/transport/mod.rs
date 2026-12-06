@@ -57,6 +57,7 @@ pub struct App {
     pub history_models: std::collections::HashSet<String>,
     pub tenant: String,
     pub key: Vec<u8>,
+    pub legacy_cache: Option<backends::LegacyBindingCache>,
     pub body_budget: Arc<Budget>,
     pub stream_budget: Arc<Budget>,
     pub slots: Arc<Semaphore>,
@@ -1074,6 +1075,13 @@ async fn process_inner(
         });
     }
     let family = Family::resolve(&model, binding.model_family.as_deref());
+    let legacy_cache = caller
+        .as_ref()
+        .is_some_and(ingress::VerifiedCaller::legacy_binding_cache)
+        && backends::LegacyBindingCache::supports(&model, binding.target);
+    if legacy_cache {
+        plain_compat::cache_only_input(&mut body, api)?;
+    }
     if anonymous_response {
         plain_compat::stateless_input(&mut body)?;
     } else if anonymous && api == Api::Chat && body.get("store").is_some_and(|v| v != false) {
@@ -1130,8 +1138,16 @@ async fn process_inner(
         (None, Some(idle)) => Some(obs.start + idle),
         (d, _) => d,
     };
-    let mut bound = backends::bind(binding, &model, tenant, &app.key, &obs.id, &parts.headers)?;
-    if anonymous && binding.target == Target::Dynamo && binding.session_affinity_header.is_some() {
+    let mut scope = backends::BindingScope::new(tenant, &app.key);
+    if legacy_cache {
+        scope.legacy_cache = Some(app.legacy_cache.as_ref().ok_or_else(ApiError::backend)?);
+    }
+    let mut bound = backends::bind_scoped(binding, &model, scope, &obs.id, &parts.headers)?;
+    if anonymous
+        && !legacy_cache
+        && binding.target == Target::Dynamo
+        && binding.session_affinity_header.is_some()
+    {
         // A configured session route gets one request's lifetime, even if the
         // caller sent no session header. Never use the source as a session ID.
         let session = backends::opaque_id(
@@ -1234,18 +1250,17 @@ async fn process_inner(
                     .remove("previous_input_messages");
             }
         }
-        let mut labels = backends::prepare::request(
+        let mut labels = backends::prepare::request_scoped(
             &mut body,
             &model,
             api,
             binding,
-            tenant,
-            &app.key,
+            scope,
             &app.media,
             binding.history_owner(&model) == "shim",
         )
         .await?;
-        if caller.is_some() && binding.target == Target::Legacy {
+        if caller.is_some() && binding.target == Target::Legacy && !legacy_cache {
             // The operator must verify the native backend consumes this salt,
             // or disable shared prefix caching before opening this binding.
             body["cache_salt"] = json!(backends::opaque_id(
@@ -1262,7 +1277,12 @@ async fn process_inner(
             None
         };
         if anonymous {
-            plain_compat::finish_wire(&mut body, api, binding.target, tenant);
+            plain_compat::finish_wire(
+                &mut body,
+                api,
+                binding.target,
+                (!legacy_cache).then_some(tenant),
+            );
         }
         let up = rules
             .route(&model, bound.session.as_deref().unwrap_or(""), "")

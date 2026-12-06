@@ -28,4 +28,25 @@ SHIM_HISTORY_MODELS 默认是 *；灰度可临时设成逗号分隔的模型名�
 
 binding 仅支持入口已隔离的 `SHIM_BINDING_TENANT`，历史作用域再加入 namespace、profile、version、binding ID，并由集群密钥签名；不是用未经验证的客户头模拟租户。历史身份头在去往后端时剥离。变更绑定版本/命名空间不会读取旧作用域，迁移需显式处理，不能跨 owner 回退。多租户公开入口仍须先完成认证上下文接入。
 
+### Kimi 与旧入口的调用方隔离
+
+K31 可显式配置 `responses_history=shim`、`history_store=shared` 和
+`history_require_identity=true`，使用与其他模型相同的持久化历史和 peer 通信。
+这是本服务对官方无状态 Responses 的扩展，不表示官方 API 支持 ID 续轮。
+省略 `store` 或传 `true` 会保存；`store=false` 可以读取父轮但不保存当前轮。
+无父轮的 `store=false` 保持无状态，Chat / Messages 不使用 Responses 历史。
+
+`history_require_identity` 要求 signed 身份模式，验证旧 HTTP/TLS 入口签发的
+`X-Shim-History-Tenant` / `X-Shim-History-Proof`，再与绑定作用域组合。
+统一 Rust 认证入口已将认证调用方纳入绑定作用域，无需再依赖旧入口签名。
+不同调用方即使持有同一个响应 ID 也得到 404；缺失或伪造签名得到 401。
+入口继续负责认证和剥离客户伪造的内部头；私网匿名调用仍按直连来源区分，
+不能把共享 NAT 地址当成多个独立租户。该选项默认关闭，既有固定租户历史的
+作用域保持原样；不要对已经发行 ID 的绑定直接改开关。
+
+验证使用真实 Rust HTTP 入口及 HTTPS peer、合成后端：
+`python3 tests/fixtures/kimi_history_smoke.py target/debug/tokmo-gateway`。
+覆盖 JSON/SSE、双节点续轮、调用方隔离、工具结果、store=false、owner 重启及
+不可用时明确失败。真实模型、媒体和逐台切换仍须单独验收。
+
 Dynamo 的真实 usage 投影、工具恢复和流终态校验先完成，再提交历史。提交失败时 JSON 返回明确错误，SSE 只发送 error，不制造 completed 或 `[DONE]`；已经生成的增量不回收。无状态请求不写库；续轮 `store=false` 可读父记录，但新 ID 不可再次续接。

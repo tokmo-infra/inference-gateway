@@ -27,6 +27,10 @@ pub struct Binding {
     pub router_media_disabled: bool,
     pub responses_history: Option<String>,
     pub history_store: Option<String>,
+    /// Require the legacy edge's signed caller identity in addition to the binding scope.
+    /// Opt-in preserves response IDs issued by existing fixed-tenant deployments.
+    #[serde(default)]
+    pub history_require_identity: bool,
     #[serde(default)]
     pub measured_usage: bool,
     #[serde(default)]
@@ -111,6 +115,9 @@ impl Binding {
         }
         if !matches!(self.history_owner(model), "backend" | "shim" | "stateless") {
             return Err("unknown history owner".into());
+        }
+        if self.history_require_identity && self.history_owner(model) != "shim" {
+            return Err("history identity requires Shim-owned history".into());
         }
         if self.history_store.as_deref().is_some_and(|v| v != "shared") {
             return Err("Rust core requires shared persistent history".into());

@@ -1,24 +1,25 @@
 {
   "schema_version": 1,
-  "release": "prod-20261206-r3-fixed-sampling",
+  "release": "k31-responses-history-20261206",
   "component": "shim",
   "repository": "https://github.com/tokmo-infra/inference-gateway.git",
   "branch": "main",
-  "commit": "7b0a4601b0189b0af0c42cb07959ba64eeb8da6a",
-  "tree": "43d89077ccc055a36011d627c38ce4054a56ea1d",
+  "commit": "dfa6bf64fa7fd16ac9fc5abd0c87fcba396415a9",
+  "tree": "667113a23fca970bbeab697afd06d1e5c39cfa37",
   "history_preserved": true,
   "archive_only_changes": [
     "README.md",
     "sources.lock.json"
   ],
-  "production_binary_sha256": "9bbd2317c0d85e4c5d8b3078cac5655f12bd676602c5a10d348b4025dbce97b0",
+  "production_binary_sha256": "df32873b405e54c4c01a1a0b940725ce6259fff273a52da621f222a29c8e0cdb",
   "runtime_components": {
     "rust_gateway": {
-      "source_commit": "7b0a4601b0189b0af0c42cb07959ba64eeb8da6a",
-      "change_commit": "7b0a4601b0189b0af0c42cb07959ba64eeb8da6a",
-      "source_attribution": "Built from db90ce4 plus the exact fixed-sampling patch committed as 7b0a4601b0189b0af0c42cb07959ba64eeb8da6a; staged and verified on A1/A2 after routing away and five consecutive idle checks.",
-      "binary_sha256": "9bbd2317c0d85e4c5d8b3078cac5655f12bd676602c5a10d348b4025dbce97b0",
-      "build_revision": "k31-fixed-sampling-f09f03d7dca63262"
+      "source_commit": "fe77e71bd9797a851ad19288dcdcefb02802b453",
+      "source_tree": "f25afbb3b801f24f13823cc2dfdc9e1175e8fa5f",
+      "binary_sha256": "df32873b405e54c4c01a1a0b940725ce6259fff273a52da621f222a29c8e0cdb",
+      "build_revision": "fe77e71bd9797a851ad19288dcdcefb02802b453",
+      "unified_ingress_deployed": false,
+      "source_attribution": "Minimal caller-isolated K31 history patch on the existing internal Rust core; drained and upgraded one node at a time, then enabled via rules hot reload."
     },
     "python_media_worker": {
       "source_commit": "72c0214c051c3ea490eecd027c20c8b186936ddc",
@@ -27,13 +28,14 @@
     }
   },
   "verification": {
-    "local_glm_integration_tests": 7,
-    "failed": 0,
-    "a1_a2_running_binary_hashes_equal": true,
-    "deployment_performed_by_this_sync": true,
-    "fixed_sampling_python_tests": 42,
-    "rust_tests": 19,
-    "policy_conformance_cases": 20486,
-    "live_acceptance_cases": 68
+    "merged_source_rust_tests": 23,
+    "merged_source_history_http_peer_fixture": "passed",
+    "merged_source_unified_ingress_fixture": "passed",
+    "github_pr": 5,
+    "github_checks_passed": 4,
+    "isolated_real_model_history_cases": 15,
+    "post_upgrade_api_cases": 32,
+    "production_evidence": "prod-config:ops/k31-responses-history-20261206/verification.json",
+    "a1_a2_running_binary_hashes_equal": true
   }
 }

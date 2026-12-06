@@ -8,12 +8,12 @@ User=shim
 Group=shim
 WorkingDirectory=/opt/shim-ingress
 Environment=SHIM_HOME=/opt/shim-ingress/current
-Environment=SHIM_INGRESS_IMPLEMENTATION=primary-standby
+Environment=SHIM_INGRESS_IMPLEMENTATION=rust
 Environment=SHIM_FAILURE_LOG_DIR=/var/log/shim-failure-requests
 Environment=SHIM_FAILURE_REASON_DIR=/var/log/shim-failure-reasons
 Environment=SHIM_LEDGER_DIR=/var/log/shim-ingress-private/usage
 EnvironmentFile=/etc/shim/ingress.env
-ExecStart=/opt/shim-ingress/current/scripts/start-shim --primary-standby
+ExecStart=/opt/shim-ingress/current/scripts/start-shim
 Restart=on-failure
 TimeoutStopSec=infinity
 KillMode=control-group

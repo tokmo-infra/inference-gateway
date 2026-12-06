@@ -6,6 +6,7 @@ import hashlib
 from http.client import HTTPConnection, HTTPSConnection
 import json
 import os
+import re
 from pathlib import Path
 import socket
 import ssl
@@ -14,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 CHAT = "/v1/chat/completions"
@@ -104,6 +106,42 @@ def row(d, name, rid):
     return None
 
 
+def worker_environment(binary, cwd):
+    """Bind both the Worker and its -m shim_media.codec child to the same code."""
+    version = subprocess.check_output([str(binary), "--version"], text=True).strip().split()
+    if len(version) != 3 or version[0] != "tokmo-gateway":
+        raise ValueError("unrecognized gateway version")
+    if version[-1] == "development":
+        source = Path(__file__).resolve().parents[2] / "src"
+        if not all((source / "shim_media" / name).is_file() for name in ("__init__.py", "media_service.py", "codec.py")):
+            raise ValueError("development smoke needs the checkout's src/shim_media")
+    else:
+        source = binary.parent / "smoke-media-worker.zip"
+        if not source.is_file():
+            raise ValueError("missing smoke-media-worker.zip: package the Worker at the gateway revision")
+        checksum = source.with_suffix(".sha256")
+        expected = hashlib.sha256(source.read_bytes()).hexdigest() + "  " + source.name
+        if not checksum.is_file() or checksum.read_text().strip() != expected:
+            raise ValueError("missing or mismatched Worker archive checksum")
+        with zipfile.ZipFile(source) as z:
+            manifest = json.loads(z.read("release.json"))
+        if (not re.fullmatch(r"[0-9a-f]{40}", version[-1]) or manifest.get("revision") != version[-1]
+                or manifest.get("gateway_sha256") != hashlib.sha256(binary.read_bytes()).hexdigest()):
+            raise ValueError("gateway and bundled Worker do not match")
+    env = dict(PATH=os.environ["PATH"], TMPDIR=str(cwd), PYTHONPATH=str(source),
+               PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1")
+    # Probe using the very interpreter, cwd and import path used for both children.
+    probe = """import importlib.util, sys
+from pathlib import Path
+root = Path(sys.argv[1]) / 'shim_media'
+for name in ('media_service', 'codec', 'media_formats'):
+    if Path(importlib.util.find_spec('shim_media.' + name).origin) != root / (name + '.py'):
+        raise SystemExit('unexpected media module origin: ' + name)
+"""
+    subprocess.run([sys.executable, "-B", "-c", probe, str(source)], env=env, cwd=cwd, check=True)
+    return env
+
+
 def suite(binary, migrate, large=False, drain=0, log_failure=False, media_worker=False):
     with tempfile.TemporaryDirectory(prefix="shim-unified-") as tmp:
         root = Path(tmp)
@@ -183,7 +221,8 @@ def suite(binary, migrate, large=False, drain=0, log_failure=False, media_worker
             if media_worker:
                 worker_root = tempfile.TemporaryDirectory(prefix="shim-media-", dir="/tmp")
                 media_sock = Path(worker_root.name) / "m.sock"
-                worker = subprocess.Popen([sys.executable, "-B", "-m", "shim_media.media_service", "--socket", str(media_sock), "--spool", str(root / "media-spool"), "--image-workers", "1", "--video-workers", "1"], stdout=logfile, stderr=subprocess.STDOUT)
+                worker_env = worker_environment(binary, root)
+                worker = subprocess.Popen([sys.executable, "-B", "-m", "shim_media.media_service", "--socket", str(media_sock), "--spool", str(root / "media-spool"), "--image-workers", "1", "--video-workers", "1"], env=worker_env, cwd=root, stdout=logfile, stderr=subprocess.STDOUT)
                 until(media_sock.exists)
                 env.update(SHIM_MEDIA_ENABLE="1", SHIM_MEDIA_SOCKET=str(media_sock), SHIM_REQUEST_MEMORY_MIB="2048")
             proc = start("test61", root / "old")
@@ -319,16 +358,37 @@ def suite(binary, migrate, large=False, drain=0, log_failure=False, media_worker
                 with BytesIO() as png:
                     Image.new("L", (8192, 8192), 128).save(png, format="PNG", compress_level=0)
                     assert 40 * 1024**2 < png.tell() < 128 * 1024**2
+                    source_bytes = png.tell()
                     data_url = "data:image/png;base64," + base64.b64encode(png.getbuffer()).decode("ascii")
                 message = [{"role":"user","content":[{"type":"image_url","image_url":{"url":data_url}}]}]
+                # An ordinary TLS caller is rejected at admission; don't upload a
+                # large body after the server has already rejected its length.
+                # Also exercise the ordinary source cap on the actual Unix worker.
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as uds:
+                    uds.settimeout(5)
+                    uds.connect(str(media_sock))
+                    uds.sendall(("POST /image/v1/jobs HTTP/1.1\r\nHost: localhost\r\n"
+                                 "Content-Type: image/png\r\nX-Media-Profile: default\r\n"
+                                 f"X-Media-Scope: {'0' * 64}\r\nContent-Length: {40 * 1024**2 + 1}\r\n\r\n").encode())
+                    from http.client import HTTPResponse
+                    reply = HTTPResponse(uds); reply.begin()
+                    assert reply.status == 413 and json.loads(reply.read())["error"] == "media_too_large"
+                print("ordinary Worker image: 40 MiB + 1 byte declared, rejected (413 media_too_large)", flush=True)
+                count = len(upstream.calls)
+                status,_,body = http(CHAT,"b",b"",headers={"Content-Length": str(16 * 1024**2 + 1)})
+                assert status == 413 and json.loads(body)["error"]["code"] == "request_too_large" and len(upstream.calls) == count
+                print("ordinary TLS caller: 16 MiB + 1 byte declared, rejected (413 request_too_large), no upstream dispatch", flush=True)
                 for port in (tls, plain):
+                    before = len(upstream.calls)
                     status,_,body = http(CHAT,"a",chat(messages=message),port=port)
-                    assert status == 200, body
+                    assert status == 200, (status, json.loads(body)["error"]["code"])
+                    assert len(upstream.calls) == before + 1
                     wire = upstream.calls[-1][2]["messages"][0]["content"][0]["image_url"]["url"]
                     compressed = base64.b64decode(wire.split(",",1)[1], validate=True)
                     assert wire != data_url and len(compressed) <= 4 * 1024**2
                     with Image.open(BytesIO(compressed)) as img:
                         assert 0 < img.width < 8192 and 0 < img.height < 8192
+                        print(f"DeepSeek {'TLS' if port == tls else 'HTTP'}: 200; input={source_bytes} bytes 8192x8192; normalized={len(compressed)} bytes {img.width}x{img.height}; one upstream dispatch", flush=True)
             status,rid,body = http(RESPONSES,"a",{"model":DS,"input":"offline history"})
             assert status == 200, body
             old_id = json.loads(body)["id"]

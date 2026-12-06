@@ -38,6 +38,7 @@ K31 可显式配置 `responses_history=shim`、`history_store=shared` 和
 
 `history_require_identity` 要求 signed 身份模式，验证旧 HTTP/TLS 入口签发的
 `X-Shim-History-Tenant` / `X-Shim-History-Proof`，再与绑定作用域组合。
+统一 Rust 认证入口已将认证调用方纳入绑定作用域，无需再依赖旧入口签名。
 不同调用方即使持有同一个响应 ID 也得到 404；缺失或伪造签名得到 401。
 入口继续负责认证和剥离客户伪造的内部头；私网匿名调用仍按直连来源区分，
 不能把共享 NAT 地址当成多个独立租户。该选项默认关闭，既有固定租户历史的

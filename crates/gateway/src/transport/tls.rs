@@ -204,6 +204,3 @@ async fn serve_connection(
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

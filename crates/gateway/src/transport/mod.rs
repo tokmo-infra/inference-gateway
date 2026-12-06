@@ -1074,6 +1074,18 @@ async fn process_inner(
             param: None,
         });
     }
+    // Authenticate and authorize the method/path, model and binding first. A
+    // query is an upstream protocol option, never an input to route selection.
+    let path = if anonymous {
+        plain_compat::inference_target(&parts.uri)?
+    } else if caller.is_some() {
+        parts.uri.path()
+    } else {
+        parts
+            .uri
+            .path_and_query()
+            .map_or(parts.uri.path(), |v| v.as_str())
+    };
     let family = Family::resolve(&model, binding.model_family.as_deref());
     let wg_channel = caller
         .as_ref()
@@ -1395,14 +1407,6 @@ async fn process_inner(
     reservation.resize(payload.len() * 2 + 65536)?;
     app.metrics.observe(2, obs.start.elapsed());
     let sent = Instant::now();
-    let path = if caller.is_some() {
-        parts.uri.path()
-    } else {
-        parts
-            .uri
-            .path_and_query()
-            .map_or(parts.uri.path(), |v| v.as_str())
-    };
     let url = format!("{}{path}", up.trim_end_matches('/'));
     let length = payload.len();
     if let Some(tx) = &mut obs.tls_request {

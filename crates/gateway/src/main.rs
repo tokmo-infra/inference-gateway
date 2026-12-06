@@ -308,6 +308,8 @@ async fn check_standby_inputs(
     if inputs.callers.is_none() {
         return Err("primary-standby requires caller policies".into());
     }
+    #[cfg(target_os = "linux")]
+    keepalived::ports_available(plan, inputs.legacy_monitor).await?;
     monitor_health::load_files(
         Path::new(&std::env::var("SHIM_TLS_CERT")?),
         Path::new(&std::env::var("SHIM_TLS_KEY")?),

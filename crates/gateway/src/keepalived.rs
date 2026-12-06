@@ -1,4 +1,21 @@
 //! A private probe of this process. Keepalived still owns the VIP and the election.
+#[cfg(any(target_os = "linux", test))]
+mod listeners;
+#[cfg(target_os = "linux")]
+pub(crate) async fn ports_available(
+    plan: &BindPlan,
+    monitor: Option<crate::legacy_monitor::Config>,
+) -> Result<(), Error> {
+    let ports = plan
+        .http
+        .iter()
+        .chain(&plan.tls)
+        .copied()
+        .chain([plan.management])
+        .chain(monitor.map(|c| SocketAddr::V4(c.bind)))
+        .collect();
+    listeners::available(ports).await
+}
 use crate::{Candidate, Error, check_standby_inputs, primary_standby::BindPlan};
 use axum::{Router, http::StatusCode, routing::get};
 use std::{net::SocketAddr, os::unix::fs::MetadataExt, path::PathBuf, sync::Arc, time::Duration};

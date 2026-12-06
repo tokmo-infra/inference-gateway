@@ -24,10 +24,10 @@ pub struct Connection {
 pub struct Peer(pub SocketAddr);
 impl LimitedListener {
     pub fn new(inner: TcpListener, max: usize) -> Self {
-        Self {
-            inner,
-            slots: Arc::new(Semaphore::new(max)),
-        }
+        Self::shared(inner, Arc::new(Semaphore::new(max)))
+    }
+    pub fn shared(inner: TcpListener, slots: Arc<Semaphore>) -> Self {
+        Self { inner, slots }
     }
 }
 impl axum::serve::Listener for LimitedListener {

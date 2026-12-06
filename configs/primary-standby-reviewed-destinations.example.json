@@ -1,0 +1,13 @@
+{
+  "version": 2,
+  "a2_62": {
+    "public": {"http": [], "tls": ["REQUIRED_OWNER_EXCLUSIVE_PUBLIC_VIP"]},
+    "wireguard": {"http": ["REQUIRED_REVIEWED_A2_WG_DESTINATION_IP"], "tls": []},
+    "lan": {"http": [], "tls": []}
+  },
+  "a1_61": {
+    "public": {"http": [], "tls": ["REQUIRED_OWNER_EXCLUSIVE_PUBLIC_VIP"]},
+    "wireguard": {"http": ["REQUIRED_REVIEWED_A1_WG_DESTINATION_IP"], "tls": []},
+    "lan": {"http": [], "tls": []}
+  }
+}

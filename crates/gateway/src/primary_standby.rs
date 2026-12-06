@@ -1,8 +1,9 @@
 //! Candidate topology. Local checks never elect an owner or move an address.
 use serde::Deserialize;
+use socket2::{Domain, Protocol, Socket, Type};
 use std::{
-    collections::HashSet,
-    env, fs,
+    collections::{BTreeSet, HashMap, HashSet},
+    env, fs, io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
 };
@@ -14,10 +15,50 @@ struct Inventory {
     service_ip: IpAddr,
     a2_62_addresses: Vec<IpAddr>,
     a1_61_addresses: Vec<IpAddr>,
+    #[serde(default)]
+    non_identity_addresses: Vec<IpAddr>,
     direct_backend_origins: Vec<String>,
     http_port: u16,
     tls_port: u16,
     management_port: u16,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyReview {
+    wireguard: Vec<IpAddr>,
+    lan: Vec<IpAddr>,
+    public: Vec<IpAddr>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NodeReview {
+    wireguard: DestinationReview,
+    lan: DestinationReview,
+    public: DestinationReview,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DestinationReview {
+    http: Vec<IpAddr>,
+    tls: Vec<IpAddr>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MultiReview {
+    version: u8,
+    a2_62: NodeReview,
+    a1_61: NodeReview,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ReviewedDestinations {
+    Multi(MultiReview),
+    Legacy(LegacyReview),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -39,9 +80,93 @@ pub struct Candidate {
     origins: HashSet<(String, IpAddr, u16)>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct BindPlan {
+    pub http: Vec<SocketAddr>,
+    pub tls: Vec<SocketAddr>,
+    pub management: SocketAddr,
+}
+
+pub struct BoundListeners {
+    pub http: Vec<tokio::net::TcpListener>,
+    pub tls: Vec<std::net::TcpListener>,
+    pub management: tokio::net::TcpListener,
+}
+
+pub fn drain_gate(
+    router: axum::Router,
+    closing: tokio::sync::watch::Receiver<bool>,
+) -> axum::Router {
+    async fn admit(
+        axum::extract::State(closing): axum::extract::State<tokio::sync::watch::Receiver<bool>>,
+        request: axum::extract::Request,
+        next: axum::middleware::Next,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        if *closing.borrow() {
+            return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        next.run(request).await
+    }
+    router.layer(axum::middleware::from_fn_with_state(closing, admit))
+}
+
+impl BindPlan {
+    pub fn bind(&self, backlog: u32) -> Result<BoundListeners, String> {
+        let bind = |role, addr| {
+            exact_socket(addr).map_err(|e| format!("cannot bind {role} listener {addr}: {e}"))
+        };
+        // Reserve every socket first. No listen/accept loop is started after a partial bind.
+        let http = self
+            .http
+            .iter()
+            .map(|&addr| bind("HTTP", addr))
+            .collect::<Result<Vec<_>, _>>()?;
+        let tls = self
+            .tls
+            .iter()
+            .map(|&addr| bind("TLS", addr))
+            .collect::<Result<Vec<_>, _>>()?;
+        let management = bind("management", self.management)?;
+        let listen = |socket: Socket| -> io::Result<std::net::TcpListener> {
+            socket.listen(backlog as i32)?;
+            Ok(socket.into())
+        };
+        let bound = (|| -> io::Result<_> {
+            Ok(BoundListeners {
+                http: http
+                    .into_iter()
+                    .map(|s| tokio::net::TcpListener::from_std(listen(s)?))
+                    .collect::<io::Result<Vec<_>>>()?,
+                tls: tls
+                    .into_iter()
+                    .map(listen)
+                    .collect::<io::Result<Vec<_>>>()?,
+                management: tokio::net::TcpListener::from_std(listen(management)?)?,
+            })
+        })();
+        bound.map_err(|e| format!("cannot activate complete primary-standby listener set: {e}"))
+    }
+}
+
+fn exact_socket(addr: SocketAddr) -> io::Result<Socket> {
+    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    if addr.is_ipv6() {
+        socket.set_only_v6(true)?;
+    }
+    socket.set_reuse_address(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&addr.into())?;
+    Ok(socket)
+}
+
 // Literal unicast only. Excluding loopback, mapped/compatible IPv6, link-local,
 // multicast and wildcard addresses also prevents alternate spellings of local routes.
 fn unicast(ip: IpAddr) -> bool {
+    #[cfg(test)]
+    if ip.is_loopback() && env::var_os("SHIM_TEST_LOCAL_ADDRESSES").is_some() {
+        return true;
+    }
     match ip {
         IpAddr::V4(a) => {
             (1..224).contains(&a.octets()[0]) && !a.is_loopback() && !a.is_link_local()
@@ -93,10 +218,11 @@ impl Candidate {
                 .iter()
                 .chain(&inv.a1_61_addresses)
                 .chain(&inv.a2_62_addresses)
+                .chain(&inv.non_identity_addresses)
                 .any(|ip| !unicast(*ip) || !blocked.insert(*ip))
         {
             return Err(
-                "service address and both node address inventories must be distinct unicast IPs"
+                "service address, exclusive node identities and non-identity addresses must be distinct unicast IPs"
                     .into(),
             );
         }
@@ -155,14 +281,6 @@ impl Candidate {
         {
             return Err("primary-standby requires strict-local history".into());
         }
-        let absolute = |k| {
-            let v = get(k)?;
-            if Path::new(&v).is_absolute() {
-                Ok(v)
-            } else {
-                Err(format!("{k} must be an explicit absolute path"))
-            }
-        };
         for k in [
             "SHIM_RULES_PATH",
             "SHIM_INGRESS_CALLERS_PATH",
@@ -171,15 +289,15 @@ impl Candidate {
             "SHIM_BINDING_KEY_FILE",
             "SHIM_LEDGER_DIR",
         ] {
-            absolute(k)?;
+            absolute_env(k)?;
         }
         if env::var("SHIM_FAILURE_LOG_ENABLE").as_deref() != Ok("0") {
-            absolute("SHIM_FAILURE_LOG_DIR")?;
+            absolute_env("SHIM_FAILURE_LOG_DIR")?;
         }
         if env::var("SHIM_HISTORY_ENABLE").as_deref() == Ok("1") {
-            absolute("SHIM_HISTORY_DIR")?;
+            absolute_env("SHIM_HISTORY_DIR")?;
         }
-        let raw = fs::read(absolute("SHIM_PRIMARY_STANDBY_CONFIG")?)
+        let raw = fs::read(absolute_env("SHIM_PRIMARY_STANDBY_CONFIG")?)
             .map_err(|e| format!("cannot read topology: {e}"))?;
         let inv = serde_json::from_slice(&raw).map_err(|_| "invalid primary-standby topology")?;
         Self::new(
@@ -188,6 +306,134 @@ impl Candidate {
             &get("SHIM_PRIMARY_STANDBY_MODE")?,
         )
         .map(Some)
+    }
+
+    pub fn plan(&self, check: bool) -> Result<BindPlan, String> {
+        if self.is_serving() {
+            return self.reviewed_plan();
+        }
+        if check {
+            self.reviewed_plan()?;
+        }
+        let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        Ok(self.plan_from_ips([loopback], [loopback]))
+    }
+
+    fn reviewed_plan(&self) -> Result<BindPlan, String> {
+        let path = absolute_env("SHIM_PRIMARY_STANDBY_REVIEWED_DESTINATIONS_PATH")?;
+        let raw = fs::read(path).map_err(|e| format!("cannot read reviewed destinations: {e}"))?;
+        let reviewed: ReviewedDestinations = serde_json::from_slice(&raw)
+            .map_err(|e| format!("invalid reviewed destinations: {e}"))?;
+        match reviewed {
+            ReviewedDestinations::Legacy(review) => self.legacy_plan(review),
+            ReviewedDestinations::Multi(review) => {
+                if review.version != 2 {
+                    return Err("unsupported reviewed destinations version; expected 2".into());
+                }
+                let anchor = self.inventory.service_ip;
+                let roles = |r: &NodeReview| {
+                    (
+                        r.public.http.contains(&anchor),
+                        r.public.tls.contains(&anchor),
+                    )
+                };
+                if roles(&review.a2_62) != roles(&review.a1_61) {
+                    return Err("service_ip public listener roles must match on both owners".into());
+                }
+                let primary = self.node_plan(Node::A2, review.a2_62)?;
+                let standby = self.node_plan(Node::A1, review.a1_61)?;
+                Ok(match self.node {
+                    Node::A2 => primary,
+                    Node::A1 => standby,
+                })
+            }
+        }
+    }
+
+    fn legacy_plan(&self, reviewed: LegacyReview) -> Result<BindPlan, String> {
+        if reviewed.wireguard.is_empty() || reviewed.lan.is_empty() {
+            return Err(
+                "reviewed WireGuard and LAN destinations must each include at least one IP".into(),
+            );
+        }
+        let service_ip = self.inventory.service_ip;
+        for (path, addresses) in [
+            ("WireGuard", reviewed.wireguard),
+            ("LAN", reviewed.lan),
+            ("public", reviewed.public),
+        ] {
+            for ip in addresses {
+                if !unicast(ip) {
+                    return Err(format!(
+                        "reviewed {path} destination {ip} is not an allowed unicast IP"
+                    ));
+                }
+                if ip != service_ip {
+                    return Err(format!(
+                        "reviewed {path} destination {ip} is not covered by service_ip {service_ip}; both listeners bind one exact IP and address family"
+                    ));
+                }
+            }
+        }
+        Ok(self.plan_from_ips([service_ip], [service_ip]))
+    }
+
+    fn node_plan(&self, node: Node, review: NodeReview) -> Result<BindPlan, String> {
+        let (mine, _) = self.identities(node);
+        let anchor = self.inventory.service_ip;
+        let mut http = BTreeSet::new();
+        let mut tls = BTreeSet::new();
+        let public_http = review.public.http.contains(&anchor);
+        let public_tls = review.public.tls.contains(&anchor);
+        if !public_http && !public_tls {
+            return Err(format!(
+                "reviewed {node:?} public destinations must include service_ip {anchor}"
+            ));
+        }
+        for (path, destinations) in [
+            ("WireGuard", review.wireguard),
+            ("LAN", review.lan),
+            ("public", review.public),
+        ] {
+            if path == "WireGuard" && destinations.http.is_empty() && destinations.tls.is_empty() {
+                return Err(format!(
+                    "reviewed {node:?} {path} must include at least one HTTP or TLS destination"
+                ));
+            }
+            for (role, addresses, plan, anchor_reviewed) in [
+                ("HTTP", destinations.http, &mut http, public_http),
+                ("TLS", destinations.tls, &mut tls, public_tls),
+            ] {
+                let mut unique = HashSet::new();
+                for ip in addresses {
+                    if !unique.insert(ip) {
+                        return Err(format!(
+                            "duplicate reviewed {node:?} {path} {role} destination {ip}"
+                        ));
+                    }
+                    if !unicast(ip)
+                        || !(self.inventory.non_identity_addresses.contains(&ip)
+                            || (path != "WireGuard" && (ip == anchor || mine.contains(&ip))))
+                    {
+                        return Err(format!(
+                            "reviewed {node:?} {path} {role} destination {ip} is not an allowed inventory address; WireGuard addresses must not establish node identity"
+                        ));
+                    }
+                    if ip == anchor && !anchor_reviewed {
+                        return Err(format!(
+                            "reviewed {node:?} {path} {role} would bind service_ip {anchor} without public {role} review"
+                        ));
+                    }
+                    plan.insert(ip);
+                }
+            }
+        }
+        if http.is_empty() || tls.is_empty() {
+            return Err(format!(
+                "reviewed {node:?} must specify both HTTP and TLS destinations"
+            ));
+        }
+        Ok(self.plan_from_ips(http, tls))
     }
 
     pub fn rules(&self, rules: &Rules) -> Result<(), String> {
@@ -209,21 +455,25 @@ impl Candidate {
         }
         Ok(())
     }
-    pub fn binds(&self) -> (SocketAddr, SocketAddr, SocketAddr) {
-        let local = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let host = if self.mode == Mode::Stage {
-            local
-        } else {
-            self.inventory.service_ip
-        };
-        (
-            SocketAddr::new(host, self.inventory.http_port),
-            SocketAddr::new(host, self.inventory.tls_port),
-            SocketAddr::new(local, self.inventory.management_port),
-        )
+    fn plan_from_ips(
+        &self,
+        http: impl IntoIterator<Item = IpAddr>,
+        tls: impl IntoIterator<Item = IpAddr>,
+    ) -> BindPlan {
+        BindPlan {
+            http: http
+                .into_iter()
+                .map(|ip| SocketAddr::new(ip, self.inventory.http_port))
+                .collect(),
+            tls: tls
+                .into_iter()
+                .map(|ip| SocketAddr::new(ip, self.inventory.tls_port))
+                .collect(),
+            management: SocketAddr::from((Ipv4Addr::LOCALHOST, self.inventory.management_port)),
+        }
     }
-    fn verify_local(&self, addresses: &HashSet<IpAddr>) -> Result<(), String> {
-        let (mine, peer) = match self.node {
+    fn identities(&self, node: Node) -> (&[IpAddr], &[IpAddr]) {
+        match node {
             Node::A2 => (
                 &self.inventory.a2_62_addresses,
                 &self.inventory.a1_61_addresses,
@@ -232,49 +482,111 @@ impl Candidate {
                 &self.inventory.a1_61_addresses,
                 &self.inventory.a2_62_addresses,
             ),
-        };
-        if !addresses.contains(&self.inventory.service_ip)
-            || !mine.iter().any(|ip| addresses.contains(ip))
-            || peer.iter().any(|ip| addresses.contains(ip))
+        }
+    }
+    fn verify_local(&self, addresses: &LocalAddresses, plan: &BindPlan) -> Result<(), String> {
+        let (mine, peer) = self.identities(self.node);
+        if !addresses.usable(self.inventory.service_ip)
+            || !mine.iter().any(|ip| addresses.usable(*ip))
+            || peer.iter().any(|ip| addresses.0.contains_key(ip))
         {
-            return Err("refusing public bind: service address and declared node identity must be local, peer identity must not be local".into());
+            return Err("refusing public bind: exclusive service_ip anchor and declared node identity must have unique assignments on local up interfaces; peer identity must not be local".into());
+        }
+        for addr in plan.http.iter().chain(&plan.tls) {
+            if !addresses.usable(addr.ip()) {
+                return Err(format!(
+                    "refusing public bind: reviewed destination {addr} is not on a local up interface with a unique assignment"
+                ));
+            }
         }
         Ok(())
     }
-    pub fn before_bind(&self) -> Result<(), String> {
+    pub fn verify_interfaces(&self, plan: &BindPlan) -> Result<(), String> {
         let local = local_addresses()?;
-        if self.origins.iter().any(|(_, ip, _)| local.contains(ip)) {
+        if self
+            .origins
+            .iter()
+            .any(|(_, ip, _)| local.0.contains_key(ip))
+        {
             return Err("a direct backend origin is assigned to the local Shim host".into());
         }
-        if self.mode != Mode::Stage {
-            self.verify_local(&local)?;
+        if self.is_serving() {
+            self.verify_local(&local, plan)?;
         }
         Ok(())
+    }
+    pub fn is_serving(&self) -> bool {
+        self.mode != Mode::Stage
     }
 }
 
-fn local_addresses() -> Result<HashSet<IpAddr>, String> {
+fn absolute_env(key: &str) -> Result<String, String> {
+    let value = env::var(key).map_err(|_| format!("missing {key}"))?;
+    if Path::new(&value).is_absolute() {
+        Ok(value)
+    } else {
+        Err(format!("{key} must be an explicit absolute path"))
+    }
+}
+
+#[derive(Default)]
+struct LocalAddresses(HashMap<IpAddr, (usize, bool)>);
+
+impl LocalAddresses {
+    fn record(&mut self, ip: IpAddr, usable: bool) {
+        let (assignments, has_usable) = self.0.entry(ip).or_default();
+        *assignments += 1;
+        *has_usable |= usable;
+    }
+
+    fn usable(&self, ip: IpAddr) -> bool {
+        self.0.get(&ip) == Some(&(1, true))
+    }
+}
+
+#[cfg(test)]
+impl FromIterator<IpAddr> for LocalAddresses {
+    fn from_iter<T: IntoIterator<Item = IpAddr>>(iter: T) -> Self {
+        let mut addresses = Self::default();
+        for ip in iter {
+            addresses.record(ip, true);
+        }
+        addresses
+    }
+}
+
+fn local_addresses() -> Result<LocalAddresses, String> {
+    #[cfg(test)]
+    if let Some(path) = env::var_os("SHIM_TEST_LOCAL_ADDRESSES") {
+        let addresses: Vec<IpAddr> =
+            serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+        return Ok(addresses.into_iter().collect());
+    }
     let mut head = std::ptr::null_mut();
-    let mut found = HashSet::new();
-    // getifaddrs owns the linked list until freeifaddrs. Read addresses of up
-    // interfaces only, casting according to sa_family (network byte order).
+    let mut found = LocalAddresses::default();
+    // Retain down interfaces too, so a duplicate assignment or peer identity is not hidden.
+    // getifaddrs owns the linked list until freeifaddrs. Cast according to sa_family.
     unsafe {
         if libc::getifaddrs(&mut head) != 0 {
             return Err("cannot enumerate local interface addresses".into());
         }
         let mut cursor = head;
         while let Some(it) = cursor.as_ref() {
-            if it.ifa_flags & libc::IFF_UP as libc::c_uint != 0 && !it.ifa_addr.is_null() {
-                match (*it.ifa_addr).sa_family as i32 {
+            if !it.ifa_addr.is_null() {
+                let ip = match (*it.ifa_addr).sa_family as i32 {
                     libc::AF_INET => {
                         let a = &*it.ifa_addr.cast::<libc::sockaddr_in>();
-                        found.insert(Ipv4Addr::from(a.sin_addr.s_addr.to_ne_bytes()).into());
+                        Some(Ipv4Addr::from(a.sin_addr.s_addr.to_ne_bytes()).into())
                     }
                     libc::AF_INET6 => {
                         let a = &*it.ifa_addr.cast::<libc::sockaddr_in6>();
-                        found.insert(Ipv6Addr::from(a.sin6_addr.s6_addr).into());
+                        Some(Ipv6Addr::from(a.sin6_addr.s6_addr).into())
                     }
-                    _ => (),
+                    _ => None,
+                };
+                if let Some(ip) = ip {
+                    found.record(ip, it.ifa_flags & libc::IFF_UP as libc::c_uint != 0);
                 }
             }
             cursor = it.ifa_next;
@@ -295,6 +607,7 @@ mod tests {
             service_ip: ip("192.0.2.10"),
             a2_62_addresses: vec![ip("192.0.2.20")],
             a1_61_addresses: vec![ip("192.0.2.30")],
+            non_identity_addresses: vec![ip("192.0.2.90"), ip("2001:db8::90")],
             direct_backend_origins: vec!["https://[2001:db8::1]:443".into()],
             http_port: 18080,
             tls_port: 18443,
@@ -305,30 +618,52 @@ mod tests {
     fn maintenance_uses_same_endpoint_and_requires_matching_local_identity() {
         let primary = Candidate::new(inventory(), "A2/62", "primary").unwrap();
         let standby = Candidate::new(inventory(), "A1/61", "maintenance-owner").unwrap();
-        assert_eq!(primary.binds(), standby.binds());
+        let plan = |candidate: &Candidate| {
+            let vip = candidate.inventory.service_ip;
+            candidate
+                .legacy_plan(LegacyReview {
+                    wireguard: vec![vip],
+                    lan: vec![vip],
+                    public: vec![],
+                })
+                .unwrap()
+        };
+        assert_eq!(plan(&primary), plan(&standby));
         for (candidate, mine, peer) in [
             (&primary, "192.0.2.20", "192.0.2.30"),
             (&standby, "192.0.2.30", "192.0.2.20"),
         ] {
             let vip = candidate.inventory.service_ip;
-            assert_eq!(candidate.binds().0.ip(), vip);
-            assert_eq!(candidate.binds().1.ip(), vip);
-            assert!(candidate.binds().2.ip().is_loopback());
-            assert!(candidate.verify_local(&[ip(mine), vip].into()).is_ok());
+            let plan = plan(candidate);
+            let shared = ip("192.0.2.90");
+            assert_eq!(plan.http[0].ip(), vip);
+            assert_eq!(plan.tls[0].ip(), vip);
+            assert!(plan.management.ip().is_loopback());
+            let local: LocalAddresses = [ip(mine), vip, shared].into_iter().collect();
+            assert!(candidate.verify_local(&local, &plan).is_ok());
             for wrong in [
                 vec![vip],
-                vec![ip(mine)],
+                vec![ip(mine), shared],
+                vec![vip, shared],
                 vec![ip(peer), vip],
                 vec![ip(mine), ip(peer), vip],
+                vec![ip(mine), vip, vip],
+                vec![ip(mine), ip(mine), vip],
             ] {
                 assert!(
                     candidate
-                        .verify_local(&wrong.into_iter().collect())
+                        .verify_local(&wrong.into_iter().collect(), &plan)
                         .is_err()
                 );
             }
+            let mut down: LocalAddresses = [ip(mine)].into_iter().collect();
+            down.record(vip, false);
+            assert!(candidate.verify_local(&down, &plan).is_err());
+            let mut peer_down = local;
+            peer_down.record(ip(peer), false);
+            assert!(candidate.verify_local(&peer_down, &plan).is_err());
         }
-        assert!(local_addresses().unwrap().contains(&ip("127.0.0.1")));
+        assert!(local_addresses().unwrap().usable(ip("127.0.0.1")));
     }
     #[test]
     fn inventory_does_not_accept_a_shim_or_ambiguous_backend_origin() {
@@ -336,6 +671,8 @@ mod tests {
             "http://192.0.2.20:9999",
             "http://192.0.2.30:80",
             "https://192.0.2.10:443",
+            "http://192.0.2.90:80",
+            "http://[2001:db8::90]:80",
             "http://peer:80",
             "http://127.1:80",
             "http://127.0.0.2:80",

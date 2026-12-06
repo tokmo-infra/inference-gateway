@@ -5,7 +5,7 @@ prefix=${SHIM_HOME:-/opt/shim/current}
 case ${1:-} in
     --primary-standby|--check-primary-standby) exec "$prefix/bin/tokmo-gateway" "$@" ;;
 esac
-if [ -n "${SHIM_PRIMARY_STANDBY_CONFIG+x}${SHIM_PRIMARY_STANDBY_NODE+x}${SHIM_PRIMARY_STANDBY_MODE+x}" ] &&
+if [ -n "${SHIM_PRIMARY_STANDBY_CONFIG+x}${SHIM_PRIMARY_STANDBY_NODE+x}${SHIM_PRIMARY_STANDBY_MODE+x}${SHIM_PRIMARY_STANDBY_REVIEWED_DESTINATIONS_PATH+x}" ] &&
    [ "${SHIM_INGRESS_IMPLEMENTATION:-}" != primary-standby ]; then
     echo 'primary-standby inputs require SHIM_INGRESS_IMPLEMENTATION=primary-standby' >&2; exit 2
 fi

@@ -1,41 +1,21 @@
-# 失败请求留档
+# Rust 入口失败请求留档
 
-Rust 统一入口默认开启，可设 SHIM_FAILURE_LOG_ENABLE=0 关闭。Rust Gateway 记录已进入 Chat、Responses、Messages 和 Count Tokens handler 的非 200 请求，以及 HTTP 200 后发生的 SSE 失败或取消。`http_status` 是响应状态；`status` 是最终结果，499 表示取消。旧 HTTP/TLS 入口也可独立采集，覆盖 Rust 未接到请求的连接失败和旧入口观察到的断流。
+Rust 统一入口默认开启，设 SHIM_FAILURE_LOG_ENABLE=0 可关闭原始留档。公网请求返回非 200 时记录，包括路由 404/405 和鉴权拒绝；HTTP 200 后发生的 SSE 失败或取消也保留。正常完成的 200 不落盘。请求若没到 Rust，需查 New API 或入口代理。仍由旧入口处理的流量不在本改动覆盖范围内。
 
-两层看到同一次失败时会各记一条，不可将行数当成去重后的客户失败数。旧入口的 `upstream_request_id` 可关联 Rust 的 `request_id`；连不上上游时没有上游 ID。两个进程都没收到的请求仍需查入口代理或 New API。
+| 每台节点独立目录 | 内容 | 容量 |
+| --- | --- | --- |
+| /var/log/shim-failure-reasons | 结构化摘要，按 request_id 与正文关联 | 1 GiB |
+| /var/log/shim-failure-requests | 原始请求、调用方响应及可见的上游响应 | 7 GiB，当前文件及 7 个各 ≤896 MiB 的分段 |
 
-## 每台独立配置
+61、62 分别配置自己的 SHIM_FAILURE_LOG_NODE，使用各自 879G 根分区上的目录。目录由服务用户持有且权限为 0700，文件为 0600。两套写入器各自独占目录，合计 **8 GiB 日志文件预算、最多 7 天**。容量先到就先淘汰最旧分段；按分段最早的记录计时，30 秒内完成正常过期扫描，停机期间待下次启动清理。该预算不含旧 Python 写入器、其它进程、备份或文件系统元数据。启用多套写入器前应给同机候选划出独立预算；这里的正式目录只供一个入口使用。配置变更前处理超过新额度的旧分段，勿对活跃文件再用 logrotate。
 
-以下供日后在隔离候选上验证。61、62 各自指定节点值，目录仅写本机磁盘，不使用共享存储。
+JSONL 档案使用 schema_version 2：
 
-| 进程 | 本机目录示例 | 配置 | 默认轮转与上限 |
-| --- | --- | --- | --- |
-| Rust Gateway | `/var/log/shim-failures/rust` | `SHIM_FAILURE_LOG_DIR`、`SHIM_FAILURE_LOG_NODE` | 5120 MiB × 8，40 GiB；独占时 8192 MiB × 8，64 GiB |
-| 旧 HTTP | `/var/log/shim-failures/http` | `SHIM_EDGE_FAILURE_LOG_DIR`、`SHIM_EDGE_FAILURE_LOG_NODE` | 1536 MiB × 8，12 GiB |
-| 旧 TLS | `/var/log/shim-failures/tls` | 同旧 HTTP，用单独目录 | 1536 MiB × 8，12 GiB |
+- request_uri、method、request_http_version，以及 request_headers_b64、response_headers_b64、upstream_headers_b64。头值按字节以 Base64 存储，同名多值分别保留。字段名、顺序和内容是 Rust HTTP 库解析后的视图；不保留 TLS 密文、HTTP 分帧、原始头名的大小写、框架后加的头或 trailers。
+- request_body_b64、response_body_b64、upstream_body_b64 解码后是 Rust 已读取或生成的正文原始字节。不脱敏，不重排 JSON；畸形 JSON、非 UTF-8 和二进制同样可以保留。上游错误体沿用现有最多读取 64 KiB 的限制。调用方响应存 Rust 返回的错误体或 SSE 已产生的字节；连接断开后不保证这些字节已到客户端。不为留档继续读取本来会在路由、认证、大小限制或断开处拒绝的请求。
+- 关注相应的 *_body_capture。captured 表示保存了进程已读或产生的正文；not_read 表示没读到；partial_read、read_limit、over_limit、memory_limit 或 record_over_limit 表示部分保留或省略。采集共用独立有界内存预算，队列满或写盘失败会计数并跳过，不等待磁盘。默认统一入口每个正文最多 192 MiB；老绑定模式默认 32 MiB，可单独配置。
+- http_status 是 Shim 的 HTTP 响应状态；status 是最终结果；upstream_status 是上游状态。HTTP 200 后失败的 SSE 仍可见，499 表示取消。New API 的渠道、请求 ID、重试链路、令牌名称、分组、原生格式和计费来源只有在上层传头时才可用。request_headers 提供常用查询头；完整值在 request_headers_b64。
 
-目录由对应服务用户持有，权限 0700；文件 0600。日志包括当前文件和 7 个轮转文件。每台机器三个写入者共存时，合计最多 64 GiB（40 + 12 + 12）。待旧写入者停用且历史移出预算目录后，才能把 Rust 独占额度调到 64 GiB。候选和正式共存时也要划分同一节点预算；上线前用节点专用项目配额兜底（覆盖文件系统开销和人工操作）。降低配置前先归档超额文件；Rust 最迟在超过保留期限后的下一次扫描删除分段，包括空闲时的当前分段，扫描间隔 30 秒。容量到顶先淘汰最旧分段，不能保证每条都存满七天。旧可选写入器只作回退兼容，继续按大小轮转；如果使用它，退役前需独立清理超龄文件。不要对活跃文件应用外部 logrotate。
+**原始档案可能含 Authorization、Cookie、客户提示词、图片和上游密钥，Base64 不是加密。** 仅由获授权人员在节点本机读取；禁止上传原始档案到 GitHub、工单或聊天。需要复现时以单条摘要定位记录，在隔离测试中使用替换过的凭据。
 
-Rust 参数见 configs/shim.env.example。统一入口默认 512 MiB 独立正文排队预算；旧入口沿用 SHIM_EDGE_FAILURE_LOG_* 和默认 64 MiB 内存预算。根据旧入口源码快照生成候选（已安装 delegation 也可尝试，锚点不匹配时命令报错），并将 `failure_capture.py` 随候选服务放到同目录：
-
-    python3 deploy/legacy_edge/patch_failure_capture.py http /path/to/http/shim.py /path/to/http-candidate/shim.py
-    python3 deploy/legacy_edge/patch_failure_capture.py tls /path/to/tls/shim.py /path/to/tls-candidate/shim.py
-
-按[并行验证和切流](deployment.md#逐台灰度与回滚)发布。Rust 保留原有日志格式，并新增 `shim_failure_log_*_total` 指标，统计写入、丢弃、写入错误和因容量省略正文的次数。旧入口对采集故障向 stderr 输出限频提示。采集在独立线程写盘；队列满、写盘失败、进程强杀或掉电可能丢记录，不阻塞线上请求等待写盘。
-
-## 字段和查询
-
-- 时间、节点、层、路径、模型、请求 ID、上游请求 ID、耗时、状态和失败阶段。`request_body` 保存收到的适配前 JSON，涵盖消息、工具、采样参数和内联媒体。`upstream_body` 保存可解析的上游 JSON 错误体；旧入口还记录返给调用方的 JSON 错误体（如有）。SSE 不保存已成功下发的生成内容。
-- Rust 统一入口按获授权的各渠道 HTTP 上限保留完整可安全解析的失败 JSON（大图通道最多 192 MiB），没有额外的 32 MiB 截断。内部绑定兼容模式与旧写入器仍采用旧配置。过大、畸形或非 JSON、未读体或内存预算不足时，只保留诊断字段和 `request_body_capture` 原因。Rust 对上游错误体最多读取 64 KiB，旧入口沿用其现有读取上限。不会为了补日志再读取未被 handler 接收的正文。请求内容保留为 JSON 值，不承诺逐字节保留格式或重复键。
-- 不收集 Authorization、Cookie、API key 请求头。已识别的 JSON 凭据字段会被替换，URL 值里的查询和 fragment 会移除。**提示词、媒体和自由文本仍可能含客户数据或密钥**；只允许授权排障人员在本机查看。
-- New API 请求 ID、渠道、重试链路、令牌**名称**、分组、原生格式和计费来源，只有上层通过以下头传递时才可记录：`X-New-Api-Request-Id`、`X-Channel-Id`、`X-Channel-Name`、`X-Retry-Chain`、`X-Token-Name`、`X-Group`、`X-Native-Format`、`X-Billing-Source`。也保留关联用 `X-Request-Id` 和 `X-Correlation-Id`。这些是排障线索，不用于授权或账单；缺失的字段不能从 Shim 推断。旧入口看到的额外头不会因采集而转发给 Rust。
-
-    request_id='202612051654291855110008268d9d60OxU4Qtc'
-    sudo find /var/log/shim-failures -type f -name 'failures.jsonl*' -exec jq -c --arg id "$request_id" '
-      select(.request_id == $id or .upstream_request_id == $id or
-             (((.request_headers["x-new-api-request-id"] // []) +
-               (.request_headers["x-request-id"] // []) + (.request_headers["x-oneapi-request-id"] // []) +
-               (.request_headers["x-correlation-id"] // [])) | index($id))) |
-      {node,layer,timestamp,request_id,upstream_request_id,path,model,stage,status,http_status,upstream_status,error_class,error}' {} +
-
-先查元数据定位记录；需要复现时再单独查看该条 `request_body` 或 `upstream_body`，不要把整份日志贴到工单或聊天。
+检查 /metrics 的 shim_failure_log_unavailable、shim_failure_log_*_total 及两套写入器的 *_retention_seconds、*_max_bytes。验证参考 tests/fixtures/unified_ingress_smoke.py；使用回环监听、合成凭据和模拟上游，覆盖逐字节还原、非 200、断流、成功不写盘和目录故障降级。

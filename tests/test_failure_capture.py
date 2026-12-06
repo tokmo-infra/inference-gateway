@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import importlib.util
 import json
 import os
@@ -95,8 +96,10 @@ def test_rust_failure_records_body_correlation_stages_and_no_success(tmp_path, m
                 denied = await client.post(uri + '?private-query=1', json=bad, headers=headers)
                 assert denied.status == 400
                 rid = denied.headers['X-Request-Id']
-                await denied.read()
-                invalid = await client.post(uri, data=b'{"api_key":"private-malformed"')
+                client_error = await denied.read()
+                malformed = b'{"api_key":"private-malformed"'
+                invalid = await client.post(uri, data=malformed)
+                malformed_id = invalid.headers['X-Request-Id']
                 assert invalid.status == 400
                 await invalid.read()
                 over = await client.post(uri, json={**bad, 'padding': 'x' * 1048576})
@@ -104,7 +107,7 @@ def test_rust_failure_records_body_correlation_stages_and_no_success(tmp_path, m
                 await over.read()
                 broken = await client.post(uri, json={**bad, 'stream': True})
                 assert broken.status == 200
-                await broken.read()
+                stream_body = await broken.read()
                 actual = await records(directory, 4)
                 assert len(actual) == 4
                 first = next(row for row in actual if row['request_id'] == rid)
@@ -113,15 +116,19 @@ def test_rust_failure_records_body_correlation_stages_and_no_success(tmp_path, m
                 assert first['upstream_request_id'] == 'engine-123'
                 assert first['request_headers']['x-new-api-request-id'] == ['outer-123']
                 assert first['request_headers']['x-token-name'] == ['qiniu']
-                assert first['request_body']['messages'] == bad['messages']
-                assert first['request_body']['debug']['url'] == 'https://example.invalid/media'
-                assert first['upstream_body']['error']['message'] == 'native validation error'
-                assert first['upstream_body']['error']['api_key'] == '[redacted]'
-                assert {row['request_body_capture'] for row in actual} == {'captured', 'invalid_or_non_json', 'over_limit'}
+                assert json.loads(base64.b64decode(first['request_body_b64'])) == bad
+                assert base64.b64decode(first['response_body_b64']) == client_error
+                assert json.loads(base64.b64decode(first['upstream_body_b64']))['error']['api_key'] == 'private-upstream-key'
+                assert base64.b64decode(first['request_headers_b64']['authorization'][0]) == b'Bearer private-header'
+                assert base64.b64decode(first['request_headers_b64']['cookie'][0]) == b'private-cookie'
+                assert first['request_uri'] == uri + '?private-query=1'
+                assert {row['request_body_capture'] for row in actual} == {'captured', 'over_limit'}
+                invalid_record = next(row for row in actual if row['request_id'] == malformed_id)
+                assert base64.b64decode(invalid_record['request_body_b64']) == malformed
                 stream = next(row for row in actual if row['http_status'] == 200)
                 assert stream['status'] == 502 and stream['stage'] == 'stream'
+                assert base64.b64decode(stream['response_body_b64']) == stream_body
                 assert os.stat(directory / 'failures.jsonl').st_mode & 0o777 == 0o600
-                assert 'private-' not in (directory / 'failures.jsonl').read_text()
 
     asyncio.run(go())
 

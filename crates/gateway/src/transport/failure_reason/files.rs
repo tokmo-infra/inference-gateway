@@ -8,8 +8,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub const RETENTION_SECONDS: u64 = 24 * 60 * 60;
-pub const MAX_BYTES: u64 = 1024 * 1024 * 1024;
+pub const RETENTION_SECONDS: u64 = super::super::failure_log::RETENTION.as_secs();
 const SEGMENT_BYTES: u64 = 16 * 1024 * 1024;
 const SEGMENT_SECONDS: u64 = 60 * 60;
 
@@ -77,7 +76,7 @@ impl Writer {
             directory,
             _lock: lock,
             active: None,
-            max_bytes: MAX_BYTES,
+            max_bytes: super::MAX_BYTES,
             segment_bytes: SEGMENT_BYTES,
         };
         writer.prune(now(), 0)?;
@@ -175,7 +174,8 @@ mod tests {
             .collect()
     }
     #[test]
-    fn expires_at_24h_even_without_new_records_and_survives_restart() {
+    fn expires_after_seven_days_even_without_new_records_and_survives_restart() {
+        assert_eq!(RETENTION_SECONDS, 604800);
         let dir = directory();
         let mut writer = Writer::new(dir.clone()).unwrap();
         let time = now();

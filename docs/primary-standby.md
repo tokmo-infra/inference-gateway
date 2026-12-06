@@ -14,6 +14,8 @@ Only one node serves production. The owner-exclusive public VIP in `service_ip` 
 
 A node can bind the VIP, its own inventory addresses, and declared non-identity addresses. WG destinations must be declared non-identity addresses. An address listed for only one protocol is bound only on that port. Repeating an address inside a single array is an error; the same protocol and IP on more than one ingress path is one socket. IPv4 and IPv6 are independent; IPv6 sockets are IPv6-only. Wildcard, loopback address ranges, IPv4-mapped IPv6, link-local, multicast, CIDR and DNS names are not accepted as serving destinations. Address selection does not change ACL policy or replace external routing and firewall rules: a socket bound to an IP is not an interface or source ACL.
 
+For IPv4 applications that already call the local business ports, version 3 requires an explicit `loopback` object on each owner, for example `"loopback": {"http": true, "tls": false}`. Each true flag adds only 127.0.0.1 on that business port. It does not grant caller access, replace a required network listener, or authorize a standby without the VIP. Version 2 keeps its original sockets.
+
 Existing inventories without `non_identity_addresses` still parse. The original flat `wireguard`, `lan` and `public` review arrays still work only when all supplied destinations equal `service_ip`; both serving sockets then bind just that IP. Use version 2 for different VIP/WG destinations. Do not copy the VIP into the review to make a distinct address pass.
 
 **Start or preflight.** Package the matching launcher and binary. Pin the service command to `scripts/start-shim --primary-standby` or select it with `SHIM_INGRESS_IMPLEMENTATION=primary-standby`. Supply private, reviewed configuration:

@@ -1452,6 +1452,8 @@ async fn process_inner(
     let kimi_stateless = api == Api::Responses
         && family == Family::Kimi
         && binding.history_owner(&model) == "stateless";
+    let kimi_router_chat =
+        api == Api::Chat && family == Family::Kimi && binding.target == Target::Router;
     if sse {
         if api == Api::CountTokens {
             return Err(ApiError::backend());
@@ -1464,6 +1466,7 @@ async fn process_inner(
             family == Family::DeepSeek,
             include,
         );
+        projector.kimi_router_chat = kimi_router_chat;
         if kimi_stateless {
             projector.response_metadata = crate::models::kimi::stateless_response_metadata();
         }
@@ -1510,6 +1513,8 @@ async fn process_inner(
         if dynamo {
             project_response(&mut value, api, family == Family::DeepSeek)
                 .map_err(|_| ApiError::backend())?;
+        } else if kimi_router_chat {
+            crate::protocol::stream::kimi_chat_cache(&mut value);
         }
         if let Some(adapter) = restore {
             adapter.restore_response(&mut value)?;

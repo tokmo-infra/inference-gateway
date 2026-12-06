@@ -1,0 +1,9 @@
+{
+  "service_ip": "REQUIRED_OWNER_EXCLUSIVE_SERVICE_IP",
+  "a2_62_addresses": ["REQUIRED_ALL_A2_NODE_ADDRESSES_EXCLUDING_SERVICE_IP"],
+  "a1_61_addresses": ["REQUIRED_ALL_A1_NODE_ADDRESSES_EXCLUDING_SERVICE_IP"],
+  "direct_backend_origins": ["REQUIRED_REVIEWED_HTTP_OR_HTTPS_LITERAL_IP_AND_PORT"],
+  "http_port": 0,
+  "tls_port": 0,
+  "management_port": 0
+}

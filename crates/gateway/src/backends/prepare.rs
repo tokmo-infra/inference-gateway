@@ -187,6 +187,16 @@ pub async fn request(
         if binding.measured_usage {
             body["nvext"] = json!({"require_measured_usage":true});
         }
+        if api == Api::Messages
+            && Family::resolve(model, binding.model_family.as_deref()) == Family::DeepSeek
+            && body["stop_sequences"]
+                .as_array()
+                .is_some_and(|stops| !stops.is_empty())
+        {
+            // Stop strings are enforced by Dynamo. Ask it for the matched string
+            // so its Messages converter can distinguish it from an ordinary EOS.
+            body["nvext"]["extra_fields"] = json!(["stop_reason"]);
+        }
         if api == Api::Responses
             && Family::resolve(model, binding.model_family.as_deref()) == Family::DeepSeek
         {

@@ -15,7 +15,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -79,22 +79,41 @@ fn reap_connection(result: Result<(), JoinError>) {
 
 /// Counts public accept loops; already admitted requests can outlive these loops.
 #[derive(Clone, Default)]
-pub struct ListenerCount(Arc<AtomicUsize>);
+pub struct ListenerCount(Arc<Lifecycle>);
+
+#[derive(Default)]
+struct Lifecycle {
+    accepting: AtomicUsize,
+    established: AtomicUsize,
+    first_timeouts: AtomicU64,
+}
 
 impl ListenerCount {
     pub fn all_up(&self, expected: usize) -> bool {
-        expected != 0 && self.0.load(Ordering::Acquire) == expected
+        expected != 0 && self.0.accepting.load(Ordering::Acquire) == expected
     }
 
-    fn enter(&self) -> Accepting<'_> {
-        self.0.fetch_add(1, Ordering::Release);
-        Accepting(&self.0)
+    pub fn established(&self) -> usize {
+        self.0.established.load(Ordering::Acquire)
+    }
+
+    pub fn first_request_timeouts(&self) -> u64 {
+        self.0.first_timeouts.load(Ordering::Relaxed)
+    }
+    fn enter(&self) -> Live<'_> {
+        Live::enter(&self.0.accepting)
     }
 }
 
-struct Accepting<'a>(&'a AtomicUsize);
+struct Live<'a>(&'a AtomicUsize);
+impl<'a> Live<'a> {
+    fn enter(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::Release);
+        Self(count)
+    }
+}
 
-impl Drop for Accepting<'_> {
+impl Drop for Live<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Release);
     }
@@ -125,6 +144,7 @@ pub async fn serve(
                         let tls = TlsAcceptor::from(tls.get_inner());
                         let router = router.clone();
                         let mut shutdown = shutdown.clone();
+                        let lifecycle = listening.clone();
                         tasks.spawn(async move {
                             let stream = tokio::select! {
                                 biased;
@@ -134,7 +154,8 @@ pub async fn serve(
                                     _ => return,
                                 },
                             };
-                            serve_connection(TokioIo::new(stream), source, router, timeouts, shutdown).await;
+                            let _open = Live::enter(&lifecycle.0.established);
+                            serve_connection(TokioIo::new(stream), source, router, timeouts, shutdown, &lifecycle.0.first_timeouts).await;
                         });
                     }
                 }
@@ -159,6 +180,7 @@ async fn serve_connection(
     router: Router,
     timeouts: Timeouts,
     mut shutdown: watch::Receiver<bool>,
+    first_timeouts: &AtomicU64,
 ) {
     let h2 = io.inner().get_ref().1.alpn_protocol() == Some(b"h2");
     let (first, mut first_seen) = oneshot::channel();
@@ -177,7 +199,13 @@ async fn serve_connection(
         tokio::pin!(connection);
         let admitted = async {
             match timeouts.first_request {
-                Some(limit) => matches!(tokio::time::timeout(limit, first_seen).await, Ok(Ok(()))),
+                Some(limit) => match tokio::time::timeout(limit, first_seen).await {
+                    Ok(result) => result.is_ok(),
+                    Err(_) => {
+                        first_timeouts.fetch_add(1, Ordering::Relaxed);
+                        false
+                    }
+                },
                 None => first_seen.await.is_ok(),
             }
         };
@@ -229,7 +257,9 @@ async fn serve_connection(
                     let _ = connection.await;
                 }
             },
-            _ = &mut connection => {},
+            result = &mut connection => {
+                if result.is_err_and(|e|e.is_timeout()) && timeouts.first_request.is_some() && first_seen.try_recv().is_err(){first_timeouts.fetch_add(1,Ordering::Relaxed);}
+            },
         }
     }
 }

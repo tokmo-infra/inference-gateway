@@ -316,6 +316,7 @@ pub struct Cluster {
     key: Vec<u8>,
     identity_key: Option<Vec<u8>>,
     prefer_local: bool,
+    strict_local: bool,
     client: reqwest::Client,
     pub peer_slots: Arc<Semaphore>,
 }
@@ -372,9 +373,16 @@ impl Cluster {
             key,
             identity_key,
             prefer_local,
+            strict_local: false,
             client,
             peer_slots: Arc::new(Semaphore::new(4)),
         }))
+    }
+    pub fn with_strict_local(mut self: Arc<Self>, enabled: bool) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("new cluster must be unshared")
+            .strict_local = enabled;
+        self
     }
     pub fn scope(&self, headers: &http::HeaderMap) -> Result<String> {
         let denied = || ApiError {
@@ -429,7 +437,9 @@ impl Cluster {
     pub async fn call(&self, op: &str, args: Vec<Value>) -> Result<Value> {
         let id = args.first().and_then(Value::as_str).ok_or_else(missing)?;
         let (owner, _) = parse_id(id).ok_or_else(missing)?;
-        if owner == self.node {
+        // On a single writer, an imported ID still embeds its original
+        // owner. Storage looks up the exact turn ID and verified scope.
+        if owner == self.node || self.strict_local {
             return self.local_call(op, args).await;
         }
         if self.peer_node.as_deref() != Some(owner) {
@@ -481,12 +491,24 @@ impl Cluster {
     ) -> Result<String> {
         if let Some(previous) = previous {
             let (owner, root) = parse_id(previous).ok_or_else(missing)?;
-            if owner != self.node && self.peer_node.as_deref() != Some(owner) {
+            if !self.strict_local && owner != self.node && self.peer_node.as_deref() != Some(owner)
+            {
                 return Err(missing());
             }
             return Ok(make_id(owner, root));
         }
         let root = uuid::Uuid::new_v4().simple().to_string();
+        if self.strict_local {
+            let id = make_id(&self.node, &root);
+            if self
+                .local_call("room", vec![json!(id), json!(scope), json!(model)])
+                .await?
+                != true
+            {
+                return Err(full());
+            }
+            return Ok(id);
+        }
         let mut nodes = vec![self.node.as_str()];
         if let Some(peer) = &self.peer_node {
             nodes.push(peer)

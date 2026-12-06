@@ -18,6 +18,7 @@ pub struct LimitedListener {
 pub struct Connection {
     inner: TcpStream,
     _permit: OwnedSemaphorePermit,
+    _source: Option<SourcePermit>,
 }
 #[derive(Clone, Copy)]
 pub struct Peer(pub SocketAddr);
@@ -42,6 +43,7 @@ impl axum::serve::Listener for LimitedListener {
                             Connection {
                                 inner: stream,
                                 _permit: permit,
+                                _source: None,
                             },
                             addr,
                         );
@@ -96,5 +98,77 @@ impl AsyncWrite for Connection {
         buffers: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         Pin::new(&mut self.inner).poll_write_vectored(cx, buffers)
+    }
+}
+
+impl axum::extract::connect_info::Connected<SocketAddr> for Peer {
+    fn connect_info(address: SocketAddr) -> Self {
+        Self(address)
+    }
+}
+
+type Sources = Arc<std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>>;
+struct SourcePermit {
+    source: std::net::IpAddr,
+    counts: Sources,
+}
+impl Drop for SourcePermit {
+    fn drop(&mut self) {
+        let mut counts = self.counts.lock().unwrap();
+        if let Some(count) = counts.get_mut(&self.source) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&self.source);
+            }
+        }
+    }
+}
+#[derive(Clone)]
+pub struct TlsLimit {
+    slots: Arc<Semaphore>,
+    counts: Sources,
+    per_ip: usize,
+}
+impl TlsLimit {
+    pub fn new(max: usize, per_ip: usize) -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(max)),
+            counts: Sources::default(),
+            per_ip,
+        }
+    }
+}
+impl<S> axum_server::accept::Accept<TcpStream, S> for TlsLimit {
+    type Stream = Connection;
+    type Service = S;
+    type Future = std::future::Ready<io::Result<(Self::Stream, S)>>;
+    fn accept(&self, inner: TcpStream, service: S) -> Self::Future {
+        std::future::ready((|| {
+            let denied = || io::Error::other("TLS connection limit");
+            let permit = self
+                .slots
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| denied())?;
+            let source = inner.peer_addr()?.ip().to_canonical();
+            inner.set_nodelay(true)?;
+            let mut counts = self.counts.lock().unwrap();
+            let count = counts.entry(source).or_default();
+            if *count >= self.per_ip {
+                return Err(denied());
+            }
+            *count += 1;
+            Ok((
+                Connection {
+                    inner,
+                    _permit: permit,
+                    _source: Some(SourcePermit {
+                        source,
+                        counts: self.counts.clone(),
+                    }),
+                },
+                service,
+            ))
+        })())
     }
 }

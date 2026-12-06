@@ -177,6 +177,22 @@ async fn run(workers: usize) -> Result<(), Error> {
         return Err("empty trusted tenant".into());
     }
     let binding_key = key("SHIM_BINDING_KEY_FILE")?;
+    let callers_path = std::env::var_os("SHIM_INGRESS_CALLERS_PATH").map(PathBuf::from);
+    let callers = callers_path
+        .as_ref()
+        .map(|path| transport::ingress::Registry::load(path, None))
+        .transpose()?;
+    let unified = callers.is_some();
+    if env("SHIM_REQUIRE_UNIFIED_INGRESS", "0") == "1" && !unified {
+        return Err("Rust public ingress requires SHIM_INGRESS_CALLERS_PATH".into());
+    }
+    let placement = env(
+        "SHIM_HISTORY_PLACEMENT",
+        if unified { "strict-local" } else { "balanced" },
+    );
+    if unified && placement != "strict-local" {
+        return Err("unified ingress requires strict-local history placement".into());
+    }
     let cluster = if env("SHIM_HISTORY_ENABLE", "0") == "1" {
         let identity = match env("SHIM_HISTORY_IDENTITY", "signed").as_str() {
             "signed" => Some(key("SHIM_HISTORY_IDENTITY_KEY_FILE")?),
@@ -193,13 +209,14 @@ async fn run(workers: usize) -> Result<(), Error> {
                 std::env::var("SHIM_HISTORY_PEER_URL").ok(),
                 client(2)?,
                 96 * 1024 * 1024 * 1024,
-                match env("SHIM_HISTORY_PLACEMENT", "balanced").as_str() {
-                    "local" => true,
+                match placement.as_str() {
+                    "local" | "strict-local" => true,
                     "balanced" => false,
                     _ => return Err("invalid history placement".into()),
                 },
             )
-            .await?,
+            .await?
+            .with_strict_local(placement == "strict-local"),
         )
     } else {
         None
@@ -207,7 +224,79 @@ async fn run(workers: usize) -> Result<(), Error> {
     let max_inflight = number("SHIM_MAX_INFLIGHT", 12000, 1, 1000000)?;
     let memory = number("SHIM_REQUEST_MEMORY_MIB", 4096, 64, 1048576)? * 1024 * 1024;
     let stream_memory = number("SHIM_STREAM_MEMORY_MIB", 4096, 64, 1048576)? * 1024 * 1024;
+    let configured_dir = std::env::var("SHIM_FAILURE_LOG_DIR")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let mut failure_log_unavailable = false;
+    let failure_log = if env(
+        "SHIM_FAILURE_LOG_ENABLE",
+        if unified || configured_dir.is_some() {
+            "1"
+        } else {
+            "0"
+        },
+    ) == "1"
+    {
+        let dir =
+            PathBuf::from(configured_dir.unwrap_or_else(|| "/var/log/shim-failures/rust".into()));
+        let node = env("SHIM_FAILURE_LOG_NODE", &env("HOSTNAME", "unconfigured"));
+        let exclusive = env("SHIM_FAILURE_LOG_EXCLUSIVE", "0") == "1";
+        let backups = number("SHIM_FAILURE_LOG_BACKUPS", 7, 0, 31)?;
+        let mib = 1024 * 1024;
+        match transport::failure_log::FailureLog::start(
+            dir,
+            node,
+            if unified {
+                192 * mib
+            } else {
+                number("SHIM_FAILURE_LOG_BODY_MIB", 32, 1, 256)? * mib
+            },
+            number(
+                "SHIM_FAILURE_LOG_MEMORY_MIB",
+                if unified { 512 } else { 128 },
+                1,
+                1024,
+            )? * mib,
+            number(
+                "SHIM_FAILURE_LOG_FILE_MIB",
+                if exclusive {
+                    8192
+                } else if unified {
+                    5120
+                } else {
+                    1536
+                },
+                1,
+                65536,
+            )? as u64
+                * mib as u64,
+            backups,
+            exclusive,
+        ) {
+            Ok(log) => Some(log),
+            Err(e) if unified => {
+                eprintln!("failure capture unavailable: {:?}", e.kind());
+                failure_log_unavailable = true;
+                None
+            }
+            Err(e) => return Err(e.into()),
+        }
+    } else {
+        None
+    };
+    let ledger = if unified {
+        Some(Arc::new(transport::ledger::Ledger::start(PathBuf::from(
+            env("SHIM_LEDGER_DIR", "/var/log/tokmo-shim-rust"),
+        ))?))
+    } else {
+        None
+    };
     let app = Arc::new(App {
+        ledger,
+        node: env("SHIM_LEDGER_NODE", &env("HOSTNAME", "unconfigured")),
+        callers: callers.map(arc_swap::ArcSwap::from_pointee),
+        failure_log,
+        failure_log_unavailable,
         rules: arc_swap::ArcSwap::from_pointee(rules),
         client: client(10)?,
         media: media::Adapter::new(
@@ -240,8 +329,9 @@ async fn run(workers: usize) -> Result<(), Error> {
                 transport::bandwidth::Bandwidth::new(rate)
             }),
     });
+    let mut background = tokio::task::JoinSet::new();
     let reload = app.clone();
-    tokio::spawn(async move {
+    background.spawn(async move {
         let mut previous = std::fs::metadata(&reload.rules_path)
             .and_then(|m| m.modified())
             .ok();
@@ -265,9 +355,37 @@ async fn run(workers: usize) -> Result<(), Error> {
             }
         }
     });
+    if let Some(path) = callers_path {
+        let app = app.clone();
+        background.spawn(async move {
+            let mut previous = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+            loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let stamp = tokio::fs::metadata(&path)
+                    .await
+                    .and_then(|m| m.modified())
+                    .ok();
+                if stamp == previous {
+                    continue;
+                }
+                previous = stamp;
+                let snapshot = app.callers.as_ref().unwrap();
+                let old = snapshot.load_full();
+                let path = path.clone();
+                match tokio::task::spawn_blocking(move || {
+                    transport::ingress::Registry::load(&path, Some(&old))
+                })
+                .await
+                {
+                    Ok(Ok(updated)) => snapshot.store(Arc::new(updated)),
+                    _ => eprintln!("caller reload rejected; retaining last valid snapshot"),
+                }
+            }
+        });
+    }
     if let Some(cluster) = &app.history {
         let cluster = Arc::downgrade(cluster);
-        tokio::spawn(async move {
+        background.spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(30)).await;
                 let Some(cluster) = cluster.upgrade() else {
@@ -289,23 +407,54 @@ async fn run(workers: usize) -> Result<(), Error> {
     let listener = socket.listen(number("SHIM_BACKLOG", 4096, 128, 65535)? as u32)?;
     let shutdown_seconds = number("SHIM_SHUTDOWN_SECONDS", 60, 1, 3600)? as u64;
     let (shutdown, mut changed) = tokio::sync::watch::channel(false);
-    let mut public = tokio::spawn(
-        axum::serve(
-            transport::listener::LimitedListener::new(
-                listener,
-                number("SHIM_MAX_CONNECTIONS", 24000, 1, 1000000)?,
-            ),
-            transport::router(app.clone())
-                .into_make_service_with_connect_info::<transport::listener::Peer>(),
+    let mut listeners = tokio::task::JoinSet::new();
+    let mut tls_handles = Vec::new();
+    let mut server = None;
+    let mut management = None;
+    let connections = number("SHIM_MAX_CONNECTIONS", 24000, 1, 1000000)?;
+    if unified {
+        let tls_addr: SocketAddr = format!(
+            "{}:{}",
+            env("SHIM_TLS_BIND", &host),
+            number("SHIM_TLS_PORT", 18443, 1, 65535)?
         )
-        .with_graceful_shutdown(async move {
-            let _ = changed.changed().await;
-        })
-        .into_future(),
-    );
-    let peer_handle = axum_server::Handle::new();
-    let mut peer_task = None;
-    if let Ok(port) = std::env::var("SHIM_PEER_PORT") {
+        .parse()?;
+        let cert = PathBuf::from(std::env::var("SHIM_TLS_CERT")?);
+        let key = PathBuf::from(std::env::var("SHIM_TLS_KEY")?);
+        let tls = load_tls(&cert, &key).await?;
+        let reload = tls.clone();
+        background.spawn(async move {
+            let mut old = (file_stamp(&cert).await, file_stamp(&key).await);
+            loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let stamps = (file_stamp(&cert).await, file_stamp(&key).await);
+                if old == stamps {
+                    continue;
+                }
+                old = stamps;
+                match load_tls(&cert, &key).await {
+                    Ok(candidate) => reload.reload_from_config(candidate.get_inner()),
+                    Err(_) => {
+                        eprintln!("public TLS reload rejected; retaining last valid certificate")
+                    }
+                }
+            }
+        });
+        let tls_listener = std::net::TcpListener::bind(tls_addr)?;
+        tls_listener.set_nonblocking(true)?;
+        server = Some((tls_listener, tls));
+        management = Some(
+            tokio::net::TcpListener::bind((
+                std::net::Ipv4Addr::LOCALHOST,
+                number("SHIM_MANAGEMENT_PORT", 18081, 1, 65535)? as u16,
+            ))
+            .await?,
+        );
+    }
+    let peer = if let Ok(port) = std::env::var("SHIM_PEER_PORT") {
+        if unified {
+            return Err("the unified writer does not serve legacy history peer requests".into());
+        }
         if app.history.is_none() {
             return Err("peer listener requires history".into());
         }
@@ -315,16 +464,59 @@ async fn run(workers: usize) -> Result<(), Error> {
             std::env::var("SHIM_PEER_TLS_KEY")?,
         )
         .await?;
-        let handle = peer_handle.clone();
-        let router = transport::peer_router(app.clone());
         let listener = std::net::TcpListener::bind(address)?;
         listener.set_nonblocking(true)?;
-        peer_task = Some(tokio::spawn(async move {
+        Some((listener, tls))
+    } else {
+        None
+    };
+    listeners.spawn(
+        axum::serve(
+            transport::listener::LimitedListener::new(listener, connections),
+            transport::router(app.clone())
+                .into_make_service_with_connect_info::<transport::listener::Peer>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = changed.changed().await;
+        })
+        .into_future(),
+    );
+    if let Some((listener, tls)) = server {
+        let handle = axum_server::Handle::new();
+        tls_handles.push(handle.clone());
+        let router = transport::public_router(app.clone(), transport::ingress::Listener::Tls);
+        let acceptor = transport::listener::TlsLimit::new(
+            number("SHIM_TLS_MAX_CONN", 2048, 1, 1000000)?,
+            number("SHIM_TLS_MAX_CONN_PER_IP", 512, 1, 1000000)?,
+        );
+        listeners.spawn(async move {
+            axum_server::from_tcp_rustls(listener, tls)
+                .map(|tls| tls.acceptor(acceptor))
+                .handle(handle)
+                .serve(router.into_make_service_with_connect_info::<transport::listener::Peer>())
+                .await
+        });
+    }
+    if let Some(listener) = management {
+        let mut changed = shutdown.subscribe();
+        listeners.spawn(
+            axum::serve(listener, transport::management_router(app.clone()))
+                .with_graceful_shutdown(async move {
+                    let _ = changed.changed().await;
+                })
+                .into_future(),
+        );
+    }
+    if let Some((listener, tls)) = peer {
+        let handle = axum_server::Handle::new();
+        tls_handles.push(handle.clone());
+        let router = transport::peer_router(app.clone());
+        listeners.spawn(async move {
             axum_server::from_tcp_rustls(listener, tls)
                 .handle(handle)
                 .serve(router.into_make_service())
                 .await
-        }));
+        });
     }
     eprintln!(
         "Rust Shim ready address={address} threads={workers} max_inflight={max_inflight} commit={}",
@@ -335,29 +527,33 @@ async fn run(workers: usize) -> Result<(), Error> {
             .expect("SIGTERM handler");
         tokio::select! {_=tokio::signal::ctrl_c()=>(),_=term.recv()=>()}
     };
-    let peer_ended = async {
-        if let Some(peer) = &mut peer_task {
-            Some(peer.await)
-        } else {
-            std::future::pending().await
-        }
-    };
-    tokio::select! {_=signal=>(),result=&mut public=>{result??;return Err("public listener stopped".into())},_=peer_ended=>{public.abort();return Err("history peer listener stopped".into())}}
+    tokio::select! {
+        _ = signal => (),
+        result = listeners.join_next() => { if let Some(result) = result { result??; } return Err("gateway listener stopped".into()); }
+    }
     let _ = shutdown.send(true);
-    peer_handle.graceful_shutdown(Some(Duration::from_secs(shutdown_seconds)));
-    if tokio::time::timeout(Duration::from_secs(shutdown_seconds), &mut public)
-        .await
-        .is_err()
-    {
-        public.abort();
+    let grace = (!unified).then(|| Duration::from_secs(shutdown_seconds));
+    for handle in tls_handles {
+        handle.graceful_shutdown(grace);
     }
-    if let Some(mut peer) = peer_task {
-        if tokio::time::timeout(Duration::from_secs(shutdown_seconds), &mut peer)
-            .await
-            .is_err()
-        {
-            peer.abort();
-        }
+    let drain = async { while listeners.join_next().await.is_some() {} };
+    if let Some(grace) = grace {
+        let _ = tokio::time::timeout(grace, drain).await;
+    } else {
+        drain.await;
     }
+    background.shutdown().await;
+    drop(app);
     Ok(())
+}
+
+async fn file_stamp(path: &Path) -> Option<std::time::SystemTime> {
+    tokio::fs::metadata(path).await.ok()?.modified().ok()
+}
+async fn load_tls(cert: &Path, key: &Path) -> Result<axum_server::tls_rustls::RustlsConfig, Error> {
+    use axum_server::tls_rustls::RustlsConfig;
+    let config = RustlsConfig::from_pem_file(cert, key).await?;
+    let mut inner = (*config.get_inner()).clone();
+    inner.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(RustlsConfig::from_config(Arc::new(inner)))
 }

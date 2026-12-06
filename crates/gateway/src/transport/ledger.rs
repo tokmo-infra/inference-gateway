@@ -7,7 +7,10 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{
+            AtomicU64,
+            Ordering::{Acquire, Relaxed, Release},
+        },
         mpsc,
     },
 };
@@ -66,6 +69,7 @@ impl Usage {
 }
 #[derive(Default)]
 struct Counters {
+    pending: AtomicU64,
     written: AtomicU64,
     errors: AtomicU64,
     dropped: AtomicU64,
@@ -92,6 +96,7 @@ impl Ledger {
                             worker.errors.fetch_add(1, Relaxed);
                         }
                     }
+                    worker.pending.fetch_sub(1, Release);
                 }
             })?;
         Ok(Self {
@@ -101,13 +106,16 @@ impl Ledger {
         })
     }
     pub fn submit(&self, v: Value) {
+        self.counters.pending.fetch_add(1, Relaxed);
         if self.sender.as_ref().unwrap().try_send(v).is_err() {
             self.counters.dropped.fetch_add(1, Relaxed);
+            self.counters.pending.fetch_sub(1, Release);
         }
     }
     pub fn metrics(&self) -> String {
         format!(
-            "tokmo_shim_ledger_records_total {}\ntokmo_shim_ledger_write_errors_total {}\nshim_ledger_dropped_total {}\n",
+            "shim_ledger_pending_records {}\ntokmo_shim_ledger_records_total {}\ntokmo_shim_ledger_write_errors_total {}\nshim_ledger_dropped_total {}\n",
+            self.counters.pending.load(Acquire),
             self.counters.written.load(Relaxed),
             self.counters.errors.load(Relaxed),
             self.counters.dropped.load(Relaxed)
@@ -157,4 +165,55 @@ fn append(dir: &Path, v: &Value) -> io::Result<()> {
         return Err(e);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod drain_tests {
+    use super::*;
+
+    #[test]
+    fn pending_includes_queued_rows_and_excludes_rejected_submissions() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let counters = Arc::new(Counters::default());
+        let ledger = Ledger {
+            sender: Some(sender),
+            counters: counters.clone(),
+            thread: None,
+        };
+        ledger.submit(Value::Null);
+        ledger.submit(Value::Null);
+        assert_eq!(counters.pending.load(Acquire), 1);
+        assert_eq!(counters.dropped.load(Relaxed), 1);
+        drop(receiver);
+        ledger.submit(Value::Null);
+        assert_eq!(counters.pending.load(Acquire), 1);
+        assert_eq!(counters.dropped.load(Relaxed), 2);
+    }
+
+    #[test]
+    fn joined_writer_accounts_for_every_accepted_record_even_on_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        for (path, expect_ok) in [
+            (tmp.path().to_owned(), true),
+            (tmp.path().join("missing"), false),
+        ] {
+            let ledger = Ledger::start(path).unwrap();
+            let counters = ledger.counters.clone();
+            for n in 0..64 {
+                ledger.submit(Value::from(n));
+            }
+            drop(ledger);
+            assert_eq!(counters.pending.load(Acquire), 0);
+            assert_eq!(
+                counters.written.load(Relaxed),
+                if expect_ok { 64 } else { 0 }
+            );
+            assert_eq!(
+                counters.errors.load(Relaxed),
+                if expect_ok { 0 } else { 64 }
+            );
+            assert_eq!(counters.dropped.load(Relaxed), 0);
+        }
+    }
 }

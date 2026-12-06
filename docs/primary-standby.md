@@ -45,3 +45,5 @@ RUST_SHIM_BINARY="$PWD/target/debug/tokmo-gateway" RUST_SHIM_TEST_BINARY="$RUST_
 ```
 
 The serving tests perform real IPv4/IPv6 HTTP and TLS exchanges on loopback, simulate the up-interface inventories for A2 → A1 → A2, and exercise missing ownership, a late bind failure and restart, rule reload and SSE drain. The synthetic inventory and loopback backend proxy exist only in the Rust test build. These tests do not move an IP or verify production routing or fencing.
+
+For the Rust usage writer, shim_ledger_pending_records counts submitted records that are still being queued or appended. After stopping new admissions and draining connections and handlers, require zero pending and reconcile the written, dropped and write-error counters with the ledger. Zero alone does not prove successful writes, a disk sync, or that another request cannot submit a record. Older binaries that omit this metric have unknown pending state, not zero.

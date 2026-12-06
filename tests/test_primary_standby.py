@@ -176,6 +176,33 @@ class PrimaryStandby(unittest.TestCase):
         self.assertIn(f'http=[2001:db8::10]:{self.http} tls=[2001:db8::10]:{self.tls}', plan)
         self.assertIn('external ownership not verified', plan)
 
+    def test_local_business_ports_require_explicit_roles_on_both_owners(self):
+        wg = '192.0.2.90'
+        self.write('topology', dict(self.inventory, non_identity_addresses=[wg]))
+        review = review_v2('192.0.2.10', wg, '192.0.2.20', '192.0.2.30')
+        review['version'] = 3
+        review['a2_62']['loopback'] = {'http': True, 'tls': False}
+        review['a1_61']['loopback'] = {'http': False, 'tls': True}
+        self.write('reviewed-destinations', review)
+        for (node, mode), local_http in zip(MODES, (True, False)):
+            env = dict(self.env, SHIM_PRIMARY_STANDBY_NODE=node, SHIM_PRIMARY_STANDBY_MODE=mode)
+            plan = self.command('--check-primary-standby', ok=True, env=env)
+            self.assertEqual(f'127.0.0.1:{self.http}' in plan, local_http)
+            self.assertEqual(f'127.0.0.1:{self.tls}' in plan, not local_http)
+            self.assertIn('refusing public bind', self.command('--primary-standby', env=env))
+        for version, roles in ((2, None), (3, None), (3, [True, False]), (3, {'http': True})):
+            bad = copy.deepcopy(review)
+            bad['version'] = version
+            if version == 2:
+                del bad['a2_62']['loopback']
+            bad['a1_61']['loopback'] = roles
+            self.write('reviewed-destinations', bad)
+            self.command('--check-primary-standby')
+        for bad in (dict(review, version=2), dict(review, a1_61={
+                k: v for k, v in review['a1_61'].items() if k != 'loopback'})):
+            self.write('reviewed-destinations', bad)
+            self.command('--check-primary-standby')
+
     def test_multi_preflight_pins_exact_roles_on_each_owner(self):
         wg = '2001:db8::90'
         review = review_v2('192.0.2.10', wg, '192.0.2.20', '192.0.2.30')

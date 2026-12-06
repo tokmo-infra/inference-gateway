@@ -37,6 +37,31 @@ struct NodeReview {
     wireguard: DestinationReview,
     lan: DestinationReview,
     public: DestinationReview,
+    #[serde(default, deserialize_with = "local_roles")]
+    loopback: Option<LocalRoles>,
+}
+
+// The legacy IPv4 business listeners also serve local callers. These flags
+// cannot select an address, establish node identity or authorize a caller.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalRoles {
+    http: bool,
+    tls: bool,
+}
+
+fn local_roles<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<LocalRoles>, D::Error> {
+    struct RolesMap;
+    impl<'de> serde::de::Visitor<'de> for RolesMap {
+        type Value = LocalRoles;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an object with named http and tls boolean fields")
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<LocalRoles, M::Error> {
+            LocalRoles::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    d.deserialize_map(RolesMap).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -327,8 +352,15 @@ impl Candidate {
         match reviewed {
             ReviewedDestinations::Legacy(review) => self.legacy_plan(review),
             ReviewedDestinations::Multi(review) => {
-                if review.version != 2 {
-                    return Err("unsupported reviewed destinations version; expected 2".into());
+                if !matches!(review.version, 2 | 3) {
+                    return Err("unsupported reviewed destinations version; expected 2 or 3".into());
+                }
+                for owner in [&review.a2_62, &review.a1_61] {
+                    if owner.loopback.is_some() != (review.version == 3) {
+                        return Err(
+                            "explicit loopback roles for both owners require version 3".into()
+                        );
+                    }
                 }
                 let anchor = self.inventory.service_ip;
                 let roles = |r: &NodeReview| {
@@ -432,6 +464,15 @@ impl Candidate {
             return Err(format!(
                 "reviewed {node:?} must specify both HTTP and TLS destinations"
             ));
+        }
+        if let Some(local) = review.loopback {
+            let addr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+            if local.http {
+                http.insert(addr);
+            }
+            if local.tls {
+                tls.insert(addr);
+            }
         }
         Ok(self.plan_from_ips(http, tls))
     }

@@ -1,0 +1,5 @@
+# Reasoning effort at the Rust ingress
+
+For the deployed Kimi K3.1 Pro and GLM 5.3 profiles the native grades are `low`, `high`, and `max`. The gateway substitutes `max` for an explicit unknown grade, including a JSON null, number, boolean, array, object, or empty string. This tolerance is a gateway policy. GLM retains its earlier public `none` → `low` mapping; it does not disable thinking. K3.1 retains its default `max` when there is no explicit public or template grade. Conflicting public/template controls and malformed parent objects still follow normal validation.
+
+On DeepSeek, supported aliases and the deployed explicit-null semantics retain their existing meaning; other unsupported grades become `max`. Omitting a control still uses the configured model preset. The public fields are `reasoning_effort` for Chat Completions, `reasoning.effort` for Responses, and `output_config.effort` for Messages. Token counting does not generate output and does not gain a reasoning control. Unprofiled opaque legacy backends (including standalone K3) require a verified native capability contract; do not infer one from the K3.1 name.

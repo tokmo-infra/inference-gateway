@@ -34,31 +34,41 @@ def test_glm_controls_reject_before_dispatch_and_preserve_valid_fields(rust_envi
             async with RustClient({}) as client:
                 controls=[{'thinking':{'type':'disabled'}},{'chat_template_kwargs':{'enable_thinking':False}}]
                 effort_key='reasoning_effort' if api=='chat/completions' else 'reasoning' if api=='responses' else 'output_config'
-                controls.append({effort_key:'off' if api=='chat/completions' else {'effort':'off'}})
+                # Falling back to max must not override a conflicting template grade.
+                controls.append({effort_key:'off' if api=='chat/completions' else {'effort':'off'},
+                                 'chat_template_kwargs':{'reasoning_effort':'high'}})
+                if api != 'chat/completions':
+                    controls.append({effort_key:'off'})  # malformed parent, not an effort grade
                 for control in controls:
                     response=await client.post('/v1/'+api,json=base|control)
                     assert response.status==400,await response.text()
                     await response.read();assert not seen
-                for effort, expected in [(None,'max'),('none','low'),('low','low'),('high','high'),('max','max')]:
+                for effort, expected in [(None,'max'),('none','low'),('low','low'),('high','high'),('max','max'),('off','max')]:
                     body=copy.deepcopy(base)
                     if effort is not None:body[effort_key]=effort if api=='chat/completions' else {'effort':effort}
                     body['thinking']={'type':'enabled','clear_thinking':False}
+                    before = len(seen)
                     response=await client.post('/v1/'+api,json=body)
                     assert response.status==200,await response.text()
                     await response.read()
-                    assert seen[-1]['chat_template_kwargs']=={'enable_thinking':True,'reasoning_effort':expected,'clear_thinking':False}
-                    assert seen[-1]['temperature']==.7 and seen[-1]['top_p']==.8
-                    python_wire = copy.deepcopy(body)
-                    labels = glm_policy.apply(python_wire, api)
-                    assert ('glm:effort:none->low' in labels) == (effort == 'none')
-                    assert python_wire['chat_template_kwargs'] == seen[-1]['chat_template_kwargs']
+                    assert len(seen) == before + 1
+                    wire = seen[-1]
+                    assert wire['chat_template_kwargs']=={'enable_thinking':True,'reasoning_effort':expected,'clear_thinking':False}
+                    assert wire['temperature']==.7 and wire['top_p']==.8
+                    if effort == 'off':
+                        assert 'effort:unsupported->max' in response.headers['x-shim-applied'].split(',')
+                    else:  # Only the Rust ingress normalizes unsupported grades.
+                        python_wire = copy.deepcopy(body)
+                        labels = glm_policy.apply(python_wire, api)
+                        assert ('glm:effort:none->low' in labels) == (effort == 'none')
+                        assert python_wire['chat_template_kwargs'] == wire['chat_template_kwargs']
                     if api=='chat/completions':
-                        assert seen[-1][effort_key] == expected
+                        assert wire[effort_key] == expected
                     elif api!='responses' or model!='glm-5.3':
-                        assert seen[-1][effort_key]['effort'] == expected
+                        assert wire[effort_key]['effort'] == expected
                     if api=='responses':
-                        assert seen[-1]['input'][0]['role']=='system'
-                        if model=='glm-5.3':assert 'effort' not in seen[-1]['reasoning']
+                        assert wire['input'][0]['role']=='system'
+                        if model=='glm-5.3':assert 'effort' not in wire['reasoning']
     asyncio.run(run())
 
 

@@ -71,6 +71,7 @@ class Mock(BaseHTTPRequestHandler):
         data = json.dumps(value).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
+        self.send_header("X-Shim-Route", "synthetic-internal-route")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -219,6 +220,15 @@ def suite(binary, migrate, large=False, drain=0, log_failure=False, media_worker
             assert http(CHAT,"plain",chat())[0] == 403
             assert http(CHAT,"blocked",chat(),headers={"X-Forwarded-For":"127.0.0.2"})[0] == 403
             assert http(CHAT,"plain",chat(),port=plain)[0] == 200
+            client, tls_response = http(CHAT, "a", chat(), headers={"X-Data-Parallel-Rank":"999"}, opened=True)
+            try:
+                assert tls_response.status == 200
+                assert tls_response.getheader("X-Shim-Route") is None
+                assert tls_response.getheader("X-Shim-Applied") is None
+                tls_response.read()
+                assert "x-data-parallel-rank" not in upstream.calls[-1][1]
+            finally:
+                client.close()
             assert http("/metrics",port=plain)[0] == 404
             assert http("/v1/messages", body=chat())[0] == 404
             assert http("/v1/%63hat/completions",body=chat())[0] == 404

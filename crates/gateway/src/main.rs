@@ -62,6 +62,15 @@ fn client(connect_seconds: u64) -> Result<reqwest::Client, Error> {
         .pool_max_idle_per_host(512)
         .tcp_nodelay(true)
         .tcp_keepalive(Duration::from_secs(30));
+    // The loopback test driver can answer an otherwise nonlocal synthetic backend origin.
+    #[cfg(test)]
+    if std::env::var_os("SHIM_TEST_LOCAL_ADDRESSES").is_some()
+        && let Ok(proxy) = std::env::var("SHIM_TEST_BACKEND_PROXY")
+    {
+        let proxy: SocketAddr = proxy.parse()?;
+        assert!(proxy.ip().is_loopback());
+        builder = builder.proxy(reqwest::Proxy::http(format!("http://{proxy}"))?);
+    }
     // reqwest 0.12.28 otherwise installs a hidden 30s TCP_USER_TIMEOUT.
     // It overrides keepalive retries and can abort a recoverable SSE stream.
     // Keep connection liveness checks; model read/total deadlines live in transport.
@@ -147,7 +156,9 @@ mod client_tests {
     }
 }
 fn main() -> Result<(), Error> {
-    if std::env::args().nth(1).as_deref() == Some("--version") {
+    let mut args = std::env::args().skip(1);
+    let arg = args.next();
+    if arg.as_deref() == Some("--version") {
         println!(
             "tokmo-gateway {} {}",
             env!("CARGO_PKG_VERSION"),
@@ -155,6 +166,21 @@ fn main() -> Result<(), Error> {
         );
         return Ok(());
     }
+    gateway(arg.as_deref(), args.next().is_some())
+}
+
+#[cfg(test)]
+#[test]
+fn primary_standby_test_server() {
+    if std::env::var_os("SHIM_TEST_LOCAL_ADDRESSES").is_some() {
+        if let Err(err) = gateway(Some("--primary-standby"), false) {
+            eprintln!("{err}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn gateway(arg: Option<&str>, extra_args: bool) -> Result<(), Error> {
     // Pin one TLS provider so dependency feature unification cannot change it.
     #[allow(deprecated)]
     rustls::crypto::ring::default_provider()
@@ -172,17 +198,16 @@ fn main() -> Result<(), Error> {
         .thread_name("shim-io")
         .enable_all()
         .build()?;
-    runtime.block_on(run(workers))
+    runtime.block_on(run(workers, arg, extra_args))
 }
-async fn run(workers: usize) -> Result<(), Error> {
-    let arg = std::env::args().nth(1);
-    let check = arg.as_deref() == Some("--check-primary-standby");
-    let explicit = check || arg.as_deref() == Some("--primary-standby");
+async fn run(workers: usize, arg: Option<&str>, extra_args: bool) -> Result<(), Error> {
+    let check = arg == Some("--check-primary-standby");
+    let explicit = check || arg == Some("--primary-standby");
     let candidate = Candidate::from_env(explicit)?.map(Arc::new);
-    if candidate.is_some() && std::env::args().len() != (if explicit { 2 } else { 1 }) {
+    if candidate.is_some() && (extra_args || (!explicit && arg.is_some())) {
         return Err("unexpected primary-standby arguments".into());
     }
-    let binds = candidate.as_ref().map(|c| c.binds());
+    let plan = candidate.as_ref().map(|c| c.plan(check)).transpose()?;
     let path = PathBuf::from(env("SHIM_RULES_PATH", "/opt/shim/shim_rules.json"));
     let rules = load_rules(&path, candidate.as_deref())?;
     let tenant = std::env::var("SHIM_BINDING_TENANT")?;
@@ -206,7 +231,7 @@ async fn run(workers: usize) -> Result<(), Error> {
     if unified && placement != "strict-local" {
         return Err("unified ingress requires strict-local history placement".into());
     }
-    if let Some(c) = &candidate {
+    if let Some((c, plan)) = candidate.as_deref().zip(plan.as_ref()) {
         if !unified {
             return Err("primary-standby requires caller policies".into());
         }
@@ -216,13 +241,15 @@ async fn run(workers: usize) -> Result<(), Error> {
                 Path::new(&std::env::var("SHIM_TLS_KEY")?),
             )
             .await?;
-            let (http, tls, management) = c.binds();
+            let http = format_binds(&plan.http);
+            let tls = format_binds(&plan.tls);
+            let management = plan.management;
             println!(
-                "candidate checked: http={http} tls={tls} management={management}; no sockets opened; external ownership not verified"
+                "candidate checked: http={http} tls={tls} management={management}; reviewed destination coverage checked; offline preflight only; no sockets opened; external ownership not verified"
             );
             return Ok(());
         }
-        c.before_bind()?;
+        c.verify_interfaces(plan)?;
     }
     let cluster = if env("SHIM_HISTORY_ENABLE", "0") == "1" {
         let identity = match env("SHIM_HISTORY_IDENTITY", "signed").as_str() {
@@ -362,6 +389,7 @@ async fn run(workers: usize) -> Result<(), Error> {
     });
     let mut background = tokio::task::JoinSet::new();
     let reload = app.clone();
+    let reload_policy = candidate.clone();
     background.spawn(async move {
         let mut previous = std::fs::metadata(&reload.rules_path)
             .and_then(|m| m.modified())
@@ -377,7 +405,7 @@ async fn run(workers: usize) -> Result<(), Error> {
                 continue;
             }
             previous = stamp;
-            let policy = candidate.clone();
+            let policy = reload_policy.clone();
             match tokio::task::spawn_blocking(move || load_rules(&path, policy.as_deref())).await {
                 Ok(Ok(rules)) => {
                     reload.rules.store(Arc::new(rules));
@@ -428,35 +456,37 @@ async fn run(workers: usize) -> Result<(), Error> {
         });
     }
     let host = env("SHIM_HOST", "0.0.0.0");
-    let address: SocketAddr = match binds {
-        Some((http, _, _)) => http,
-        None => format!("{host}:{}", number("SHIM_PORT", 8080, 1, 65535)?).parse()?,
-    };
-    let socket = if address.is_ipv4() {
-        tokio::net::TcpSocket::new_v4()?
-    } else {
-        tokio::net::TcpSocket::new_v6()?
-    };
-    socket.set_reuseaddr(true)?;
-    socket.bind(address)?;
-    let listener = socket.listen(number("SHIM_BACKLOG", 4096, 128, 65535)? as u32)?;
+    let backlog = number("SHIM_BACKLOG", 4096, 128, 65535)? as u32;
     let shutdown_seconds = number("SHIM_SHUTDOWN_SECONDS", 60, 1, 3600)? as u64;
-    let (shutdown, mut changed) = tokio::sync::watch::channel(false);
+    let (shutdown, _) = tokio::sync::watch::channel(false);
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut listeners = tokio::task::JoinSet::new();
     let mut tls_handles = Vec::new();
-    let mut server = None;
-    let mut management = None;
-    let connections = number("SHIM_MAX_CONNECTIONS", 24000, 1, 1000000)?;
-    if unified {
-        let tls_addr: SocketAddr = match binds {
-            Some((_, tls, _)) => tls,
-            None => format!(
-                "{}:{}",
-                env("SHIM_TLS_BIND", &host),
-                number("SHIM_TLS_PORT", 18443, 1, 65535)?
+    let connections = Arc::new(Semaphore::new(number(
+        "SHIM_MAX_CONNECTIONS",
+        24000,
+        1,
+        1000000,
+    )?));
+    let tls_acceptor = if unified {
+        Some(transport::listener::TlsLimit::new(
+            number("SHIM_TLS_MAX_CONN", 2048, 1, 1000000)?,
+            number("SHIM_TLS_MAX_CONN_PER_IP", 512, 1, 1000000)?,
+        ))
+    } else {
+        None
+    };
+    let socket_names = plan
+        .as_ref()
+        .map(|plan| {
+            format!(
+                " tls={} management={}",
+                format_binds(&plan.tls),
+                plan.management
             )
-            .parse()?,
-        };
+        })
+        .unwrap_or_default();
+    let tls = if unified {
         let cert = PathBuf::from(std::env::var("SHIM_TLS_CERT")?);
         let key = PathBuf::from(std::env::var("SHIM_TLS_KEY")?);
         let tls = load_tls(&cert, &key).await?;
@@ -478,18 +508,55 @@ async fn run(workers: usize) -> Result<(), Error> {
                 }
             }
         });
-        let tls_listener = std::net::TcpListener::bind(tls_addr)?;
-        tls_listener.set_nonblocking(true)?;
-        server = Some((tls_listener, tls));
-        let management_addr = match binds {
-            Some((_, _, addr)) => addr,
-            None => SocketAddr::from((
-                std::net::Ipv4Addr::LOCALHOST,
-                number("SHIM_MANAGEMENT_PORT", 18081, 1, 65535)? as u16,
-            )),
+        Some(tls)
+    } else {
+        None
+    };
+    let (http, tls_listeners, management) =
+        if let Some((c, plan)) = candidate.as_deref().zip(plan.as_ref()) {
+            c.verify_interfaces(plan)?;
+            let bound = plan.bind(backlog)?;
+            // Fail before any request task starts if ownership/locality changed while binding.
+            c.verify_interfaces(plan)?;
+            (bound.http, bound.tls, Some(bound.management))
+        } else {
+            let address: SocketAddr =
+                format!("{host}:{}", number("SHIM_PORT", 8080, 1, 65535)?).parse()?;
+            let socket = if address.is_ipv4() {
+                tokio::net::TcpSocket::new_v4()?
+            } else {
+                tokio::net::TcpSocket::new_v6()?
+            };
+            socket.set_reuseaddr(true)?;
+            socket.bind(address)?;
+            let listener = socket.listen(backlog)?;
+            let mut tls_listeners = Vec::new();
+            let mut management = None;
+            if unified {
+                let tls_addr: SocketAddr = format!(
+                    "{}:{}",
+                    env("SHIM_TLS_BIND", &host),
+                    number("SHIM_TLS_PORT", 18443, 1, 65535)?
+                )
+                .parse()?;
+                let listener = std::net::TcpListener::bind(tls_addr)?;
+                listener.set_nonblocking(true)?;
+                tls_listeners.push(listener);
+                management = Some(
+                    tokio::net::TcpListener::bind((
+                        std::net::Ipv4Addr::LOCALHOST,
+                        number("SHIM_MANAGEMENT_PORT", 18081, 1, 65535)? as u16,
+                    ))
+                    .await?,
+                );
+            }
+            (vec![listener], tls_listeners, management)
         };
-        management = Some(tokio::net::TcpListener::bind(management_addr).await?);
-    }
+    let addresses = http
+        .iter()
+        .map(|listener| listener.local_addr())
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let address = format_binds(&addresses);
     let peer = if let Ok(port) = std::env::var("SHIM_PEER_PORT") {
         if unified {
             return Err("the unified writer does not serve legacy history peer requests".into());
@@ -509,32 +576,50 @@ async fn run(workers: usize) -> Result<(), Error> {
     } else {
         None
     };
-    listeners.spawn(
-        axum::serve(
-            transport::listener::LimitedListener::new(listener, connections),
-            transport::router(app.clone())
-                .into_make_service_with_connect_info::<transport::listener::Peer>(),
-        )
-        .with_graceful_shutdown(async move {
-            let _ = changed.changed().await;
-        })
-        .into_future(),
-    );
-    if let Some((listener, tls)) = server {
-        let handle = axum_server::Handle::new();
-        tls_handles.push(handle.clone());
-        let router = transport::public_router(app.clone(), transport::ingress::Listener::Tls);
-        let acceptor = transport::listener::TlsLimit::new(
-            number("SHIM_TLS_MAX_CONN", 2048, 1, 1000000)?,
-            number("SHIM_TLS_MAX_CONN_PER_IP", 512, 1, 1000000)?,
+    let guarded = |router| {
+        if candidate.is_some() {
+            primary_standby::drain_gate(router, shutdown.subscribe())
+        } else {
+            router
+        }
+    };
+    let router = guarded(transport::router(app.clone()));
+    for listener in http {
+        let mut changed = shutdown.subscribe();
+        listeners.spawn(
+            axum::serve(
+                transport::listener::LimitedListener::shared(listener, connections.clone()),
+                router
+                    .clone()
+                    .into_make_service_with_connect_info::<transport::listener::Peer>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = changed.wait_for(|closing| *closing).await;
+            })
+            .into_future(),
         );
-        listeners.spawn(async move {
-            axum_server::from_tcp_rustls(listener, tls)
-                .map(|tls| tls.acceptor(acceptor))
-                .handle(handle)
-                .serve(router.into_make_service_with_connect_info::<transport::listener::Peer>())
-                .await
-        });
+    }
+    if let Some((tls, acceptor)) = tls.zip(tls_acceptor) {
+        let router = guarded(transport::public_router(
+            app.clone(),
+            transport::ingress::Listener::Tls,
+        ));
+        for listener in tls_listeners {
+            let tls = tls.clone();
+            let handle = axum_server::Handle::new();
+            tls_handles.push(handle.clone());
+            let acceptor = acceptor.clone();
+            let service = router
+                .clone()
+                .into_make_service_with_connect_info::<transport::listener::Peer>();
+            listeners.spawn(async move {
+                axum_server::from_tcp_rustls(listener, tls)
+                    .map(|tls| tls.acceptor(acceptor))
+                    .handle(handle)
+                    .serve(service)
+                    .await
+            });
+        }
     }
     if let Some(listener) = management {
         let mut changed = shutdown.subscribe();
@@ -558,24 +643,57 @@ async fn run(workers: usize) -> Result<(), Error> {
         });
     }
     eprintln!(
-        "Rust Shim ready address={address} threads={workers} max_inflight={max_inflight} commit={}",
+        "Rust Shim ready address={address}{socket_names} threads={workers} max_inflight={max_inflight} commit={}",
         option_env!("SHIM_GIT_COMMIT").unwrap_or("development")
     );
     let signal = async {
-        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("SIGTERM handler");
         tokio::select! {_=tokio::signal::ctrl_c()=>(),_=term.recv()=>()}
     };
-    tokio::select! {
-        _ = signal => (),
-        result = listeners.join_next() => { if let Some(result) = result { result??; } return Err("gateway listener stopped".into()); }
+    let monitor = async {
+        if let Some((candidate, plan)) = candidate.as_deref().zip(plan.as_ref())
+            && candidate.is_serving()
+        {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if let Err(err) = candidate.verify_interfaces(plan) {
+                    break Err(format!(
+                        "primary-standby ownership or listener locality lost: {err}"
+                    )
+                    .into());
+                }
+            }
+        } else {
+            std::future::pending::<Result<(), Error>>().await
+        }
+    };
+    let mut outcome: Result<(), Error> = tokio::select! {
+        biased;
+        _ = signal => Ok(()),
+        result = monitor => result,
+        result = listeners.join_next() => match result {
+            Some(Err(err)) => Err(err.into()),
+            Some(Ok(Err(err))) => Err(err.into()),
+            _ => Err("gateway listener stopped".into()),
+        },
+    };
+    shutdown.send_replace(true);
+    if let Err(err) = &outcome {
+        eprintln!("Rust Shim closing all listeners: {err}");
     }
-    let _ = shutdown.send(true);
     let grace = (!unified).then(|| Duration::from_secs(shutdown_seconds));
     for handle in tls_handles {
         handle.graceful_shutdown(grace);
     }
-    let drain = async { while listeners.join_next().await.is_some() {} };
+    let drain = async {
+        while let Some(result) = listeners.join_next().await {
+            if outcome.is_ok() {
+                outcome = match result {
+                    Ok(result) => result.map_err(Into::into),
+                    Err(err) => Err(err.into()),
+                };
+            }
+        }
+    };
     if let Some(grace) = grace {
         let _ = tokio::time::timeout(grace, drain).await;
     } else {
@@ -583,7 +701,15 @@ async fn run(workers: usize) -> Result<(), Error> {
     }
     background.shutdown().await;
     drop(app);
-    Ok(())
+    outcome
+}
+
+fn format_binds(addresses: &[SocketAddr]) -> String {
+    addresses
+        .iter()
+        .map(SocketAddr::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 async fn file_stamp(path: &Path) -> Option<std::time::SystemTime> {

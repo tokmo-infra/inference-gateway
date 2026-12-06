@@ -1,7 +1,9 @@
 """Real launcher/gateway candidate tests; loopback sockets and synthetic inventory only."""
 import contextlib
+import copy
 import hashlib
 import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -9,18 +11,29 @@ import socket
 import ssl
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 
 LAUNCH = Path(__file__).resolve().parents[1] / 'scripts/start-shim'
 BINARY = os.environ.get('RUST_SHIM_BINARY')
+TEST_BINARY = os.environ.get('RUST_SHIM_TEST_BINARY')
 BACKEND = 'http://192.0.2.40:18000'
+MODES = [('A2/62', 'primary'), ('A1/61', 'maintenance-owner')]
 
 
 def rules(model, route=BACKEND):
     return {'model_routes': {model: route}, 'backend_bindings': {model: {
         'target': 'legacy', 'profile': 'fixture', 'version': '1', 'namespace': 'fixture',
-        'endpoints': ['messages']}}}
+        'endpoints': ['messages', 'chat/completions']}}}
+
+
+def review_v2(anchor, wg, lan2, lan1, both=False):
+    def for_node(lan):
+        return {'public': {'http': [anchor], 'tls': [anchor]},
+                'wireguard': {'http': [wg] if both else [], 'tls': [wg]},
+                'lan': {'http': [lan], 'tls': []}}
+    return {'version': 2, 'a2_62': for_node(lan2), 'a1_61': for_node(lan1)}
 
 
 @unittest.skipUnless(BINARY, 'set RUST_SHIM_BINARY to built gateway')
@@ -34,7 +47,7 @@ class PrimaryStandby(unittest.TestCase):
         (root / 'binding').write_bytes(b'k' * 32)
         (root / 'ledger').mkdir()
         (root / 'cert.conf').write_text('[req]\nprompt=no\ndistinguished_name=dn\nx509_extensions=ext\n'
-                                        '[dn]\nCN=localhost\n[ext]\nsubjectAltName=IP:127.0.0.1\n')
+                                        '[dn]\nCN=localhost\n[ext]\nsubjectAltName=IP:127.0.0.1,IP:::1\n')
         subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
                         '-config', 'cert.conf', '-keyout', 'tls.key', '-out', 'cert'], cwd=root,
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
@@ -47,11 +60,15 @@ class PrimaryStandby(unittest.TestCase):
                               a1_61_addresses=['192.0.2.30'], direct_backend_origins=[BACKEND],
                               http_port=self.http, tls_port=self.tls, management_port=self.mgmt)
         self.write('topology', self.inventory)
+        self.reviewed = {'wireguard': ['192.0.2.10'], 'lan': ['192.0.2.10'], 'public': []}
+        self.write('reviewed-destinations', self.reviewed)
         self.write('rules', rules('before'))
         self.write('callers', {'callers': {'fixture': {'listeners': ['plain', 'tls'],
-                   'src_cidrs': ['127.0.0.1/32'], 'paths': ['/v1/models'],
+                   'src_cidrs': ['127.0.0.1/32', '::1/128'],
+                   'paths': ['/v1/models', '/v1/chat/completions'],
                    'key_sha256': [hashlib.sha256(b'fixture').hexdigest()]}}})
         self.env = dict(SHIM_HOME=str(root), SHIM_PRIMARY_STANDBY_CONFIG=str(root/'topology'),
+                        SHIM_PRIMARY_STANDBY_REVIEWED_DESTINATIONS_PATH=str(root/'reviewed-destinations'),
                         SHIM_PRIMARY_STANDBY_NODE='A1/61', SHIM_PRIMARY_STANDBY_MODE='stage',
                         SHIM_RULES_PATH=str(root/'rules'), SHIM_INGRESS_CALLERS_PATH=str(root/'callers'),
                         SHIM_BINDING_KEY_FILE=str(root/'binding'), SHIM_BINDING_TENANT='offline',
@@ -68,15 +85,21 @@ class PrimaryStandby(unittest.TestCase):
         p = subprocess.run([LAUNCH, *args], env=self.env if env is None else env,
                            capture_output=True, text=True, timeout=5)
         self.assertEqual(p.returncode == 0, ok, (args, p.stdout, p.stderr))
+        if not ok:
+            self.assertNotIn('candidate checked:', p.stdout)
         return p.stdout if ok else p.stderr
 
-    def get(self, port, path='/v1/models', key='fixture'):
-        c = (http.client.HTTPSConnection('127.0.0.1', port, context=self.ctx, timeout=1)
-             if port == self.tls else http.client.HTTPConnection('127.0.0.1', port, timeout=1))
+    def connection(self, port, address='127.0.0.1'):
+        return (http.client.HTTPSConnection(address, port, context=self.ctx, timeout=5)
+                if port == self.tls else http.client.HTTPConnection(address, port, timeout=5))
+
+    def get(self, port, path='/v1/models', key='fixture', address='127.0.0.1'):
+        c = self.connection(port, address)
         try:
             c.request('GET', path, headers={'x-api-key': key})
             r = c.getresponse()
-            return r.status, json.loads(r.read())
+            body = r.read()
+            return r.status, json.loads(body) if r.getheader('Content-Type') == 'application/json' else body
         finally:
             c.close()
 
@@ -96,12 +119,93 @@ class PrimaryStandby(unittest.TestCase):
                 self.command(check, env=dict(self.env, **{key:value}))
         self.command('--primary-standby', env={'SHIM_HOME':str(self.root)})
         self.command(env=dict(self.env, SHIM_INGRESS_IMPLEMENTATION='legacy'))
+        self.assertIn('primary-standby inputs require', self.command(env={
+            'SHIM_HOME': str(self.root), 'SHIM_INGRESS_IMPLEMENTATION': 'legacy',
+            'SHIM_PRIMARY_STANDBY_REVIEWED_DESTINATIONS_PATH': str(self.root/'reviewed-destinations'),
+        }))
         env = self.env.copy()
         del env['SHIM_INGRESS_CALLERS_PATH']
         self.command(check, env=env)
         for port in (self.http, self.tls, self.mgmt):
             with socket.socket() as s:
                 self.assertNotEqual(s.connect_ex(('127.0.0.1', port)), 0)
+
+    def test_preflight_requires_independent_destination_review(self):
+        key = 'SHIM_PRIMARY_STANDBY_REVIEWED_DESTINATIONS_PATH'
+        check = '--check-primary-standby'
+        self.assertIn('reviewed destination coverage checked', self.command(check, ok=True))
+        env = self.env.copy()
+        del env[key]
+        self.assertIn(f'missing {key}', self.command(check, env=env))
+        self.assertIn('absolute path', self.command(check, env=dict(self.env, **{key: 'reviewed'})))
+        self.assertIn('cannot read reviewed destinations', self.command(
+            check, env=dict(self.env, **{key: str(self.root/'missing')})))
+        for reviewed in ({'wireguard': ['192.0.2.10'], 'public': []},
+                         {'wireguard': ['192.0.2.10'], 'lan': ['192.0.2.10']},
+                         dict(self.reviewed, lan=[]), dict(self.reviewed, wireguard=[]),
+                         dict(self.reviewed, lan=['192.0.2.0/24']), dict(self.reviewed, lan=['lan.invalid'])):
+            with self.subTest(reviewed=reviewed):
+                self.write('reviewed-destinations', reviewed)
+                self.assertIn('reviewed', self.command(check))
+
+    def test_review_refuses_uncovered_destinations_before_public_start(self):
+        for path, address, reason in [
+            ('lan', '192.0.2.11', 'not covered by service_ip'),
+            ('wireguard', '2001:db8::10', 'not covered by service_ip'),
+            ('public', '192.0.2.12', 'not covered by service_ip'),
+            ('lan', '0.0.0.0', 'not an allowed unicast IP'),
+            ('wireguard', '::', 'not an allowed unicast IP'),
+            ('lan', '::ffff:192.0.2.10', 'not an allowed unicast IP'),
+        ]:
+            with self.subTest(path=path, address=address):
+                # An additional destination must not be hidden by an already covered IP.
+                self.write('reviewed-destinations', dict(self.reviewed, **{path: ['192.0.2.10', address]}))
+                self.assertIn(reason, self.command('--check-primary-standby'))
+                for node, mode in [('A2/62', 'primary'), ('A1/61', 'maintenance-owner')]:
+                    env = dict(self.env, SHIM_PRIMARY_STANDBY_NODE=node, SHIM_PRIMARY_STANDBY_MODE=mode)
+                    self.assertIn(reason, self.command('--primary-standby', env=env))
+
+    def test_preflight_supports_a_single_ipv6_address(self):
+        self.write('topology', dict(self.inventory, service_ip='2001:db8::10'))
+        self.write('reviewed-destinations', {
+            'wireguard': ['2001:db8::10'], 'lan': ['2001:0db8:0:0:0:0:0:10'], 'public': ['2001:db8::10'],
+        })
+        env = dict(self.env, SHIM_PRIMARY_STANDBY_NODE='A2/62', SHIM_PRIMARY_STANDBY_MODE='primary')
+        plan = self.command('--check-primary-standby', ok=True, env=env)
+        self.assertIn(f'http=[2001:db8::10]:{self.http} tls=[2001:db8::10]:{self.tls}', plan)
+        self.assertIn('external ownership not verified', plan)
+
+    def test_multi_preflight_pins_exact_roles_on_each_owner(self):
+        wg = '2001:db8::90'
+        review = review_v2('192.0.2.10', wg, '192.0.2.20', '192.0.2.30')
+        # Repeated roles across paths collapse to one socket; a repeated literal inside a list fails.
+        review['a2_62']['lan']['tls'] = [wg]
+        self.write('topology', dict(self.inventory, non_identity_addresses=[wg, '192.0.2.98']))
+        self.write('reviewed-destinations', review)
+        for (node, mode), lan in zip(MODES, ('192.0.2.20', '192.0.2.30')):
+            env = dict(self.env, SHIM_PRIMARY_STANDBY_NODE=node, SHIM_PRIMARY_STANDBY_MODE=mode)
+            result = self.command('--check-primary-standby', ok=True, env=env)
+            self.assertIn(f'http=192.0.2.10:{self.http},{lan}:{self.http} '
+                          f'tls=192.0.2.10:{self.tls},[{wg}]:{self.tls} management=127.0.0.1:{self.mgmt}', result)
+        env = dict(self.env, SHIM_PRIMARY_STANDBY_NODE='A2/62', SHIM_PRIMARY_STANDBY_MODE='primary')
+        cases = [
+            ('public', 'tls', [], 'listener roles must match'),
+            ('wireguard', 'tls', [], 'at least one HTTP or TLS'),
+            ('lan', 'http', ['192.0.2.20'], 'not an allowed inventory address'),
+            ('wireguard', 'tls', ['192.0.2.30'], 'must not establish node identity'),
+            ('wireguard', 'tls', ['::'], 'not an allowed inventory address'),
+            ('wireguard', 'tls', ['::ffff:192.0.2.10'], 'not an allowed inventory address'),
+            ('wireguard', 'tls', [wg, '2001:0db8:0:0:0:0:0:90'], 'duplicate reviewed'),
+        ]
+        for path, role, addresses, error in cases:
+            with self.subTest(path=path, role=role, addresses=addresses):
+                invalid = copy.deepcopy(review)
+                invalid['a1_61'][path][role] = addresses
+                self.write('reviewed-destinations', invalid)
+                self.assertIn(error, self.command('--check-primary-standby', env=env))
+        del review['a1_61']['lan']['tls']
+        self.write('reviewed-destinations', review)
+        self.assertIn('invalid reviewed destinations', self.command('--check-primary-standby', env=env))
 
     def test_forbidden_routes_before_binding(self):
         for ip in ['192.0.2.10', '192.0.2.20', '192.0.2.30', '192.0.2.99', '127.0.0.1', 'shim.invalid']:
@@ -118,9 +222,11 @@ class PrimaryStandby(unittest.TestCase):
     def test_staged_listeners_and_reload(self):
         plan = self.command('--check-primary-standby', ok=True)
         self.assertIn(f'http=127.0.0.1:{self.http} tls=127.0.0.1:{self.tls}', plan)
+        env = dict(self.env, SHIM_INGRESS_IMPLEMENTATION='primary-standby')
+        del env['SHIM_PRIMARY_STANDBY_REVIEWED_DESTINATIONS_PATH']
         log_path = self.root/'log'
         with log_path.open('w') as log:
-            proc = subprocess.Popen([LAUNCH], env=dict(self.env, SHIM_INGRESS_IMPLEMENTATION='primary-standby'),
+            proc = subprocess.Popen([LAUNCH], env=env,
                                     stdout=log, stderr=subprocess.STDOUT)
         def until(fn):
             deadline = time.monotonic() + 8
@@ -152,6 +258,167 @@ class PrimaryStandby(unittest.TestCase):
         finally:
             if proc.poll() is None:
                 proc.kill(); proc.wait()
+
+    def serving_fixture(self):
+        if not TEST_BINARY:
+            self.skipTest('set RUST_SHIM_TEST_BINARY to the cargo test gateway executable')
+        self.anchor, self.wg = '127.0.0.1', '::1'
+        self.write('topology', dict(self.inventory, service_ip=self.anchor, non_identity_addresses=[self.wg]))
+        self.multi = review_v2(self.anchor, self.wg, self.anchor, self.anchor, both=True)
+        self.write('reviewed-destinations', self.multi)
+        # Both IP families use real loopback sockets; test identities are never bound or contacted.
+        self.interfaces = [[self.anchor, self.wg, '192.0.2.20'], [self.anchor, self.wg, '192.0.2.30']]
+        self.test_command = [TEST_BINARY, '--exact', 'primary_standby_test_server', '--nocapture']
+
+    def serving_env(self, node, name='addresses'):
+        label, mode = MODES[node]
+        return dict(self.env, SHIM_PRIMARY_STANDBY_NODE=label, SHIM_PRIMARY_STANDBY_MODE=mode,
+                    SHIM_TEST_LOCAL_ADDRESSES=str(self.root/name))
+
+    def failed_start(self, env, reason):
+        p = subprocess.run(self.test_command, env=env, capture_output=True, text=True, timeout=8)
+        self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn(reason, p.stderr)
+        self.assertNotIn('Rust Shim ready', p.stderr)
+
+    @contextlib.contextmanager
+    def listening(self, env):
+        with (self.root/'serving.log').open('w') as log:
+            proc = subprocess.Popen(self.test_command, env=env, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            self.wait_until(lambda: self.get(self.mgmt, '/shim_health')[1]['runtime'] == 'rust', proc)
+            yield proc
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+
+    def wait_until(self, condition, proc):
+        deadline = time.monotonic() + 8
+        while proc.poll() is None and time.monotonic() < deadline:
+            try:
+                if condition():
+                    return
+            except OSError:
+                pass
+            time.sleep(.04)
+        self.fail((self.root/'serving.log').read_text())
+
+    def reachable(self, address, port):
+        with socket.socket(socket.AF_INET6 if ':' in address else socket.AF_INET) as s:
+            s.settimeout(.25)
+            return s.connect_ex((address, port)) == 0
+
+    def test_multi_owner_handoff_and_retry_after_partial_bind(self):
+        self.serving_fixture()
+        # The shared address exists on the standby, but only the serving node has the anchor.
+        self.write('other', self.interfaces[1][1:])
+        self.failed_start(self.serving_env(1, 'other'), 'exclusive service_ip anchor')
+        self.write('addresses', self.interfaces[0][::2])
+        self.failed_start(self.serving_env(0), 'is not on a local up interface')
+        self.write('addresses', self.interfaces[0])
+        self.failed_start(self.serving_env(1), 'declared node identity')
+        for address, port, role in [(self.wg, self.tls, 'TLS'), (self.anchor, self.mgmt, 'management')]:
+            with self.subTest(role=role), socket.create_server(
+                (address, port), family=socket.AF_INET6 if ':' in address else socket.AF_INET
+            ):
+                self.failed_start(self.serving_env(0), f'cannot bind {role} listener')
+                self.assertFalse(self.reachable(self.anchor, self.http))
+                self.assertFalse(self.reachable(self.wg, self.http))
+                self.assertFalse(self.reachable(self.anchor, self.tls))
+
+        for owner in (0, 1, 0):
+            self.write('addresses', self.interfaces[owner])
+            with self.listening(self.serving_env(owner)) as proc:
+                for address in (self.anchor, self.wg):
+                    for port in (self.http, self.tls):
+                        self.assertEqual(self.get(port, address=address)[0], 200)
+                        self.assertEqual(self.get(port, key='wrong', address=address)[0], 403)
+                    self.assertEqual(self.get(self.tls, '/metrics', address=address)[0], 404)
+                self.assertFalse(self.reachable(self.wg, self.mgmt))
+                self.failed_start(self.serving_env(owner), 'cannot bind HTTP listener')
+                proc.terminate()
+                self.assertEqual(proc.wait(timeout=8), 0)
+            self.assertFalse(self.reachable(self.wg, self.tls))
+
+    def test_multi_does_not_bind_unreviewed_protocols(self):
+        self.serving_fixture()
+        self.write('addresses', self.interfaces[0])
+        for node in ('a2_62', 'a1_61'):
+            self.multi[node]['public']['http'] = []
+            self.multi[node]['wireguard']['tls'] = []
+            self.multi[node]['lan']['http'] = []
+        self.write('reviewed-destinations', self.multi)
+        with self.listening(self.serving_env(0)) as proc:
+            self.assertEqual(self.get(self.tls, address=self.anchor)[0], 200)
+            self.assertEqual(self.get(self.http, address=self.wg)[0], 200)
+            self.assertFalse(self.reachable(self.anchor, self.http))
+            self.assertFalse(self.reachable(self.wg, self.tls))
+            self.assertFalse(self.reachable(self.wg, self.mgmt))
+            proc.terminate()
+            self.assertEqual(proc.wait(timeout=8), 0)
+
+    def test_multi_reload_and_drain_sse_when_anchor_is_lost(self):
+        self.serving_fixture()
+        self.write('addresses', self.interfaces[0])
+        release = threading.Event()
+        calls = []
+
+        class Proxy(BaseHTTPRequestHandler):
+            def do_POST(handler):
+                calls.append(handler.path)
+                handler.rfile.read(int(handler.headers['Content-Length']))
+                handler.send_response(200)
+                handler.send_header('Content-Type', 'text/event-stream')
+                handler.end_headers()
+                handler.wfile.write(b'data: {"id":"local","object":"chat.completion.chunk","model":"after",'
+                                    b'"choices":[{"index":0,"delta":{"content":"before-drain"},"finish_reason":null}]}\n\n')
+                handler.wfile.flush()
+                if release.wait(12):
+                    handler.wfile.write(b'data: {"id":"local","object":"chat.completion.chunk","model":"after",'
+                                        b'"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
+                                        b'data: [DONE]\n\n')
+
+            def log_message(self, *_args):
+                pass
+
+        with ThreadingHTTPServer(('127.0.0.1', 0), Proxy) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            env = dict(self.serving_env(0), SHIM_TEST_BACKEND_PROXY=f'127.0.0.1:{server.server_port}')
+            try:
+                with self.listening(env) as proc:
+                    # A topology edit doesn't replace the live plan; rule reloads reach every listener.
+                    invalid = copy.deepcopy(self.multi)
+                    invalid['a2_62']['wireguard']['tls'] = ['::']
+                    self.write('reviewed-destinations', invalid)
+                    self.write('rules', rules('after'))
+                    self.wait_until(lambda: self.get(self.tls, address=self.wg)[1]['data'][0]['id'] == 'after', proc)
+                    for address in (self.anchor, self.wg):
+                        for port in (self.http, self.tls):
+                            self.assertEqual(self.get(port, address=address)[1]['data'][0]['id'], 'after')
+                    self.failed_start(env, 'not an allowed inventory address')
+                    with contextlib.closing(self.connection(self.tls, self.wg)) as c:
+                        c.request('POST', '/v1/chat/completions', json.dumps({
+                            'model': 'after', 'stream': True,
+                            'messages': [{'role': 'user', 'content': 'offline'}],
+                        }), {'x-api-key': 'fixture', 'content-type': 'application/json'})
+                        r = c.getresponse()
+                        self.assertEqual(r.status, 200, r.read() if r.status != 200 else '')
+                        self.assertIn(b'before-drain', r.readline())
+                        self.write('addresses', self.interfaces[0][1:])
+                        self.wait_until(lambda: all(not self.reachable(a, p)
+                                        for a in (self.anchor, self.wg) for p in (self.http, self.tls)), proc)
+                        self.assertIsNone(proc.poll(), 'active SSE must keep the process alive')
+                        release.set()
+                        self.assertIn(b'[DONE]', r.read())
+                    self.assertNotEqual(proc.wait(timeout=8), 0)
+                    self.assertIn('ownership or listener locality lost', (self.root/'serving.log').read_text())
+                self.assertEqual(len(calls), 1, calls)
+            finally:
+                release.set()
+                server.shutdown()
+                worker.join()
 
 
 if __name__ == '__main__':

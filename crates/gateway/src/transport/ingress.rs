@@ -39,17 +39,22 @@ struct File {
 fn default_status() -> u16 {
     403
 }
-fn default_listeners() -> Vec<Listener> {
-    vec![Listener::Plain]
+// A present null is invalid, just like the former required array type.
+fn present_vec<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<Vec<T>>, D::Error> {
+    Vec::deserialize(d).map(Some)
 }
 #[derive(Clone, Deserialize, PartialEq)]
 #[serde(default)]
 struct Policy {
-    key_sha256: Vec<String>,
+    #[serde(deserialize_with = "present_vec")]
+    key_sha256: Option<Vec<String>>,
     src_cidrs: Vec<IpNet>,
-    #[serde(default = "default_listeners")]
-    listeners: Vec<Listener>,
+    #[serde(deserialize_with = "present_vec")]
+    listeners: Option<Vec<Listener>>,
     allow_keyless_src: bool,
+    plain_source_compat: bool,
     paths: Option<Vec<String>>,
     models: Option<Vec<String>>,
     max_concurrency: usize,
@@ -63,10 +68,11 @@ struct Policy {
 impl Default for Policy {
     fn default() -> Self {
         Self {
-            key_sha256: vec![],
+            key_sha256: None,
             src_cidrs: vec![],
-            listeners: default_listeners(),
+            listeners: None,
             allow_keyless_src: false,
+            plain_source_compat: false,
             paths: None,
             models: None,
             max_concurrency: 0,
@@ -77,6 +83,47 @@ impl Default for Policy {
             deepseek_large_media: false,
             force_include_usage: false,
         }
+    }
+}
+impl Policy {
+    fn listeners(&self) -> &[Listener] {
+        self.listeners.as_deref().unwrap_or(&[Listener::Plain])
+    }
+    fn valid_auth(&self) -> bool {
+        if !self.plain_source_compat {
+            return self.allow_keyless_src
+                || self.key_sha256.as_ref().is_some_and(|v| !v.is_empty());
+        }
+        // An old binary ignores the new field. Missing keys and disabled legacy
+        // keyless auth deliberately make this row invalid to its old parser.
+        let [source] = self.src_cidrs.as_slice() else {
+            return false;
+        };
+        let ip = source.addr();
+        !self.allow_keyless_src
+            && self.key_sha256.is_none()
+            && self.listeners.as_deref() == Some(&[Listener::Plain][..])
+            && source.prefix_len() == if ip.is_ipv4() { 32 } else { 128 }
+            && ip == ip.to_canonical()
+            && !ip.is_unspecified()
+            && !ip.is_multicast()
+            && !matches!(ip, IpAddr::V4(v) if v.is_broadcast())
+            && self.paths.as_ref().is_some_and(|v| {
+                v.iter().all(|p| {
+                    matches!(
+                        p.as_str(),
+                        "/v1/models"
+                            | "/v1/chat/completions"
+                            | "/v1/responses"
+                            | "/v1/messages"
+                            | "/v1/messages/count_tokens"
+                    )
+                })
+            })
+            && self.models.as_ref().is_some_and(|v| {
+                v.iter()
+                    .all(|s| !s.is_empty() && s.trim() == s && !s.contains('*'))
+            })
     }
 }
 struct Caller {
@@ -95,12 +142,14 @@ pub struct Registry {
     missing_status: u16,
     by_name: BTreeMap<String, Arc<Caller>>,
     by_digest: HashMap<[u8; 32], Arc<Caller>>,
+    plain_sources: HashMap<IpAddr, Arc<Caller>>,
 }
 #[derive(Clone)]
 pub struct VerifiedCaller {
     caller: Arc<Caller>,
     pub listener: Listener,
     pub auth: &'static str,
+    request_scope: Option<uuid::Uuid>,
 }
 fn error(status: u16, code: &str, message: &str) -> ApiError {
     ApiError {
@@ -132,6 +181,7 @@ impl Registry {
             missing_status: file.auth_fail_status,
             by_name: BTreeMap::new(),
             by_digest: HashMap::new(),
+            plain_sources: HashMap::new(),
         };
         for (name, policy) in file.callers {
             if (name.is_empty()
@@ -139,10 +189,10 @@ impl Registry {
                 || !name
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)))
-                || policy.listeners.is_empty()
+                || policy.listeners().is_empty()
                 || policy.src_cidrs.is_empty()
                 || policy.src_cidrs.iter().any(|n| n.addr() != n.network())
-                || policy.key_sha256.is_empty() && !policy.allow_keyless_src
+                || !policy.valid_auth()
                 || [
                     policy.max_pending.unwrap_or(0),
                     policy.max_queue,
@@ -194,14 +244,28 @@ impl Registry {
                 name: name.clone(),
                 policy,
             });
-            for h in &caller.policy.key_sha256 {
+            for h in caller.policy.key_sha256.iter().flatten() {
                 let mut digest = [0; 32];
                 hex::decode_to_slice(h, &mut digest).map_err(|_| "invalid caller key hash")?;
                 if result.by_digest.insert(digest, caller.clone()).is_some() {
                     return Err("duplicate caller key hash");
                 }
             }
+            if caller.policy.plain_source_compat {
+                result
+                    .plain_sources
+                    .insert(caller.policy.src_cidrs[0].addr(), caller.clone());
+            }
             result.by_name.insert(name, caller);
+        }
+        for (source, compat) in &result.plain_sources {
+            if result.by_name.values().any(|other| {
+                !Arc::ptr_eq(compat, other)
+                    && other.policy.listeners().contains(&Listener::Plain)
+                    && other.matches(*source)
+            }) {
+                return Err("plain compatibility source overlaps another plain caller");
+            }
         }
         let keyless: Vec<_> = result
             .by_name
@@ -211,9 +275,9 @@ impl Registry {
         for (i, c) in keyless.iter().enumerate() {
             for other in &keyless[..i] {
                 if c.policy
-                    .listeners
+                    .listeners()
                     .iter()
-                    .any(|l| other.policy.listeners.contains(l))
+                    .any(|l| other.policy.listeners().contains(l))
                     && c.policy.src_cidrs.iter().any(|a| {
                         other
                             .policy
@@ -255,13 +319,35 @@ impl Registry {
                     .map(|_| v[7..].trim())
             })
             .filter(|v| !v.is_empty());
-        let key = bearer
-            .or(one("x-tokmo-caller-key")?.filter(|v| !v.is_empty()))
-            .or(one("x-api-key")?.filter(|v| !v.is_empty()));
-        let (caller, auth) = if let Some(key) = key {
-            let caller = (key.len() <= 512)
+        let caller_key = one("x-tokmo-caller-key")?.filter(|v| !v.is_empty());
+        let api_key = one("x-api-key")?.filter(|v| !v.is_empty());
+        let lookup = |key: &str| {
+            (key.len() <= 512)
                 .then(|| <[u8; 32]>::from(Sha256::digest(key.as_bytes())))
-                .and_then(|h| self.by_digest.get(&h));
+                .and_then(|h| self.by_digest.get(&h))
+        };
+        if listener == Listener::Plain
+            && let Some(caller) = self.plain_sources.get(&source)
+        {
+            // All three slots matter here: a lower-priority registered key must
+            // never be masked by an unverified credential and downgraded.
+            if [bearer, caller_key, api_key]
+                .into_iter()
+                .flatten()
+                .any(|k| lookup(k).is_some())
+            {
+                return Err(deny(self.missing_status, "invalid_caller_key"));
+            }
+            return Ok(VerifiedCaller {
+                caller: caller.clone(),
+                listener,
+                auth: "plain_source_compat",
+                request_scope: Some(uuid::Uuid::new_v4()),
+            });
+        }
+        let key = bearer.or(caller_key).or(api_key);
+        let (caller, auth) = if let Some(key) = key {
+            let caller = lookup(key);
             (
                 caller.ok_or_else(|| deny(self.missing_status, "invalid_caller_key"))?,
                 "key",
@@ -269,7 +355,7 @@ impl Registry {
         } else {
             let caller = self.by_name.values().find(|c| {
                 c.policy.allow_keyless_src
-                    && c.policy.listeners.contains(&listener)
+                    && c.policy.listeners().contains(&listener)
                     && c.matches(source)
             });
             (
@@ -277,7 +363,7 @@ impl Registry {
                 "src",
             )
         };
-        if !caller.policy.listeners.contains(&listener) {
+        if !caller.policy.listeners().contains(&listener) {
             return Err(deny(403, "listener_not_allowed"));
         }
         if !caller.matches(source) {
@@ -287,6 +373,7 @@ impl Registry {
             caller: caller.clone(),
             listener,
             auth,
+            request_scope: None,
         })
     }
 }
@@ -295,7 +382,13 @@ impl VerifiedCaller {
         &self.caller.name
     }
     pub fn tenant(&self, deployment: &str, key: &[u8]) -> String {
+        if let Some(nonce) = self.request_scope {
+            return opaque_id(key, "plain-request/v1", &[deployment, &nonce.to_string()]);
+        }
         opaque_id(key, "ingress-channel/v1", &[deployment, self.name()])
+    }
+    pub fn ephemeral(&self) -> bool {
+        self.request_scope.is_some()
     }
     pub fn path_allowed(&self, path: &str) -> bool {
         let listed = self
@@ -373,5 +466,119 @@ impl VerifiedCaller {
         .map_err(|_| busy())?
         .map(Some)
         .map_err(|_| busy())
+    }
+}
+
+#[cfg(test)]
+mod compat_tests {
+    use super::*;
+    use serde_json::{Value, json};
+    fn source() -> Value {
+        json!({"plain_source_compat":true,"src_cidrs":["192.0.2.5/32"],"listeners":["plain"],"paths":["/v1/responses"],"models":["test"]})
+    }
+    fn keyed() -> Value {
+        json!({"key_sha256":[hex::encode(Sha256::digest(b"known"))],"src_cidrs":["192.0.2.5/32"],"listeners":["tls"]})
+    }
+    fn parse(rows: Value) -> Result<Registry, &'static str> {
+        Registry::parse(&serde_json::to_vec(&json!({"callers":rows})).unwrap(), None)
+    }
+    #[test]
+    fn compat_requires_explicit_nonoverlapping_source_and_acl() {
+        let good = source();
+        for field in [
+            "plain_source_compat",
+            "src_cidrs",
+            "listeners",
+            "paths",
+            "models",
+        ] {
+            let mut bad = good.clone();
+            bad.as_object_mut().unwrap().remove(field);
+            assert!(parse(json!({"c":bad})).is_err(), "{field}");
+        }
+        for (field, value) in [
+            ("allow_keyless_src", json!(true)),
+            ("key_sha256", json!([])),
+            ("key_sha256", json!([hex::encode(Sha256::digest(b"key"))])),
+            ("listeners", json!(["tls", "plain"])),
+            ("src_cidrs", json!(["192.0.2.0/24"])),
+            ("src_cidrs", json!(["192.0.2.5/32", "192.0.2.6/32"])),
+            ("paths", json!(["*"])),
+            ("models", json!(["*"])),
+        ] {
+            let mut bad = good.clone();
+            bad[field] = value;
+            assert!(parse(json!({"c":bad})).is_err(), "{field}");
+        }
+        let mut v6 = good.clone();
+        v6["src_cidrs"] = json!(["2001:db8::1/128"]);
+        assert!(parse(json!({"v6":v6})).is_ok());
+        let mut empty = good.clone();
+        empty["paths"] = json!([]);
+        empty["models"] = json!([]);
+        let c = parse(json!({"c":empty}))
+            .unwrap()
+            .authenticate(
+                &HeaderMap::new(),
+                "192.0.2.5".parse().unwrap(),
+                Listener::Plain,
+            )
+            .unwrap();
+        assert!(!c.path_allowed("/v1/responses") && !c.model_allowed("test"));
+        let mut overlapping = keyed();
+        overlapping["listeners"] = json!(["plain"]);
+        overlapping["src_cidrs"] = json!(["192.0.2.0/24"]);
+        for other in [
+            overlapping,
+            good.clone(),
+            json!({"allow_keyless_src":true,"src_cidrs":["192.0.2.5/32"]}),
+        ] {
+            assert!(parse(json!({"c":good,"o":other})).is_err());
+        }
+        assert!(parse(json!({"c":good,"tls":keyed()})).is_ok());
+    }
+    #[test]
+    fn known_credentials_never_fall_back_and_only_compat_is_ephemeral() {
+        let r=parse(json!({"c":source(),"t":keyed(),"old":{"allow_keyless_src":true,"src_cidrs":["192.0.2.6/32"]}})).unwrap();
+        let ip = "192.0.2.5".parse().unwrap();
+        let mut h = HeaderMap::new();
+        h.insert("authorization", "Bearer unverified".parse().unwrap());
+        for (name, value) in [
+            ("x-api-key", "known"),
+            ("x-tokmo-caller-key", "known"),
+            ("authorization", "Bearer known"),
+        ] {
+            let mut mixed = h.clone();
+            mixed.insert(name, value.parse().unwrap());
+            assert!(r.authenticate(&mixed, ip, Listener::Plain).is_err());
+        }
+        let mut duplicate = h.clone();
+        duplicate.append("authorization", "Bearer other".parse().unwrap());
+        assert!(r.authenticate(&duplicate, ip, Listener::Plain).is_err());
+        for headers in [&h, &HeaderMap::new()] {
+            let first = r.authenticate(headers, ip, Listener::Plain).unwrap();
+            let second = r.authenticate(headers, ip, Listener::Plain).unwrap();
+            assert!(first.ephemeral());
+            assert_eq!(first.tenant("d", b"k"), first.clone().tenant("d", b"k"));
+            assert_ne!(first.tenant("d", b"k"), second.tenant("d", b"k"));
+            assert!(r.authenticate(headers, ip, Listener::Tls).is_err());
+            assert!(
+                r.authenticate(headers, "192.0.2.7".parse().unwrap(), Listener::Plain)
+                    .is_err()
+            );
+        }
+        h.insert("authorization", "Bearer known".parse().unwrap());
+        let t = r.authenticate(&h, ip, Listener::Tls).unwrap();
+        assert_eq!(t.auth, "key");
+        assert!(!t.ephemeral());
+        let old = r
+            .authenticate(
+                &HeaderMap::new(),
+                "192.0.2.6".parse().unwrap(),
+                Listener::Plain,
+            )
+            .unwrap();
+        assert_eq!(old.auth, "src");
+        assert!(!old.ephemeral());
     }
 }

@@ -6,6 +6,7 @@ pub mod ingress;
 pub mod ledger;
 pub mod listener;
 pub mod metrics;
+mod plain_compat;
 use crate::{
     backends,
     config::{Rules, Target},
@@ -860,6 +861,10 @@ async fn process_inner(
     if !body.is_object() {
         return Err(ApiError::invalid("", "Request body must be an object."));
     }
+    let anonymous = caller
+        .as_ref()
+        .is_some_and(ingress::VerifiedCaller::ephemeral);
+    let anonymous_response = anonymous && api == Api::Responses;
     let model = rules.resolve(
         body["model"]
             .as_str()
@@ -889,6 +894,9 @@ async fn process_inner(
         });
     }
     let family = Family::resolve(&model, binding.model_family.as_deref());
+    if anonymous_response {
+        plain_compat::stateless_input(&mut body)?;
+    }
     obs.diagnostic
         .received(&body, api, binding.target == Target::Router);
     if family == Family::Kimi && obs.inbytes > 100_000_000 {
@@ -928,11 +936,24 @@ async fn process_inner(
         (d, _) => d,
     };
     let mut bound = backends::bind(binding, &model, tenant, &app.key, &obs.id, &parts.headers)?;
+    if anonymous && binding.target == Target::Dynamo && binding.session_affinity_header.is_some() {
+        // A configured session route gets one request's lifetime, even if the
+        // caller sent no session header. Never use the source as a session ID.
+        let session = backends::opaque_id(
+            &app.key,
+            "plain-request-session/v1",
+            &[tenant, &binding.namespace],
+        );
+        bound
+            .headers
+            .insert("x-dynamo-session-id", header(&session));
+        bound.session = Some(session);
+    }
     let public_tls = caller
         .as_ref()
         .is_some_and(|c| c.listener == ingress::Listener::Tls);
-    if public_tls {
-        // Keep the legacy TLS allowlist, plus protocol headers for native Messages.
+    if public_tls || anonymous {
+        // Unverified source clients also get only these known protocol headers.
         // bind has already rebuilt upstream auth and the scoped identity headers.
         bound.headers.retain(|name, _| {
             matches!(
@@ -959,7 +980,7 @@ async fn process_inner(
             }
         }
         let mut turn = None;
-        if api == Api::Responses {
+        if api == Api::Responses && !anonymous {
             // Native backends may use a shared history. Only public Shim-owned
             // history has a verified per-channel authorization boundary.
             if caller.is_some() && binding.history_owner(&model) == "backend" {
@@ -1045,6 +1066,9 @@ async fn process_inner(
         } else {
             None
         };
+        if anonymous {
+            plain_compat::finish_wire(&mut body, api, binding.target, tenant);
+        }
         let up = rules
             .route(&model, bound.session.as_deref().unwrap_or(""), "")
             .to_owned();
@@ -1239,6 +1263,9 @@ async fn process_inner(
         if kimi_stateless {
             projector.response_metadata = crate::models::kimi::stateless_response_metadata();
         }
+        if anonymous_response {
+            plain_compat::stateless_metadata(&mut projector.response_metadata);
+        }
         return Ok((
             response
                 .body(Body::empty())
@@ -1286,6 +1313,9 @@ async fn process_inner(
                 .as_object_mut()
                 .ok_or_else(ApiError::backend)?
                 .extend(crate::models::kimi::stateless_response_metadata());
+        }
+        if anonymous_response {
+            plain_compat::stateless_metadata(value.as_object_mut().ok_or_else(ApiError::backend)?);
         }
         Ok(value)
     })

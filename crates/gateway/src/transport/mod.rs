@@ -429,6 +429,9 @@ pub fn public_router(app: Arc<App>, listener: ingress::Listener) -> Router {
     };
     router.layer(Extension(listener)).with_state(app)
 }
+#[derive(Clone)]
+pub struct TlsReadiness(pub Arc<dyn Fn() -> bool + Send + Sync>);
+
 async fn tls_health(
     State(app): State<Arc<App>>,
     peer: ConnectInfo<listener::Peer>,
@@ -438,9 +441,18 @@ async fn tls_health(
         return tls_route_rejection(State(app), peer, request).await;
     }
     let id = uuid::Uuid::new_v4().simple().to_string();
+    let ok = request
+        .extensions()
+        .get::<TlsReadiness>()
+        .is_none_or(|readiness| (readiness.0)());
     (
+        if ok {
+            StatusCode::OK
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        },
         [("x-request-id", id.clone()), ("x-tokmo-request-id", id)],
-        Json(json!({"ok":true})),
+        Json(json!({"ok":ok})),
     )
         .into_response()
 }

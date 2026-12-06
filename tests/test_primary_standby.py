@@ -290,12 +290,22 @@ class PrimaryStandby(unittest.TestCase):
                 with ctx.wrap_socket(raw,server_hostname='localhost') as s:return hashlib.sha256(s.getpeercert(True)).hexdigest()
         try:
             until(lambda:health()[0]==200);state=health()[1]
+            # Keep a verified TLS connection across leaf expiry. A new verifying
+            # client would reject the expired certificate before sending HTTP.
+            pinned=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT); pinned.check_hostname=False; pinned.verify_mode=ssl.CERT_NONE
+            probe=http.client.HTTPSConnection('127.0.0.1',self.tls,context=pinned,timeout=3); self.addCleanup(probe.close)
+            probe.connect(); self.assertEqual(hashlib.sha256(probe.sock.getpeercert(True)).hexdigest(),fp(short))
+            probe.request('GET','/shim_health'); res=probe.getresponse()
+            self.assertEqual((res.status,json.loads(res.read())),(200,{'ok':True}))
             self.assertTrue(state['ok'] and state['rules_ok'] and state['callers_ok'] and state['tls']['listening'])
             self.assertEqual([],state['why']);self.assertEqual(state['tls']['sha256'],fp(short));self.assertEqual(installed(),fp(short))
             self.assertEqual(404,self.get(port,'/metrics')[0]);self.assertEqual(404,self.get(port,'/v1/models')[0]);self.assertEqual(200,self.get(self.mgmt,'/metrics')[0]);self.assertEqual(404,self.get(self.http,'/shim_metrics')[0]);
             cert_swap(b'not a cert');until(lambda:health()[1]['tls']['reload_pending']);self.assertEqual(health()[1]['tls']['last_error'],'cannot decode certificate leaf');self.assertEqual(health()[0],200);self.assertEqual(installed(),fp(short))
             until(lambda:health()[0]==503);code,state=health();self.assertFalse(state['ok']);self.assertFalse(state['tls']['cert_ok']);self.assertIn('tls_cert_expired',state['why']);self.assertIn(b'tokmo_shim_tls_ready 0\n',self.get(port,'/shim_metrics')[1])
+            probe.request('GET','/shim_health'); res=probe.getresponse()
+            self.assertEqual((res.status,json.loads(res.read())),(503,{'ok':False})); probe.close()
             cert_swap(good);until(lambda:health()[0]==200);self.assertEqual(health()[1]['tls']['sha256'],installed());self.assertEqual(installed(),fp(good));self.assertFalse(health()[1]['tls']['reload_pending']);self.assertIsNone(health()[1]['tls']['last_error'])
+            self.assertEqual(self.get(self.tls,'/shim_health',key=''),(200,{'ok':True}))
             self.assertEqual(404,self.get(self.tls,'/shim_metrics')[0]);
             # No public name for unimplemented metrics and no internal gateway data.
             reg=json.loads((root/'callers').read_bytes());row=reg['callers']['fixture'];reg['callers']['plain-only']=dict(row,listeners=['plain'],key_sha256=[hashlib.sha256(b'unused').hexdigest()]);self.write('callers',reg)

@@ -19,6 +19,25 @@ pub struct Config {
     source: Ipv4Addr,
 }
 impl Config {
+    pub fn on_plain_lan(self, address: SocketAddr) -> bool {
+        !self.bind.ip().is_loopback() && address.ip() == std::net::IpAddr::V4(*self.bind.ip())
+    }
+
+    pub fn plain_probe(self, router: Router) -> Router {
+        router.route(
+            "/shim_health",
+            get(
+                move |ConnectInfo(Peer(peer)): ConnectInfo<Peer>| async move {
+                    if peer.ip() == std::net::IpAddr::V4(self.source) {
+                        Json(serde_json::json!({"ok":true})).into_response()
+                    } else {
+                        StatusCode::NOT_FOUND.into_response()
+                    }
+                },
+            ),
+        )
+    }
+
     pub fn from_env() -> Result<Option<Self>, String> {
         let read = |name| {
             std::env::var_os(name)
@@ -241,6 +260,38 @@ pub fn router(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn blackbox_plain_uses_only_lan_address_and_scraper_peer() {
+        use tower::ServiceExt;
+        let cfg = Config {
+            bind: "192.0.2.61:18444".parse().unwrap(),
+            source: "192.0.2.63".parse().unwrap(),
+        };
+        assert!(cfg.on_plain_lan("192.0.2.61:8080".parse().unwrap()));
+        assert!(!cfg.on_plain_lan("192.0.2.90:8080".parse().unwrap()));
+        let r = cfg.plain_probe(Router::new());
+        for (src, path, status) in [
+            ("192.0.2.63:1033", "/shim_health", 200),
+            ("192.0.2.64:1033", "/shim_health", 404),
+            ("192.0.2.63:1033", "/shim_metrics", 404),
+        ] {
+            let req = Request::builder()
+                .uri(path)
+                .header("X-Forwarded-For", "192.0.2.63")
+                .extension(ConnectInfo(Peer(src.parse().unwrap())))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let result = r.clone().oneshot(req).await.unwrap();
+            assert_eq!(result.status().as_u16(), status);
+            if status == 200 {
+                let bytes = axum::body::to_bytes(result.into_body(), 128).await.unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                    serde_json::json!({"ok":true})
+                );
+            }
+        }
+    }
     #[tokio::test]
     async fn authorized_by_socket_peer_not_forwarded_header() {
         use tower::ServiceExt;

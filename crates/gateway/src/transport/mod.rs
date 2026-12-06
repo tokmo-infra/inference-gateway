@@ -880,7 +880,8 @@ async fn process_inner(
         });
     }
     let family = Family::resolve(&model, binding.model_family.as_deref());
-    obs.diagnostic.received(&body, api, binding.target == Target::Router);
+    obs.diagnostic
+        .received(&body, api, binding.target == Target::Router);
     if family == Family::Kimi && obs.inbytes > 100_000_000 {
         return Err(ApiError {
             status: 413,
@@ -917,7 +918,26 @@ async fn process_inner(
         (None, Some(idle)) => Some(obs.start + idle),
         (d, _) => d,
     };
-    let bound = backends::bind(binding, &model, tenant, &app.key, &obs.id, &parts.headers)?;
+    let mut bound = backends::bind(binding, &model, tenant, &app.key, &obs.id, &parts.headers)?;
+    let public_tls = caller
+        .as_ref()
+        .is_some_and(|c| c.listener == ingress::Listener::Tls);
+    if public_tls {
+        // Match the legacy public TLS request headers; bind has already rebuilt
+        // upstream authentication and the scoped identity and session headers.
+        bound.headers.retain(|name, _| {
+            matches!(
+                name.as_str(),
+                "accept"
+                    | "user-agent"
+                    | "accept-encoding"
+                    | "authorization"
+                    | "x-request-id"
+                    | "x-tenant-id"
+                    | "x-dynamo-session-id"
+            )
+        });
+    }
     obs.diagnostic.stage = "request_prepare";
     let (mut body, labels, restore, turn, up) = wait(preparation_deadline, async {
         // Media type is known only after JSON parsing. Charge its received payload
@@ -1038,7 +1058,8 @@ async fn process_inner(
         }
         body["stream_options"]["include_usage"] = json!(true);
     }
-    obs.diagnostic.prepared(&body, api, binding.target == Target::Router);
+    obs.diagnostic
+        .prepared(&body, api, binding.target == Target::Router);
     let include = body["stream_options"]["include_usage"] == true;
     let has_media = !media::slots(&body, api).is_empty();
     let payload = cpu(&app, move || {
@@ -1116,13 +1137,18 @@ async fn process_inner(
         .map(|s| s.trim().to_ascii_lowercase())
         .collect();
     for (name, value) in upstream.headers() {
-        if !hop(name.as_str()) && !nominated.iter().any(|s| s == name.as_str()) {
+        if !hop(name.as_str())
+            && !nominated.iter().any(|s| s == name.as_str())
+            && !(public_tls && name.as_str().replace('_', "-").starts_with("x-shim-"))
+        {
             headers.append(name, value.clone());
         }
     }
     headers.insert("x-request-id", header(&obs.id));
     headers.insert("x-tokmo-request-id", header(&obs.id));
-    headers.insert("x-shim-applied", header(&labels.join(",")));
+    if !public_tls {
+        headers.insert("x-shim-applied", header(&labels.join(",")));
+    }
     headers.insert("server", HeaderValue::from_static("tokmo"));
     if caller.is_none()
         && obs

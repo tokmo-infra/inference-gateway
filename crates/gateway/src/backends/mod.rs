@@ -69,6 +69,46 @@ pub fn logical_session_key(
     Ok(Some(serde_json::to_string(&json!([name, value])).unwrap()))
 }
 
+/// Old binding material is available only to backend prefix-cache routing.
+pub struct LegacyBindingCache {
+    tenant: String,
+    key: Vec<u8>,
+}
+impl LegacyBindingCache {
+    pub fn new(tenant: String, key: Vec<u8>) -> Result<Self, &'static str> {
+        if tenant.trim().is_empty() || !(32..=4096).contains(&key.len()) {
+            return Err("invalid legacy cache binding inputs");
+        }
+        Ok(Self { tenant, key })
+    }
+    pub fn supports(model: &str, target: Target) -> bool {
+        matches!(
+            (model, target),
+            ("deepseek-v4.1-flash-1017", Target::Dynamo)
+                | ("kimi-k3.1-pro", Target::Router)
+                | ("glm-5.3" | "glm-5.3-flash", Target::Legacy)
+        )
+    }
+}
+#[derive(Clone, Copy)]
+pub struct BindingScope<'a> {
+    pub tenant: &'a str,
+    pub key: &'a [u8],
+    pub legacy_cache: Option<&'a LegacyBindingCache>,
+}
+impl<'a> BindingScope<'a> {
+    pub fn new(tenant: &'a str, key: &'a [u8]) -> Self {
+        Self {
+            tenant,
+            key,
+            legacy_cache: None,
+        }
+    }
+    fn cache(&self) -> (&str, &[u8]) {
+        self.legacy_cache
+            .map_or((self.tenant, self.key), |c| (&c.tenant, &c.key))
+    }
+}
 pub struct Bound {
     pub headers: HeaderMap,
     pub session: Option<String>,
@@ -83,7 +123,23 @@ pub fn bind(
     request_id: &str,
     client: &HeaderMap,
 ) -> Result<Bound, ApiError> {
-    if tenant.trim().is_empty() || !(32..=4096).contains(&key.len()) {
+    bind_scoped(
+        binding,
+        model,
+        BindingScope::new(tenant, key),
+        request_id,
+        client,
+    )
+}
+
+pub fn bind_scoped(
+    binding: &Binding,
+    model: &str,
+    scope: BindingScope<'_>,
+    request_id: &str,
+    client: &HeaderMap,
+) -> Result<Bound, ApiError> {
+    if scope.tenant.trim().is_empty() || !(32..=4096).contains(&scope.key.len()) {
         return Err(ApiError::backend());
     }
     let nominated: Vec<_> = client
@@ -146,11 +202,15 @@ pub fn bind(
     );
     let mut session = None;
     if binding.target == Target::Dynamo {
+        let (tenant, key) = scope.cache();
         let cache = opaque_id(key, "cache-namespace", &[tenant, &binding.namespace]);
         headers.insert("x-tenant-id", HeaderValue::from_str(&cache).unwrap());
-        if let Some(logical) =
-            logical_session_key(client, binding.session_affinity_header.as_deref())?
-        {
+        if let Some(logical) = logical_session_key(
+            client,
+            binding.session_affinity_header.as_deref().filter(|name| {
+                scope.legacy_cache.is_none() || name.eq_ignore_ascii_case("x-session-id")
+            }),
+        )? {
             let value = opaque_id(key, "session", &[tenant, &binding.namespace, &logical]);
             headers.insert(
                 "x-dynamo-session-id",
@@ -170,10 +230,10 @@ pub fn bind(
         );
     }
     let scope = opaque_id(
-        key,
+        scope.key,
         "response-history",
         &[
-            tenant,
+            scope.tenant,
             &binding.namespace,
             &binding.profile,
             &binding.version,

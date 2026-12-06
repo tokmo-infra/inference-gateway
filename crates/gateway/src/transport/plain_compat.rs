@@ -5,6 +5,53 @@
 use crate::{config::Target, error::ApiError, history, protocol::Api};
 use serde_json::{Map, Value, json};
 
+/// Prefix sharing never opts in to resuming a backend session or importing someone else's KV.
+/// Drop backend-only control envelopes before any worker or model sees the request.
+pub(super) fn cache_only_input(body: &mut Value, api: Api) -> Result<(), ApiError> {
+    let obj = body.as_object_mut().expect("validated request object");
+    if api != Api::Responses {
+        if [
+            "previous_response_id",
+            "conversation",
+            "previous_input_messages",
+        ]
+        .iter()
+        .any(|k| obj.get(*k).is_some_and(|v| !v.is_null()))
+        {
+            return Err(history::missing());
+        }
+        for field in ["store", "background"] {
+            if obj.get(field).is_some_and(|v| v != false) {
+                return Err(ApiError::invalid(
+                    field,
+                    "Only stateless requests are allowed for this source.",
+                ));
+            }
+        }
+    }
+    for field in [
+        "session_control",
+        "kv_transfer_params",
+        "agent_context",
+        "agent_hint",
+    ] {
+        obj.remove(field);
+    }
+    if let Some(extra) = obj.get_mut("vllm_xargs").and_then(Value::as_object_mut) {
+        for field in [
+            "session_id",
+            "session_params",
+            "session_control",
+            "kv_transfer_params",
+            "agent_context",
+            "agent_hint",
+        ] {
+            extra.remove(field);
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn stateless_input(body: &mut Value) -> Result<(), ApiError> {
     let obj = body.as_object_mut().expect("validated request object");
     for key in [
@@ -90,9 +137,14 @@ pub(super) fn stateless_input(body: &mut Value) -> Result<(), ApiError> {
 }
 
 // Run after model/tool preparation, immediately before routing/serialization.
-// bind/prepare already use the ephemeral tenant for Dynamo headers, media jobs
-// and Router/native cache salts. Discard alternate client routing hints too.
-pub(super) fn finish_wire(body: &mut Value, api: Api, target: Target, tenant: &str) {
+// Keep the old prompt-cache hint only for policies that opt into shared prefix caching.
+// Stateful backend session fields are removed in either mode.
+pub(super) fn finish_wire(
+    body: &mut Value,
+    api: Api,
+    target: Target,
+    private_prompt_key: Option<&str>,
+) {
     let obj = body.as_object_mut().expect("prepared request object");
     for key in [
         "session_id",
@@ -109,8 +161,8 @@ pub(super) fn finish_wire(body: &mut Value, api: Api, target: Target, tenant: &s
     if target != Target::Dynamo {
         obj.remove("nvext");
     }
-    if let Some(key) = obj.get_mut("prompt_cache_key") {
-        *key = json!(tenant);
+    if let (Some(key), Some(private)) = (obj.get_mut("prompt_cache_key"), private_prompt_key) {
+        *key = json!(private);
     }
     if api == Api::Responses {
         obj.insert("store".into(), json!(false));
@@ -122,4 +174,42 @@ pub(super) fn stateless_metadata(obj: &mut Map<String, Value>) {
     obj.insert("previous_response_id".into(), Value::Null);
     obj.insert("background".into(), json!(false));
     obj.insert("conversation".into(), Value::Null);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn prefix_compat_accepts_complete_replay_and_keeps_only_cache_fields() {
+        let input = json!([{"type":"function_call_output","call_id":"c1","output":"complete"}]);
+        for cache_salt in [None, Some("subpartition")] {
+            let mut body = json!({"input":input,"prompt_cache_key":"hint","session_id":"untrusted","session_params":{"session_id":"untrusted"},"session_control":{"action":"open"},"kv_transfer_params":{"transfer_id":"untrusted"},"vllm_xargs":{"agent_hint":{"session_id":"untrusted"},"other":1}});
+            if let Some(salt) = cache_salt {
+                body["cache_salt"] = json!(salt);
+            }
+            cache_only_input(&mut body, Api::Responses).unwrap();
+            stateless_input(&mut body).unwrap();
+            finish_wire(&mut body, Api::Responses, Target::Legacy, None);
+            assert_eq!(body["input"], input);
+            assert_eq!(body["prompt_cache_key"], "hint");
+            assert_eq!(body.get("cache_salt").and_then(Value::as_str), cache_salt);
+            assert_eq!(body["store"], false);
+            assert_eq!(body["vllm_xargs"], json!({"other":1}));
+            assert!(!body.to_string().contains("untrusted"));
+        }
+        for api in [Api::Chat, Api::Messages] {
+            assert_eq!(
+                cache_only_input(&mut json!({"previous_response_id":"old"}), api)
+                    .unwrap_err()
+                    .status,
+                404
+            );
+            assert_eq!(
+                cache_only_input(&mut json!({"store":true}), api)
+                    .unwrap_err()
+                    .status,
+                400
+            );
+        }
+    }
 }

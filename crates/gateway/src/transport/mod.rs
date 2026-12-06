@@ -1263,11 +1263,20 @@ async fn process_inner(
         if caller.is_some() && binding.target == Target::Legacy && !legacy_cache {
             // The operator must verify the native backend consumes this salt,
             // or disable shared prefix caching before opening this binding.
-            body["cache_salt"] = json!(backends::opaque_id(
-                &app.key,
-                "legacy-cache/v1",
-                &[tenant, &binding.namespace]
-            ));
+            let salt = if !anonymous
+                && crate::models::glm::supports(&model)
+                && let Some(client) = body["cache_salt"].as_str().filter(|s| !s.is_empty())
+            {
+                // Preserve a narrower string partition inside the authenticated channel.
+                backends::opaque_id(
+                    &app.key,
+                    "legacy-cache/v1",
+                    &[tenant, &binding.namespace, "client-salt", client],
+                )
+            } else {
+                backends::opaque_id(&app.key, "legacy-cache/v1", &[tenant, &binding.namespace])
+            };
+            body["cache_salt"] = json!(salt);
         }
         let restore = if api == Api::Responses && binding.responses_tools_compat.unwrap_or(true) {
             let (r, tool_labels) = tools::prepare(&mut body)?;

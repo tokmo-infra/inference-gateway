@@ -22,7 +22,7 @@ def read_usage(value):
     details = usage.get('prompt_tokens_details') or {}
     hits = next((v for v in (details.get('cached_tokens'), usage.get('prompt_cache_hit_tokens'),
                              usage.get('cached_tokens')) if v is not None), None)
-    if type(total) is not int or type(hits) is not int or not 0 <= hits <= total:
+    if type(total) is not int or total <= 0 or (hits is not None and (type(hits) is not int or not 0 <= hits <= total)):
         raise ValueError('missing or invalid upstream cache measurement')
     return total, hits
 
@@ -50,11 +50,14 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--old', required=True); p.add_argument('--candidate', required=True)
     p.add_argument('--model', required=True); p.add_argument('--ca', help='trusted TLS CA file')
+    p.add_argument('--words', type=int, default=240, help='synthetic random words (32..2048)')
     a = p.parse_args()
+    if not 32 <= a.words <= 2048:
+        p.error('words must be in 32..2048')
     if a.old.rstrip('/') == a.candidate.rstrip('/'):
         p.error('old and candidate must be separately verified entries')
     rand = secrets.token_hex(16)
-    prompt = rand + ' ' + ' '.join(secrets.token_hex(4) for _ in range(240)) + ' Reply OK.'
+    prompt = rand + ' ' + ' '.join(secrets.token_hex(4) for _ in range(a.words)) + ' Reply OK.'
     body = json.dumps({'model':a.model,'messages':[{'role':'user','content':prompt}],
                        'max_tokens':1,'stream':False}).encode()
     headers = {'Content-Type':'application/json','X-Session-ID':'cache-probe-'+rand}
@@ -69,7 +72,10 @@ def main():
     # A shared chat template can hit even on a fresh nonce. Demand reuse of the
     # nonce-bearing sequence, comparable to the positive old control. Different
     # input lengths or absent control signal leave continuity unverified.
-    return 0 if i == j == k and n >= w and w >= c + 128 else 1
+    # When the engine omits the cold count, never turn it into a measured zero.
+    # Demand that the old control reuses most of the fresh, random prompt.
+    threshold = c + 128 if c is not None else max(128, (i + 1) // 2)
+    return 0 if i == j == k and n is not None and w is not None and n >= w >= threshold else 1
 
 
 if __name__ == '__main__':

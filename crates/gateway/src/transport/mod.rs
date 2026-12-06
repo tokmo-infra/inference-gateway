@@ -323,7 +323,7 @@ impl Drop for Observation {
             ledger.submit(json!({"v": 1, "ts":self.wall_start, "end":ledger::timestamp(), "node":self.node,
                 "rid": self.id,"caller":caller.name(),"auth":caller.auth,"listener":caller.listener.label(),"api":api,
                 "model":self.model,"upstream":failure_log::safe_route(&self.upstream),"stream":self.stream,"status":status,"err":err,
-                "prompt":self.usage.prompt.unwrap_or(0),"cached":self.usage.cached.unwrap_or(0),"completion":self.usage.completion.unwrap_or(0),
+                "prompt":self.usage.prompt.unwrap_or(0),"cached":self.usage.cached.unwrap_or(0),"cached_measured":self.usage.cached,"completion":self.usage.completion.unwrap_or(0),
                 "reasoning":self.usage.reasoning.unwrap_or(0),"usage_src":src,"up_id":self.usage.up_id,"inbytes":self.inbytes,"outbytes":self.outbytes}));
         }
         if status != 200 {

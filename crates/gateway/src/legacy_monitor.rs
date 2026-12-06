@@ -121,6 +121,9 @@ async fn metrics(State(s): State<Surface>) -> Response {
             ));
         }
     }
+    if let Some(callers) = &app.tls_callers {
+        callers.render(&mut out, registry.tls_limits().map(|(id, _, _)| id));
+    }
     if let Some(ledger) = &app.ledger {
         let (rows, errors) = ledger.tls_writes();
         for (name, help, value) in [

@@ -235,6 +235,7 @@ fn gateway(arg: Option<&str>, extra_args: bool) -> Result<(), Error> {
 struct IngressInputs {
     rules_loaded: process_monitor::Loaded,
     callers_loaded: Option<process_monitor::Loaded>,
+    tls_callers: Option<Arc<transport::tls_callers::Metrics>>,
     legacy_monitor: Option<legacy_monitor::Config>,
     path: PathBuf,
     rules: Rules,
@@ -297,6 +298,10 @@ fn ingress_inputs(
     Ok(IngressInputs {
         rules_loaded,
         callers_loaded,
+        tls_callers: (unified
+            && (legacy_monitor.is_some() || std::env::var_os("SHIM_BODY_BUDGET_MB").is_some()))
+        .then(|| transport::tls_callers::Metrics::new(&env("SHIM_BODY_BUDGET_MB", "0")))
+        .transpose()?,
         legacy_monitor,
         path,
         rules,
@@ -383,6 +388,7 @@ async fn run(
     let IngressInputs {
         rules_loaded,
         callers_loaded,
+        tls_callers,
         legacy_monitor,
         path,
         rules,
@@ -455,6 +461,7 @@ async fn run(
         None
     };
     let mut app = App {
+        tls_callers,
         ledger,
         node: env("SHIM_LEDGER_NODE", &env("HOSTNAME", "unconfigured")),
         callers: callers.map(arc_swap::ArcSwap::from_pointee),

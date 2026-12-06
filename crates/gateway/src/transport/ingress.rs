@@ -309,6 +309,15 @@ impl Registry {
         source: IpAddr,
         listener: Listener,
     ) -> Result<VerifiedCaller, ApiError> {
+        self.authenticate_identified(headers, source, listener, &mut None)
+    }
+    pub(super) fn authenticate_identified<'a>(
+        &'a self,
+        headers: &HeaderMap,
+        source: IpAddr,
+        listener: Listener,
+        identified: &mut Option<&'a str>,
+    ) -> Result<VerifiedCaller, ApiError> {
         let source = source.to_canonical();
         let one = |name| {
             let mut all = headers.get_all(name).iter();
@@ -374,6 +383,7 @@ impl Registry {
                 "src",
             )
         };
+        *identified = Some(&caller.name);
         if !caller.policy.listeners().contains(&listener) {
             return Err(deny(403, "listener_not_allowed"));
         }
@@ -452,7 +462,10 @@ impl VerifiedCaller {
             })
             .transpose()
     }
-    pub async fn run(&self) -> Result<Option<OwnedSemaphorePermit>, ApiError> {
+    pub(super) async fn run(
+        &self,
+        on_queue: impl FnOnce(),
+    ) -> Result<Option<OwnedSemaphorePermit>, ApiError> {
         let Some(gate) = self.caller.running.as_ref() else {
             return Ok(None);
         };
@@ -469,6 +482,7 @@ impl VerifiedCaller {
             .as_ref()
             .map(|gate| gate.clone().try_acquire_owned().map_err(|_| busy()))
             .transpose()?;
+        on_queue();
         tokio::time::timeout(
             Duration::from_secs_f64(self.caller.policy.max_wait_s),
             gate.clone().acquire_owned(),

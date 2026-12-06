@@ -2,6 +2,8 @@
 
 Rust 核心使用 Rust 1.95+ 和仓库 `Cargo.lock` 构建。HTTP 转发不依赖 Python 解释器。媒体 Worker 和 Python 回退入口仍发布 wheel；媒体 extra 中 PyAV 19.0.2 要求 Python 3.12+。
 
+CI 在 Python 3.10 安装核心与测试依赖，验证协议、绑定、诊断、投影及历史存储；完整媒体测试和 wheel 构建使用 Python 3.12。不要在 3.10 的环境中安装 `.[media]`，也不要为兼容 CI 降低生产锁定的 codec 版本。
+
     cargo test --workspace --locked
     SHIM_GIT_COMMIT="$(git rev-parse HEAD)" cargo build --release --locked --bin tokmo-gateway
     install -m 0755 target/release/tokmo-gateway /path/to/release/bin/tokmo-gateway

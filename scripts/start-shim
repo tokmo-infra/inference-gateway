@@ -1,8 +1,16 @@
 #!/bin/sh
 set -eu
 prefix=${SHIM_HOME:-/opt/shim/current}
-case ${SHIM_IMPLEMENTATION:-rust} in
+if [ -n "${SHIM_INGRESS_IMPLEMENTATION:-}" ] || [ -z "${SHIM_IMPLEMENTATION:-}" ]; then
+    case ${SHIM_INGRESS_IMPLEMENTATION:-rust} in
+        rust) SHIM_REQUIRE_UNIFIED_INGRESS=1 exec "$prefix/bin/tokmo-gateway" "$@" ;;
+        legacy) exec "${SHIM_LEGACY_ENTRYPOINT:?set the preserved legacy ingress launcher}" "$@" ;;
+        *) echo 'SHIM_INGRESS_IMPLEMENTATION must be rust or legacy' >&2; exit 2 ;;
+    esac
+fi
+# Existing internal binding-only unit and Python tooling remain explicit modes.
+case $SHIM_IMPLEMENTATION in
     rust) exec "$prefix/bin/tokmo-gateway" "$@" ;;
     python) exec "$prefix/venv/bin/llm-shim" "$@" ;;
-    *) echo "SHIM_IMPLEMENTATION must be rust or python" >&2; exit 2 ;;
+    *) echo 'SHIM_IMPLEMENTATION must be rust or python' >&2; exit 2 ;;
 esac

@@ -1,0 +1,18 @@
+{
+  "auth_fail_status": 403,
+  "callers": {
+    "new-api-channel-example": {
+      "key_sha256": ["REPLACE_WITH_SHA256_OF_A_UNIQUE_CHANNEL_KEY"],
+      "src_cidrs": ["192.0.2.10/32"],
+      "listeners": ["tls"],
+      "paths": ["/v1/models", "/v1/chat/completions", "/v1/responses"],
+      "models": ["deepseek-v4.1-flash-1017"],
+      "max_concurrency": 16,
+      "max_queue": 8,
+      "max_pending": 40,
+      "max_wait_s": 1,
+      "force_include_usage": true,
+      "deepseek_large_media": true
+    }
+  }
+}

@@ -1,4 +1,4 @@
-> 2026-12-06 fixed sampling hotfix: A1/A2 run source `7b0a460`, binary SHA256 `9bbd2317c0d85e4c5d8b3078cac5655f12bd676602c5a10d348b4025dbce97b0`. Explicit K31 temperature/top_p/penalties/n are normalized; omitted values remain absent. See `docs/k31-alignment-20261204.md` and `sources.lock.json`.
+> 2026-12-06 K31 Responses 历史接入：A1/A2 使用最小核心补丁 `fe77e71b`，二进制 SHA256 `df32873b405e54c4c01a1a0b940725ce6259fff273a52da621f222a29c8e0cdb`。GitHub 同步源码为 `dfa6bf64`，其中统一入口开发尚未在本次生产发布中启用。生产继续保留旧 HTTP/TLS 入口、媒体 Worker、VIP 和原历史数据库。详见 `docs/response-history.md`、`sources.lock.json` 与 prod-config 待审交付记录。
 
 # inference-gateway · 推理网关
 
@@ -25,10 +25,10 @@
 
 Rust 入口要求每个模型路由有明确绑定，使用 `history_store=shared`。旧的无绑定规则继续由 Python 回退入口承接，迁移时需要显式补齐能力和策略；不会把错误配置静默转发到默认模型。配置无效则启动失败，热加载无效则保留上次验证通过的完整快照。
 
-`scripts/start-shim` 默认启动 `bin/tokmo-gateway`；回退需显式设置 `SHIM_IMPLEMENTATION=python`。模型参数与 Router / Dynamo 类型独立选择，连接池、资源限额、取消和 TTFT 指标覆盖全部模型。万并发与媒体带宽配置见 [Rust 运行与容量](docs/rust-runtime.md)、[不同带宽双机部署](docs/asymmetric-nodes.md) 和 [验证范围](docs/rust-validation.md)。
+`scripts/start-shim` 默认启动 Rust 统一入口。正式回退使用 `SHIM_INGRESS_IMPLEMENTATION=legacy` 和保留的旧入口 launcher；现役内部绑定单元沿用显式的 `SHIM_IMPLEMENTATION`。模型参数与 Router / Dynamo 类型独立选择，连接池、资源限额、取消和 TTFT 指标覆盖全部模型。万并发与媒体带宽配置见 [Rust 运行与容量](docs/rust-runtime.md)、[不同带宽双机部署](docs/asymmetric-nodes.md) 和 [验证范围](docs/rust-validation.md)。
 
 DeepSeek 内联静态图片先经过媒体 Worker，压缩后再验证模型输入限制。原件资源上限为 128 MiB、100,000,000 像素；超出返回 413。每张输出独立满足 4 MiB、最长边 8192 和 `ds_span <= 1024`，追加图片不会按整轮数量重压旧图。此原件预算是网关预处理扩展，不代表原厂上传限制。Worker 按预计解码内存共享 2 GiB 准入预算，排队 30 秒、转换 60 秒；超时或资源不足仍明确失败。
 
 部署该策略须同时更新 Rust Shim 和 Python Worker，并保持 `SHIM_REQUEST_MEMORY_MIB` 至少为默认的 4096。HTTP JSON 解析按请求字节的 8 倍预留内存；512 MiB 的备用节点配置会在 48 MiB 图片经 base64 编码后提前返回 429。总 HTTP 请求体仍受独立的 256 MiB 上限和并发内存预算约束。回归入口为 `tests/test_deepseek_large_images.py`；设置 `RUST_SHIM_BINARY` 才会执行真实 Rust HTTP 与全新 Worker 的历史重放检查。
 
-内网正式主线为 `main`，本次固定版本为 `prod-20261206-r2`。后续发布用 `prod-YYYYMMDD`，同日追加发布用 `-r2` 等后缀，不移动已有标签。GitHub 开发入口仍为 `tokmo-infra/inference-gateway:main`。本次内网合并保留原内网目录历史和 GitHub 完整 Shim 历史，Rust 代码同步同事已上线的 GLM none→low 修复 `db90ce4`（修改提交 `07c8b48`），媒体 Worker 仍用 `72c0214`，只有本 README 和来源清单为归档补充；源码提交和内网发布提交分别记录在 `sources.lock.json` 与生产交付清单。
+内网正式主线为 `main`，GitHub 开发入口为 `tokmo-infra/inference-gateway:main`。本次合并保留内网与 GitHub 完整历史；除本 README 和 `sources.lock.json` 的内网归档信息外，源码与上列 GitHub 提交完全一致。生产 Rust 制品基于原核心单独构建，Python 媒体 Worker 仍用 `72c0214`。本次未新建或移动发布标签，源码同步不代表统一入口已部署。

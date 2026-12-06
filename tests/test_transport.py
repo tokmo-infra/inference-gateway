@@ -136,7 +136,14 @@ def test_more_than_100_streams_receive_first_content_before_any_terminal(tmp_pat
                         data += chunk
                     return response
                 try:
-                    responses = await asyncio.wait_for(asyncio.gather(*(first(i) for i in range(144))), 15)
+                    async def open_streams():
+                        # Keep every stream active, while avoiding a single burst larger
+                        # than the test server's OS-dependent listen backlog.
+                        responses = []
+                        for offset in range(0, 144, 36):
+                            responses.extend(await asyncio.gather(*(first(i) for i in range(offset, offset + 36))))
+                        return responses
+                    responses = await asyncio.wait_for(open_streams(), 15)
                     healthy = await client.get('/shim_health')
                     assert healthy.status == 200
                     await healthy.read()

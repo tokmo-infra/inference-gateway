@@ -112,6 +112,12 @@ pub fn bind(
                 | "content-type"
                 | "authorization"
                 | "x-api-key"
+                | "cookie"
+                | "x-forwarded-for"
+                | "forwarded"
+                | "x-real-ip"
+                | "x-tokmo-caller-key"
+                | "x-tokmo-request-id"
                 | "accept-encoding"
                 | "x-tenant-id"
                 | "x-request-id"
@@ -124,7 +130,9 @@ pub fn bind(
                 | "x-parent-session-id"
         ) || reserved.starts_with("x-dynamo-")
             || reserved.starts_with("x-media-")
-            || reserved.starts_with("x-shim-history-")
+            || reserved.starts_with("x-shim-")
+            || reserved.starts_with("x-tokmo-caller-")
+            || reserved.starts_with("x-tokmo-billing-")
             || nominated.iter().any(|n| n == name.as_str())
         {
             continue;

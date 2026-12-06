@@ -178,6 +178,7 @@ pub struct Projector {
     pub terminal: bool,
     pub failed: bool,
     pub has_content: bool,
+    pub accounting: crate::transport::ledger::Usage,
     pending: Vec<u8>,
     scan: usize,
     held: Vec<(String, Value)>,
@@ -203,6 +204,7 @@ impl Projector {
             terminal: false,
             failed: false,
             has_content: false,
+            accounting: Default::default(),
             pending: Vec::new(),
             scan: 0,
             held: Vec::new(),
@@ -311,6 +313,7 @@ impl Projector {
             {
                 self.has_content = true;
             }
+            self.accounting.observe(&value);
             if self.native {
                 self.native_event(event, value)?
             } else {

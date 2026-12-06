@@ -77,6 +77,15 @@ pub async fn request(
     let mut labels = vec!["backend-contract".into()];
     let dynamo = binding.target == Target::Dynamo;
     let glm = models::glm::supports(model) && binding.profile == "official-first-v1";
+    if models::effort::normalize(
+        body,
+        model,
+        Family::resolve(model, binding.model_family.as_deref()),
+        &binding.profile,
+        api,
+    ) {
+        labels.push("effort:unsupported->max".into());
+    }
     if api == Api::Responses
         && (binding.target != Target::Legacy
             || model == "kimi-k3.1-pro"

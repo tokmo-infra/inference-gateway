@@ -1,4 +1,5 @@
-//! Small asynchronous diagnostic records; persistence belongs to journald.
+//! Bounded asynchronous diagnostic records with optional private 24-hour files.
+mod files;
 use crate::{
     error::ApiError,
     protocol::{Api, failure_reason as summary},
@@ -9,27 +10,63 @@ use std::{
     io::Write,
     sync::{
         LazyLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
+    time::Duration,
 };
 
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 static ERRORS: AtomicU64 = AtomicU64::new(0);
+static PRUNED_FILES: AtomicU64 = AtomicU64::new(0);
+static PRUNED_BYTES: AtomicU64 = AtomicU64::new(0);
+static PERSISTENT: AtomicBool = AtomicBool::new(false);
+static AVAILABLE: AtomicBool = AtomicBool::new(false);
 static QUEUE: LazyLock<mpsc::SyncSender<Value>> = LazyLock::new(|| {
     let (sender, receiver) = mpsc::sync_channel::<Value>(256);
+    let directory = std::env::var_os("SHIM_FAILURE_REASON_DIR");
+    PERSISTENT.store(directory.is_some(), Ordering::Relaxed);
     let _ = std::thread::Builder::new()
         .name("shim-failure-reasons".into())
         .spawn(move || {
-            for value in receiver {
-                let mut line = b"[shim failure] ".to_vec();
+            let mut writer = directory.map(|d| files::Writer::new(d.into())).transpose();
+            AVAILABLE.store(writer.is_ok(), Ordering::Relaxed);
+            if writer.is_err() {
+                eprintln!("Shim failure reason file writer unavailable; inspect directory permissions and exclusive ownership.");
+            }
+            loop {
+                let value = match receiver.recv_timeout(Duration::from_secs(30)) {
+                    Ok(value) => value,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if let Ok(Some(writer)) = &mut writer {
+                            if writer.prune(files::now(), 0).is_err() {
+                                ERRORS.fetch_add(1, Ordering::Relaxed);
+                                AVAILABLE.store(false, Ordering::Relaxed);
+                            }
+                        }
+                        continue;
+                    }
+                };
+                let mut line = Vec::new();
                 let encoded = serde_json::to_writer(&mut line, &value);
                 line.push(b'\n');
-                if encoded.is_ok() && std::io::stderr().lock().write_all(&line).is_ok() {
+                let success = encoded.is_ok() && match &mut writer {
+                    Ok(Some(writer)) => writer.append(&line, files::now()).is_ok(),
+                    Ok(None) => {
+                        let mut output = b"[shim failure] ".to_vec();
+                        output.extend(line);
+                        std::io::stderr().lock().write_all(&output).is_ok()
+                    }
+                    Err(_) => false,
+                };
+                AVAILABLE.store(success, Ordering::Relaxed);
+                if success {
                     WRITTEN.fetch_add(1, Ordering::Relaxed);
                 } else {
                     ERRORS.fetch_add(1, Ordering::Relaxed);
+                    DROPPED.fetch_add(1, Ordering::Relaxed);
                 }
             }
         });
@@ -41,10 +78,16 @@ pub fn initialize() {
 }
 pub fn metrics() -> String {
     format!(
-        "shim_failure_reason_written_total {}\nshim_failure_reason_dropped_total {}\nshim_failure_reason_write_errors_total {}\n",
+        "shim_failure_reason_written_total {}\nshim_failure_reason_dropped_total {}\nshim_failure_reason_write_errors_total {}\nshim_failure_reason_pruned_files_total {}\nshim_failure_reason_pruned_bytes_total {}\nshim_failure_reason_persistent {}\nshim_failure_reason_writer_available {}\nshim_failure_reason_retention_seconds {}\nshim_failure_reason_max_bytes {}\n",
         WRITTEN.load(Ordering::Relaxed),
         DROPPED.load(Ordering::Relaxed),
-        ERRORS.load(Ordering::Relaxed)
+        ERRORS.load(Ordering::Relaxed),
+        PRUNED_FILES.load(Ordering::Relaxed),
+        PRUNED_BYTES.load(Ordering::Relaxed),
+        u8::from(PERSISTENT.load(Ordering::Relaxed)),
+        u8::from(AVAILABLE.load(Ordering::Relaxed)),
+        files::RETENTION_SECONDS,
+        files::MAX_BYTES,
     )
 }
 pub struct Context {

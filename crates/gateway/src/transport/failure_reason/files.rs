@@ -1,0 +1,237 @@
+//! Private reason-only files. All filesystem work runs on the diagnostic thread.
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Write},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    path::PathBuf,
+    sync::atomic::Ordering,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+pub const RETENTION_SECONDS: u64 = 24 * 60 * 60;
+pub const MAX_BYTES: u64 = 1024 * 1024 * 1024;
+const SEGMENT_BYTES: u64 = 16 * 1024 * 1024;
+const SEGMENT_SECONDS: u64 = 60 * 60;
+
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+struct Active {
+    path: PathBuf,
+    file: File,
+    created: u64,
+    bytes: u64,
+}
+
+pub struct Writer {
+    directory: PathBuf,
+    _lock: File,
+    active: Option<Active>,
+    max_bytes: u64,
+    segment_bytes: u64,
+}
+
+fn private_error() -> io::Error {
+    io::Error::other("failure reason directory must be private and contain regular files")
+}
+
+fn created(name: &str) -> Option<u64> {
+    let (time, nonce) = name
+        .strip_prefix("failure-")?
+        .strip_suffix(".jsonl")?
+        .split_once('-')?;
+    if nonce.len() != 32 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    time.parse().ok()
+}
+
+impl Writer {
+    pub fn new(directory: PathBuf) -> io::Result<Self> {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&directory)?;
+        let metadata = fs::symlink_metadata(&directory)?;
+        if !metadata.is_dir() || metadata.permissions().mode() & 0o077 != 0 {
+            return Err(private_error());
+        }
+        let lock_path = directory.join(".writer.lock");
+        if fs::symlink_metadata(&lock_path).is_ok_and(|m| !m.is_file()) {
+            return Err(private_error());
+        }
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(lock_path)?;
+        lock.try_lock()
+            .map_err(|_| io::Error::other("failure reason directory already has a writer"))?;
+        let mut writer = Self {
+            directory,
+            _lock: lock,
+            active: None,
+            max_bytes: MAX_BYTES,
+            segment_bytes: SEGMENT_BYTES,
+        };
+        writer.prune(now(), 0)?;
+        Ok(writer)
+    }
+
+    pub fn prune(&mut self, timestamp: u64, reserve: u64) -> io::Result<()> {
+        let mut entries = Vec::new();
+        let mut bytes: u64 = 0;
+        for entry in fs::read_dir(&self.directory)? {
+            let entry = entry?;
+            let metadata = fs::symlink_metadata(entry.path())?;
+            if !metadata.is_file() {
+                return Err(private_error());
+            }
+            bytes = bytes.saturating_add(metadata.len());
+            if let Some(time) = entry.file_name().to_str().and_then(created) {
+                entries.push((time, entry.path(), metadata.len()));
+            }
+        }
+        entries.sort();
+        for (time, path, length) in entries {
+            if timestamp.saturating_sub(time) < RETENTION_SECONDS
+                && bytes.saturating_add(reserve) <= self.max_bytes
+            {
+                continue;
+            }
+            if self.active.as_ref().is_some_and(|a| a.path == path) {
+                self.active.take();
+            }
+            fs::remove_file(path)?;
+            bytes = bytes.saturating_sub(length);
+            super::PRUNED_FILES.fetch_add(1, Ordering::Relaxed);
+            super::PRUNED_BYTES.fetch_add(length, Ordering::Relaxed);
+        }
+        if bytes.saturating_add(reserve) > self.max_bytes {
+            return Err(io::Error::other("failure reason disk budget unavailable"));
+        }
+        Ok(())
+    }
+
+    pub fn append(&mut self, line: &[u8], timestamp: u64) -> io::Result<()> {
+        if line.len() as u64 > self.max_bytes {
+            return Err(io::Error::other(
+                "failure reason record exceeds disk budget",
+            ));
+        }
+        self.prune(timestamp, line.len() as u64)?;
+        let rotate = self.active.as_ref().is_none_or(|a| {
+            timestamp.saturating_sub(a.created) >= SEGMENT_SECONDS
+                || a.bytes.saturating_add(line.len() as u64) > self.segment_bytes
+        });
+        if rotate {
+            self.active.take();
+            let path = self.directory.join(format!(
+                "failure-{timestamp}-{}.jsonl",
+                uuid::Uuid::new_v4().simple()
+            ));
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)?;
+            self.active = Some(Active {
+                path,
+                file,
+                created: timestamp,
+                bytes: 0,
+            });
+        }
+        let active = self.active.as_mut().unwrap();
+        if let Err(error) = active.file.write_all(line) {
+            // A failed write may have left a partial tail. Never append another
+            // record to that tail; readers ignore incomplete final lines.
+            self.active.take();
+            return Err(error);
+        }
+        active.bytes += line.len() as u64;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    fn directory() -> PathBuf {
+        std::env::temp_dir().join(format!("shim-reasons-{}", uuid::Uuid::new_v4()))
+    }
+    fn logs(path: &Path) -> Vec<PathBuf> {
+        fs::read_dir(path)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "jsonl"))
+            .collect()
+    }
+    #[test]
+    fn expires_at_24h_even_without_new_records_and_survives_restart() {
+        let dir = directory();
+        let mut writer = Writer::new(dir.clone()).unwrap();
+        let time = now();
+        writer.append(b"{\"case\":1}\n", time).unwrap();
+        writer.prune(time + RETENTION_SECONDS - 1, 0).unwrap();
+        assert_eq!(logs(&dir).len(), 1);
+        drop(writer);
+        let mut writer = Writer::new(dir.clone()).unwrap();
+        assert_eq!(logs(&dir).len(), 1);
+        writer.prune(time + RETENTION_SECONDS, 0).unwrap();
+        assert!(logs(&dir).is_empty());
+        drop(writer);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn rotates_and_evicts_oldest_before_reaching_disk_limit() {
+        let dir = directory();
+        let mut writer = Writer::new(dir.clone()).unwrap();
+        writer.max_bytes = 60;
+        writer.segment_bytes = 20;
+        let time = now();
+        for i in 0..10 {
+            writer.append(&[b'a' + i; 20], time + u64::from(i)).unwrap();
+        }
+        let files = logs(&dir);
+        assert_eq!(files.len(), 3);
+        assert_eq!(
+            files
+                .iter()
+                .map(|p| fs::metadata(p).unwrap().len())
+                .sum::<u64>(),
+            60
+        );
+        assert!(files.iter().all(|p| fs::read(p).unwrap()[0] >= b'h'));
+        assert!(
+            files
+                .iter()
+                .all(|p| fs::metadata(p).unwrap().permissions().mode() & 0o777 == 0o600)
+        );
+        writer.prune(time + RETENTION_SECONDS + 9, 0).unwrap();
+        assert!(logs(&dir).is_empty());
+        writer
+            .append(b"next\n", time + RETENTION_SECONDS + 10)
+            .unwrap();
+        assert_eq!(logs(&dir).len(), 1);
+        drop(writer);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn refuses_shared_writers_and_nonprivate_directories() {
+        let dir = directory();
+        let writer = Writer::new(dir.clone()).unwrap();
+        assert!(Writer::new(dir.clone()).is_err());
+        drop(writer);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(Writer::new(dir.clone()).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

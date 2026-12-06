@@ -83,10 +83,18 @@ def main(binary):
         (root / "identity.key").write_bytes(KEY)
         (root / "cluster.key").write_bytes(b"synthetic-cluster-key-00000000001")
         (root / "binding.key").write_bytes(b"synthetic-binding-key-00000000001")
-        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-            "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
-            "-keyout", str(root / "tls.key"), "-out", str(root / "tls.crt")],
-            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        def openssl(*args):
+            subprocess.run(["openssl", *args], cwd=root, check=True,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+            "-subj", "/CN=History fixture CA", "-addext", "basicConstraints=critical,CA:TRUE",
+            "-keyout", "ca.key", "-out", "ca.crt")
+        openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost",
+            "-keyout", "tls.key", "-out", "tls.csr")
+        (root / "extensions").write_text("basicConstraints=critical,CA:FALSE\n"
+            "subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n")
+        openssl("x509", "-req", "-in", "tls.csr", "-CA", "ca.crt", "-CAkey", "ca.key",
+            "-CAcreateserial", "-days", "1", "-extfile", "extensions", "-out", "tls.crt")
         backend = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Backend)
         threading.Thread(target=backend.serve_forever, daemon=True).start()
         stack.callback(backend.server_close)
@@ -115,7 +123,7 @@ def main(binary):
                 SHIM_HISTORY_IDENTITY_KEY_FILE=str(root / "identity.key"), SHIM_HISTORY_CLUSTER_KEY_FILE=str(root / "cluster.key"),
                 SHIM_HISTORY_PEER_NODE="node" + str(1-index), SHIM_HISTORY_PEER_URL="https://127.0.0.1:" + str(ports[3-index]),
                 SHIM_PEER_PORT=str(ports[index+2]), SHIM_PEER_TLS_CERT=str(root / "tls.crt"),
-                SHIM_PEER_TLS_KEY=str(root / "tls.key"), SSL_CERT_FILE=str(root / "tls.crt"),
+                SHIM_PEER_TLS_KEY=str(root / "tls.key"), SSL_CERT_FILE=str(root / "ca.crt"),
                 SHIM_REQUEST_MEMORY_MIB="128", SHIM_STREAM_MEMORY_MIB="128")
             log = stack.enter_context((root / ("node" + str(index) + ".log")).open("a+"))
             process = subprocess.Popen([binary], env=env, stdout=log, stderr=subprocess.STDOUT)

@@ -2,7 +2,10 @@
 use crate::{error::ApiError, protocol::Api};
 use serde_json::{Value, json};
 
-pub const MAX_BODY_BYTES: usize = 100_000_000;
+// 100 MiB of source video encodes to 139,810,136 Base64 bytes. Leave room
+// for JSON framing, text and history without changing other model limits.
+pub const MAX_BODY_BYTES: usize = 150_000_000;
+pub const MAX_VIDEO_BYTES: usize = 100 * 1024 * 1024;
 pub const IDLE_TIMEOUT_SECONDS: u64 = 900;
 const EFFORTS: &[&str] = &["none", "low", "high", "max"];
 

@@ -7,7 +7,7 @@ from .shim_protocol import ProtocolError
 
 MODEL = 'kimi-k3.1-pro'
 # The vendor says 100M without a byte definition. Use decimal MB explicitly.
-MAX_BODY_BYTES = 100_000_000
+MAX_BODY_BYTES = 150_000_000  # 100 MiB video + Base64 expansion and JSON overhead
 IDLE_TIMEOUT = 900.0
 EFFORTS = ('none', 'low', 'high', 'max')
 IMAGE_DETAILS = ('auto', 'low', 'high', 'original')

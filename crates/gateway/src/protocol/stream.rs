@@ -244,6 +244,7 @@ pub struct Projector {
     pub include_usage: bool,
     pub require_measured_usage: bool,
     pub native: bool,
+    pub cache_writes: Option<super::cache_usage::CacheWrites>,
     pub kimi_router_chat: bool,
     pub kimi_summary: bool,
     pub max_bytes: usize,
@@ -276,6 +277,7 @@ impl Projector {
             deepseek,
             include_usage,
             require_measured_usage: !native,
+            cache_writes: None,
             max_bytes: 64 * 1024 * 1024,
             response_metadata: Map::new(),
             completed_response: None,
@@ -374,6 +376,11 @@ impl Projector {
             } else {
                 serde_json::from_str(&text).map_err(|_| ProtocolFailure("invalid event JSON"))?
             };
+            if self.api == Api::Chat {
+                if let Some(writes) = self.cache_writes {
+                    writes.project_chat(&mut value);
+                }
+            }
             if value
                 .get("choices")
                 .and_then(Value::as_array)

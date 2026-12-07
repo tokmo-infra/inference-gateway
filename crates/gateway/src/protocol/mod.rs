@@ -1,3 +1,4 @@
+pub mod cache_usage;
 pub mod diagnostics;
 pub mod errors;
 pub mod failure_reason;

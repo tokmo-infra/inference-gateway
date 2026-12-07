@@ -50,7 +50,11 @@ def apply(body, endpoint, stream_usage):
             # stay absent, and diagnostics never contain the caller's value.
             body[key] = value
             rewrites.append(f'force_sampling:{key}={value}')
-    if 'thinking' in body and not (endpoint == 'messages' and body['thinking'] == {'type':'disabled'}):
+    thinking = body.get('thinking')
+    messages_thinking = endpoint == 'messages' and (
+        thinking == {'type':'disabled'} or isinstance(thinking, dict) and thinking.get('type') == 'enabled'
+        and type(thinking.get('budget_tokens')) is int and thinking['budget_tokens'] >= 1024)
+    if 'thinking' in body and not messages_thinking:
         raise ProtocolError('thinking', 'This model always reasons; use reasoning effort low, high or max.')
     kwargs = body.get('chat_template_kwargs')
     template_effort = None

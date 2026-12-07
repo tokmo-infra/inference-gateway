@@ -96,7 +96,12 @@ pub fn apply(
         }
     }
     if obj.contains_key("thinking")
-        && !(api == Api::Messages && obj["thinking"] == json!({"type":"disabled"}))
+        && !(api == Api::Messages
+            && (obj["thinking"] == json!({"type":"disabled"})
+                || obj["thinking"]["type"] == "enabled"
+                    && obj["thinking"]["budget_tokens"]
+                        .as_u64()
+                        .is_some_and(|v| v >= 1024)))
     {
         return Err(ApiError::invalid(
             "thinking",

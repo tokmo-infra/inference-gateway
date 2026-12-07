@@ -71,3 +71,14 @@ none；原生 tokenizer 在生成提示末尾打开 response 通道，不是删�
 
 - 第 11 类 web_search：暂无实际搜索服务，hold。
 - 第 12 类 prompt 模板：没有模板库，hold。
+
+## 第 4 类：Messages JSON Schema
+
+当前引擎已将 output_config.format 转为实际约束。shim 保留完整 schema，
+允许 Messages 的显式 thinking.enabled（budget_tokens >= 1024），并结合
+第 5 类 disabled 修复覆盖报告中的两种模式。Chat 的 thinking 扩展不变。
+
+85 项 Rust、56 项 Python/HTTP 检查通过。报告 10/10 组输入经候选原生
+render → 现有 D 引擎 → derender，通过 JSON Schema 校验，包括嵌套对象、
+必填字段、数组、类型、enum 和 additionalProperties。流式变体只复用生成
+参数进行非流式模型校验；实际网关 SSE 由 HTTP 回归覆盖，未发布生产。

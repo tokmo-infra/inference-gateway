@@ -14,13 +14,17 @@ DEEPSEEK_DECODE_MEMORY = 2 * 2**30
 DEEPSEEK_MAX_EDGE = 8192
 
 
-def policy_version(profile):
-    # Do not reuse a cached v5 source-admission failure after this policy update.
-    return 'shim-media-ds-v6' if profile == 'deepseek' else POLICY
+def policy_version(profile, kind=None):
+    # Admission changes must not reuse cached failures or older video output.
+    if profile == 'deepseek':
+        return 'shim-media-ds-v6'
+    if profile == KIMI_PROFILE and kind == 'video':
+        return 'shim-media-kimi-video-v6'
+    return POLICY
 
 
 def job_digest(kind, profile, scope, mime):
-    return hashlib.sha256(f'{policy_version(profile)}:{kind}:{profile}:{scope}:{mime}\0'.encode())
+    return hashlib.sha256(f'{policy_version(profile, kind)}:{kind}:{profile}:{scope}:{mime}\0'.encode())
 
 
 def upload_digest(kind, profile, scope, mime):
@@ -59,7 +63,8 @@ ALIASES = {
 # No published vendor limits exist for these codec operations. These values
 # come from the verified production K31 Router, now executed only in Worker.
 KIMI_PROFILE = 'kimi-live-v1'
-KIMI_INPUT = 256 * 2**20
+KIMI_INPUT = 256 * 2**20  # Image admission and codec workspace budget.
+KIMI_VIDEO_INPUT = 100 * 2**20  # Source file bytes before Base64 encoding.
 KIMI_PIXELS = 178_956_970
 KIMI_PROCESS_SECONDS = 210.0
 KIMI_FFMPEG_SECONDS = 90.0

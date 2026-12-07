@@ -90,7 +90,7 @@ class ContractGateway:
         rewrites = observation["rewrites"]
         try:
             if model == kimi_policy.MODEL and len(await request.read()) > kimi_policy.MAX_BODY_BYTES:
-                error = ProtocolError(None, "Request body exceeds the 100 MB limit.")
+                error = ProtocolError(None, "Request body exceeds the 150 MB limit.")
                 error.status = 413
                 error.error["error"]["code"] = "request_too_large"
                 raise error

@@ -8,7 +8,7 @@ import re
 from aiohttp import ClientError, ClientSession, ClientTimeout, UnixConnector
 from shim_media.media_formats import (ALIASES, GLM_VIDEO, IMAGE_TYPES, NATIVE_IMAGES,
                            VIDEO_INPUT, VIDEO_TYPES, upload_digest, KIMI_PROFILE,
-                           KIMI_INPUT, KIMI_PROCESS_SECONDS, DEEPSEEK_INPUT,
+                           KIMI_INPUT, KIMI_VIDEO_INPUT, KIMI_PROCESS_SECONDS, DEEPSEEK_INPUT,
                            DEEPSEEK_PROCESS_SECONDS, DEEPSEEK_RESULT_SECONDS)
 
 MODEL_NAMES = frozenset({'kimi-k3.1-pro', 'deepseek-v4.1-flash', 'deepseek-v4.1-flash-1017',
@@ -101,7 +101,8 @@ class MediaAdapter:
             accepted = accepted | {'image/gif'}
         kimi = profile == KIMI_PROFILE
         deepseek = profile == 'deepseek'
-        limit = KIMI_INPUT if kimi else DEEPSEEK_INPUT if deepseek else 40 * 2**20 if kind == 'image' else VIDEO_INPUT
+        limit = (KIMI_VIDEO_INPUT if kimi and kind == 'video' else KIMI_INPUT if kimi else
+                 DEEPSEEK_INPUT if deepseek else 40 * 2**20 if kind == 'image' else VIDEO_INPUT)
         if len(url) - offset > ((limit+2)//3)*4:
             raise ShimMediaError('media_too_large', 413, location)
         try:

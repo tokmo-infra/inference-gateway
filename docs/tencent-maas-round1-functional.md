@@ -37,3 +37,19 @@
 
 第 6 类验证：83 项 Rust 测试、30 项 Python/HTTP 检查通过；同时修正
 已释放事件仍占用 held_bytes 计数的问题。尚未替代平台模型复测。
+
+## 第 3 类：partial 预填续写
+
+当前模型后端已支持原生 partial。shim 将最后一条 assistant 的纯文本
+parts 无分隔拼接，并显式传递 continue_final_message=true、
+add_generation_prompt=false、echo=false。带工具历史时保留定义，使用
+tool_choice=none 继续当前文本；要求新工具调用与文本续写冲突时拒绝。
+不删除生成结果的前缀，不更改前面的 assistant 历史。非末尾、非 assistant、
+非文本或非布尔 partial 返回 400。Rust 和 Python 参考策略保持一致。
+
+回归入口：Rust `kimi_partial`、Python/HTTP `test_kimi_partial.py`。
+
+验证：85 项 Rust、60 项 Python/HTTP 通过；隔离候选 shim 接当前 K31
+Router，原报告 14/14 请求全部通过。逐条校验仅续写、JSON 前缀与续写
+组合后的完整对象；包括工具历史、parts、连续 assistant、中文及 SSE。
+未发布到生产入口。

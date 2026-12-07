@@ -44,11 +44,9 @@ pub struct Slot {
 pub fn slots(body: &Value, api: Api) -> Vec<Slot> {
     fn parts(
         content: &Value,
-        pointer: &str,
-        location: &str,
-        user: bool,
         api: Api,
-        tool_result: bool,
+        nested_in: Option<usize>,
+        slot: &impl Fn(usize, Option<usize>) -> Slot,
         out: &mut Vec<Slot>,
     ) {
         let Some(items) = content.as_array() else {
@@ -56,47 +54,34 @@ pub fn slots(body: &Value, api: Api) -> Vec<Slot> {
         };
         for (i, part) in items.iter().enumerate() {
             let mode = part.get("type").and_then(Value::as_str).unwrap_or("");
-            let pointer = format!("{pointer}/{i}");
-            let location = format!("{location}[{i}]");
             let allowed = match api {
                 Api::Responses => matches!(mode, "input_image" | "input_video" | "video_url"),
                 Api::Messages | Api::CountTokens => matches!(mode, "image" | "video"),
                 Api::Chat => matches!(mode, "image_url" | "video_url"),
             };
             if allowed {
-                out.push(Slot {
-                    pointer,
-                    location,
-                    user,
-                });
-            } else if tool_result && mode == "tool_result" {
-                parts(
-                    &part["content"],
-                    &format!("{pointer}/content"),
-                    &format!("{location}.content"),
-                    user,
-                    api,
-                    false,
-                    out,
-                );
+                out.push(slot(i, nested_in));
+            } else if nested_in.is_none()
+                && matches!(api, Api::Messages | Api::CountTokens)
+                && mode == "tool_result"
+            {
+                parts(&part["content"], api, Some(i), slot, out);
             }
         }
     }
     let mut out = Vec::new();
-    let mut roots = vec![if api == Api::Responses {
+    let root = if api == Api::Responses {
         "input"
     } else {
         "messages"
-    }];
-    if api == Api::Responses
+    };
+    let previous = (api == Api::Responses
         && matches!(
             body["model"].as_str(),
             Some("deepseek-v4.1-flash" | "deepseek-v4.1-flash-1017" | "deepseek-4.1-flash")
-        )
-    {
-        roots.push("previous_input_messages")
-    }
-    for root in roots {
+        ))
+    .then_some("previous_input_messages");
+    for root in std::iter::once(root).chain(previous) {
         if let Some(nodes) = body[root].as_array() {
             for (i, msg) in nodes.iter().enumerate() {
                 let field = if api == Api::Responses && msg["type"] == "function_call_output" {
@@ -107,13 +92,29 @@ pub fn slots(body: &Value, api: Api) -> Vec<Slot> {
                 } else {
                     continue;
                 };
+                let user = msg["role"] == "user";
                 parts(
                     &msg[field],
-                    &format!("/{root}/{i}/{field}"),
-                    &format!("{root}[{i}].{field}"),
-                    msg["role"] == "user",
                     api,
-                    matches!(api, Api::Messages | Api::CountTokens),
+                    None,
+                    // Build paths only for media. Text history needs no path allocations.
+                    &|part, nested_in| {
+                        let (pointer, location) = match nested_in {
+                            Some(tool) => (
+                                format!("/{root}/{i}/{field}/{tool}/content/{part}"),
+                                format!("{root}[{i}].{field}[{tool}].content[{part}]"),
+                            ),
+                            None => (
+                                format!("/{root}/{i}/{field}/{part}"),
+                                format!("{root}[{i}].{field}[{part}]"),
+                            ),
+                        };
+                        Slot {
+                            pointer,
+                            location,
+                            user,
+                        }
+                    },
                     &mut out,
                 );
             }

@@ -53,3 +53,19 @@ tool_choice=none 继续当前文本；要求新工具调用与文本续写冲突
 Router，原报告 14/14 请求全部通过。逐条校验仅续写、JSON 前缀与续写
 组合后的完整对象；包括工具历史、parts、连续 assistant、中文及 SSE。
 未发布到生产入口。
+
+## 第 10 类：Responses reasoning.summary
+
+K31 请求 auto/concise/detailed 时，将后端已公开返回的 reasoning_text
+投影到 summary_text；JSON output、SSE part/delta/done、output_item.done
+和最终 response 使用相同文本。未请求 summary、其他模型或已有摘要
+均保持原行为。不额外生成或压缩摘要，三种模式不承诺不同输出长度。
+
+每个输入事件仍对应一个输出事件，保留 sequence_number、SSE id/retry；
+历史存储保存投影后的结果，续传使用同一 reasoning item。未完成响应
+仍为 incomplete，后端错误不改为成功。
+
+86 项 Rust、29 项 HTTP 回归通过，包含 UTF-8 分片、三种模式、历史续传、
+未请求摘要和其他模型的隔离。真实模型原例验证见本地 issue10/live.jsonl。
+候选 shim 接当前 Router 的 6/6 条原始请求通过，包括三种模式的 JSON 和
+完整 SSE；增量拼接与最终摘要逐字相等。未发布生产入口。

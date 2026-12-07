@@ -1461,6 +1461,9 @@ async fn process_inner(
     })
     .await?;
     obs.stream = body["stream"] == true;
+    let kimi_summary = api == Api::Responses
+        && family == Family::Kimi
+        && crate::protocol::kimi_summary::requested(&body);
     obs.max_tokens = ["max_tokens", "max_completion_tokens", "max_output_tokens"]
         .into_iter()
         .find_map(|k| body.get(k).filter(|v| !v.is_null()))
@@ -1654,6 +1657,7 @@ async fn process_inner(
             include,
         );
         projector.kimi_router_chat = kimi_router_chat;
+        projector.kimi_summary = kimi_summary;
         projector.cache_writes = cache_writes;
         if kimi_stateless {
             projector.response_metadata = crate::models::kimi::stateless_response_metadata();
@@ -1704,11 +1708,14 @@ async fn process_inner(
         } else if kimi_router_chat {
             crate::protocol::stream::kimi_chat_cache(&mut value);
         }
-        if let Some(writes) = cache_writes {
-            writes.project_chat(&mut value);
-        }
         if api == Api::Responses {
             crate::protocol::stream::responses_usage(&mut value);
+            if kimi_summary {
+                crate::protocol::kimi_summary::response(&mut value);
+            }
+        }
+        if let Some(writes) = cache_writes {
+            writes.project_chat(&mut value);
         }
         if let Some(adapter) = restore {
             adapter.restore_response(&mut value)?;

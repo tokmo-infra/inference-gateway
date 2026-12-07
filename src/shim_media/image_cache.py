@@ -1,5 +1,6 @@
 """Best-effort, host-local cache for image and video Worker results."""
 import asyncio
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import errno
 import fcntl
@@ -25,9 +26,9 @@ MAX_LEASES = 64
 
 
 class Lease:
-    def __init__(self, file, path, mime, size, created, expires, first, changed, release):
+    def __init__(self, file, path, mime, size, created, expires, changed, release):
         self.file, self.path, self.mime, self.size, self.release = file, path, mime, size, release
-        self.created, self.expires, self.first = created, expires, first
+        self.created, self.expires, self.first = created, expires, None
         self.changed = changed
 
     def close(self):
@@ -45,10 +46,15 @@ class MediaCache:
         self.ttl_ns = int(ttl * 1e9)
         self.free_floor = free_floor
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='media-cache')
+        self.readers = {kind: ThreadPoolExecutor(max_workers=4, thread_name_prefix=f'media-cache-{kind}')
+                        for kind in ('image', 'video')}
+        self.lookups = set()
+        self.closing = False
         self.writer = asyncio.Lock()
         self.db = self.lock = None
-        self.used = self.entries = self.pending = 0
+        self.used = self.entries = 0
         self.touches = {}
+        self.saving = Counter()
         self.leases = {}
         self.lease_count = 0
         self.invalid = {}
@@ -104,9 +110,14 @@ class MediaCache:
             'SELECT coalesce(sum(charge), 0), count(*) FROM entries').fetchone()
 
     async def close(self):
+        self.closing = True
         try:
+            # Timed-out lookups can still own a file and report read failures to SQLite.
+            await asyncio.gather(*(asyncio.shield(task) for task in self.lookups), return_exceptions=True)
             await self.run(self._close)
         finally:
+            for pool in self.readers.values():
+                pool.shutdown(wait=False)
             self.pool.shutdown(wait=False)
 
     def _close(self):
@@ -146,13 +157,17 @@ class MediaCache:
             self.touches[identity] = (pending[0] if pending else now, now, deadline)
             return deadline
 
+    @property
+    def pending(self):
+        return len(self.lookups)
+
     async def get(self, key, scope, profile, source_mime, *, kind='image'):
-        if self.pending >= BATCH:
+        if self.closing or self.pending >= BATCH:
             self.counters['disk_cache_skipped'] += 1
             return None
-        self.pending += 1
-        task = asyncio.create_task(self.run(self._get, key, scope, profile, source_mime, kind))
-        task.add_done_callback(self._query_done)
+        task = asyncio.create_task(self._lookup(key, scope, profile, source_mime, kind))
+        self.lookups.add(task)
+        task.add_done_callback(self.lookups.discard)
         try:
             lease = await asyncio.wait_for(asyncio.shield(task), LOOKUP_TIMEOUT)
             if lease:
@@ -175,13 +190,48 @@ class MediaCache:
             task.add_done_callback(self._abandon)
             raise
 
-    def _query_done(self, task):
-        self.pending -= 1
-
     @staticmethod
     def _abandon(task):
         if not task.cancelled() and task.exception() is None and (lease := task.result()):
             lease.close()
+
+    async def _lookup(self, key, scope, profile, source_mime, kind):
+        lease = await self.run(self._get, key, scope, profile, source_mime, kind)
+        if lease is None:
+            return None
+        try:
+            # The index lane pinned this file. Keep the pin through the first read,
+            # even if get() timed out, and keep stalled video reads away from images.
+            pool = self.readers['video' if kind == 'video' else 'image']
+            read = asyncio.get_running_loop().run_in_executor(pool, self._read_first, lease)
+            try:
+                lease.first = await asyncio.shield(read)
+            except asyncio.CancelledError:
+                await asyncio.gather(read, return_exceptions=True)
+                raise
+            return lease
+        except OSError:
+            self.invalidate(key, lease.created)
+        except TypeError:
+            self.counters['disk_cache_errors'] += 1
+            return None
+        finally:
+            if lease.first is None:
+                lease.close()
+        try:
+            await self.run(self._remove_generation, key, lease.created)
+        except (OSError, sqlite3.Error):
+            self.counters['disk_cache_errors'] += 1
+        return None
+
+    @staticmethod
+    def _read_first(lease):
+        # Validate the first read before an HTTP 200 is committed.
+        size = min(READ_CHUNK, lease.size)
+        first = os.pread(lease.file.fileno(), size, 0)
+        if len(first) != size:
+            raise OSError('truncated media cache result')
+        return first
 
     def _get(self, key, scope, profile, source_mime, kind):
         try:
@@ -207,14 +257,6 @@ class MediaCache:
             path = self.path(key)
             try:
                 file = self._open_result(path, row[4])
-                try:
-                    # Validate the first read before an HTTP 200 is committed.
-                    first = os.pread(file.fileno(), min(READ_CHUNK, row[4]), 0)
-                    if len(first) != min(READ_CHUNK, row[4]):
-                        raise OSError('truncated image cache result')
-                except BaseException:
-                    file.close()
-                    raise
             except OSError:
                 self.invalidate(key, created)
                 self._remove([(key, row[7])], 'disk_cache_invalidated')
@@ -222,7 +264,7 @@ class MediaCache:
             with self.lease_lock:
                 self.leases[key] = self.leases.get(key, 0) + 1
                 self.lease_count += 1
-            return Lease(file, path, row[3], row[4], created, expires, first, bool(row[10]),
+            return Lease(file, path, row[3], row[4], created, expires, bool(row[10]),
                          lambda: self._release(key))
         except (OSError, sqlite3.Error, TypeError):
             self.counters['disk_cache_errors'] += 1
@@ -258,6 +300,12 @@ class MediaCache:
     def _flush_touches(self):
         with self.lease_lock:
             touches = self.touches.copy()
+            saving = self.saving.keys() & touches.keys()
+        # Maintenance can run while save() waits for fsync. Keep renewals for
+        # unpublished generations so a later flush can apply them to the new row.
+        for identity in saving:
+            if self.db.execute('SELECT 1 FROM entries WHERE key=? AND created=?', identity).fetchone() is None:
+                del touches[identity]
         if touches:
             with self.db:
                 # The first hit must have occurred before the on-disk expiry.
@@ -318,6 +366,12 @@ class MediaCache:
             if counter == 'disk_cache_evicted':
                 self.counters['disk_cache_evicted_bytes'] += freed
         return len(removed)
+
+    def _remove_generation(self, key, created):
+        # The writer may replace this key after the read releases its pin.
+        rows = self.db.execute('SELECT key, charge FROM entries WHERE key=? AND created=?',
+                               (key, created)).fetchall()
+        self._remove(rows, 'disk_cache_invalidated')
 
     def _expire(self, target=None):
         # Only reap entries expired at this cutoff. Hits arriving after the
@@ -445,6 +499,9 @@ class MediaCache:
         return True
 
     async def save(self, source, key, scope, profile, source_mime, mime, created, *, kind='image', changed=True):
+        identity = (key, created)
+        with self.lease_lock:
+            self.saving[identity] += 1
         try:
             async with self.writer:
                 action = await self.run(self._check_save, key, scope, profile, source_mime, created, kind)
@@ -469,3 +526,8 @@ class MediaCache:
                 self.counters['disk_cache_skipped'] += 1
         except (OSError, sqlite3.Error):
             self.counters['disk_cache_errors'] += 1
+        finally:
+            with self.lease_lock:
+                self.saving[identity] -= 1
+                if not self.saving[identity]:
+                    del self.saving[identity]

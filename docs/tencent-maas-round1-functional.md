@@ -20,3 +20,20 @@
 验证入口：Rust `kimi_allowed_tools`；Python `test_kimi_allowed_tools.py`。
 覆盖两个模式、JSON/SSE 的真实 Rust HTTP、工具调用返回及不合法选择器。
 使用合成后端检查实际出站请求，未调用模型或发布生产。
+
+第 2 类验证：80 项 Rust 测试、48 项 Python/HTTP 检查通过；提交 `3e2600e`。
+
+## 第 6 类：Messages 内容块生命周期
+
+默认 Rust 入口按后端 content_block_start 的顺序输出内容块。第一块仍
+实时转发，后续重叠块的 start/delta/stop 暂存到前一块结束；不拼接或重写
+工具参数，不伪造 stop。保留各事件的 SSE id/retry，缓冲纳入 stream 内存
+统计并受既有 max_bytes 约束，每条消息最多追踪 4096 个块。错误事件
+立即结束缓冲；未闭合块不能得到成功的 message_stop。
+
+回归覆盖两/三个并行工具、顺序/逆序结束、UTF-8/CRLF 分片、工具参数
+完整性、SSE 元数据、缺失 stop 和缓冲上限。入口为 Rust `messages_blocks`
+及真实 HTTP `test_messages_blocks_wire.py`。
+
+第 6 类验证：83 项 Rust 测试、30 项 Python/HTTP 检查通过；同时修正
+已释放事件仍占用 held_bytes 计数的问题。尚未替代平台模型复测。

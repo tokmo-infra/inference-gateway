@@ -245,6 +245,7 @@ pub struct Projector {
     pub require_measured_usage: bool,
     pub native: bool,
     pub kimi_router_chat: bool,
+    pub kimi_summary: bool,
     pub max_bytes: usize,
     pub response_metadata: Map<String, Value>,
     pub completed_response: Option<Value>,
@@ -271,6 +272,7 @@ impl Projector {
             api,
             native,
             kimi_router_chat: false,
+            kimi_summary: false,
             deepseek,
             include_usage,
             require_measured_usage: !native,
@@ -416,11 +418,19 @@ impl Projector {
                 if let Some(response) = value.get_mut("response") {
                     responses_usage(response);
                 }
+                if self.kimi_summary {
+                    super::kimi_summary::event(&mut value);
+                }
             }
-            if self.native {
-                self.native_event(event, value)?
+            let projected_event = if self.kimi_summary && !event.is_empty() {
+                value["type"].as_str().unwrap_or(event).to_owned()
             } else {
-                self.event(event, value)?
+                event.to_owned()
+            };
+            if self.native {
+                self.native_event(&projected_event, value)?
+            } else {
+                self.event(&projected_event, value)?
             }
         } else {
             Vec::new()

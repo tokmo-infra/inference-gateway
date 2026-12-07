@@ -191,11 +191,11 @@ def test_real_plain_handler_is_ephemeral(lab, tmp_path):
         assert status==200
         event,=[json.loads(l[5:]) for l in stream.splitlines() if l.startswith(b'data:')]
         assert event['response']['store'] is False
-        for _ in range(2):
-            status,data=request(plain,'/v1/chat/completions',{'model':'glm-5.3-flash','messages':[{'role':'user','content':[
-                {'type':'image_url','image_url':{'url':'data:image/png;base64,YQ=='}}]}]},hdr)
+        for port, headers, context in [(plain,hdr,None), (plain,{},None), (tls,{'X-Api-Key':'registered'},trust)]:
+            status,data=request(port,'/v1/chat/completions',{'model':'glm-5.3-flash','messages':[{'role':'user','content':[
+                {'type':'image_url','image_url':{'url':'data:image/png;base64,YQ=='}}]}]},headers,context)
             assert status==200, data
-        assert len(scopes)==2 and len(set(scopes))==2 and all(len(s)==64 for s in scopes)
+        assert len(scopes)==3 and len(set(scopes))==1 and len(scopes[0])==64
         assert rows()==1
 
 

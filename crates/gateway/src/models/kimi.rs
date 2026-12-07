@@ -27,10 +27,14 @@ pub fn apply(
     api: Api,
     stream_usage: Option<bool>,
 ) -> Result<Vec<String>, ApiError> {
+    let allowed_tools = api == Api::Chat && normalize_allowed_tools(body)?;
     let obj = body
         .as_object_mut()
         .ok_or_else(|| ApiError::invalid("", "Request body must be an object."))?;
     let mut rewrites = Vec::new();
+    if allowed_tools {
+        rewrites.push("tool_choice:allowed_tools->subset".into());
+    }
     if obj.get("stream").is_some_and(|v| !v.is_boolean()) {
         return Err(ApiError::invalid("stream", "Expected a boolean."));
     }
@@ -227,6 +231,73 @@ pub fn apply(
         }
     }
     Ok(rewrites)
+}
+
+fn normalize_allowed_tools(body: &mut Value) -> Result<bool, ApiError> {
+    if body.pointer("/tool_choice/type").and_then(Value::as_str) != Some("allowed_tools") {
+        return Ok(false);
+    }
+    let error = || {
+        ApiError::invalid(
+            "tool_choice.allowed_tools",
+            "Expected auto or required and a nonempty list of uniquely declared function tools.",
+        )
+    };
+    let allowed = body
+        .pointer("/tool_choice/allowed_tools")
+        .ok_or_else(error)?;
+    let mode = allowed
+        .get("mode")
+        .and_then(Value::as_str)
+        .filter(|mode| matches!(*mode, "auto" | "required"))
+        .ok_or_else(error)?
+        .to_owned();
+    let selectors = allowed
+        .get("tools")
+        .and_then(Value::as_array)
+        .filter(|tools| !tools.is_empty() && tools.len() <= 128)
+        .ok_or_else(error)?;
+    let declared = body
+        .get("tools")
+        .and_then(Value::as_array)
+        .ok_or_else(error)?;
+    let mut names = std::collections::HashSet::new();
+    for selector in selectors {
+        if selector.get("type").and_then(Value::as_str) != Some("function") {
+            return Err(error());
+        }
+        let name = selector
+            .pointer("/function/name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(error)?;
+        if !names.insert(name)
+            || declared
+                .iter()
+                .filter(|tool| {
+                    tool.get("type").and_then(Value::as_str) == Some("function")
+                        && tool.pointer("/function/name").and_then(Value::as_str) == Some(name)
+                })
+                .count()
+                != 1
+        {
+            return Err(error());
+        }
+    }
+    let selected: Vec<_> = declared
+        .iter()
+        .filter(|tool| {
+            tool.get("type").and_then(Value::as_str) == Some("function")
+                && tool
+                    .pointer("/function/name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| names.contains(name))
+        })
+        .cloned()
+        .collect();
+    body["tools"] = json!(selected);
+    body["tool_choice"] = json!(mode);
+    Ok(true)
 }
 
 pub fn image_detail(part: &mut Value, path: &str) -> Result<(), ApiError> {

@@ -10,7 +10,8 @@ NAT = PREFIX + '_nat'
 PRE = PREFIX + '_pre'
 ACTIVE = PREFIX + '_active'
 GUARD = PREFIX + '_input'
-LIMIT = PREFIX + '_wan512'
+WAN_CAP = 12288
+LIMIT = PREFIX + '_wan_capacity'
 F = 'inet filter'
 VIP = '203.0.113.200'
 WAN = 'iifname "ex-wan" ip saddr 203.0.113.48'
@@ -50,7 +51,7 @@ def render(stage, node, snapshot):
             f'create chain ip {NAT} {PRE} {{ type nat hook prerouting priority dstnat; policy accept; }}',
             f'create chain {F} {GUARD}', f'create chain {F} {LIMIT}',
             # One anonymous count expression for both tuples; only one source reaches it.
-            f'{lo} ct count over 512 counter drop',
+            f'{lo} ct count over {WAN_CAP} counter drop',
             # Native traffic, including non-VIP destinations, still traverses the original rule.
             f'{g} {WAN} tcp dport 18443 ct state new jump {LIMIT}',
             f'{g} {WAN} {tls} ct state new jump {LIMIT}',
@@ -62,6 +63,14 @@ def render(stage, node, snapshot):
             f'{g} tcp dport {{ {HTTP}, {TLS} }} counter drop',
             f'insert rule {F} input position {anchor} jump {GUARD}',
         ]) + '\n'
+    if stage in ('one-primary','one-test'):
+        ip='198.51.100.2' if stage=='one-primary' else '198.51.100.4'
+        ticket='ticket_'+stage[-4:]
+        return '\n'.join([f'create chain ip {NAT} {ACTIVE}',
+            f'create set ip {NAT} {ticket} {{ type ipv4_addr; size 1; flags timeout; }}',
+            f'add element ip {NAT} {ticket} {{ {ip} timeout 45s }}',
+            f'add rule ip {NAT} {ACTIVE} iifname "ex-tunnel" ip saddr {ip} ip saddr @{ticket} ip daddr 198.51.100.1 tcp dport 8080 ct direction original ct state new ct status & confirmed == 0 tcp flags & (fin|syn|rst|ack) == syn limit rate 1/day burst 1 packets counter dnat to :{HTTP}',
+            f'add rule ip {NAT} {PRE} jump {ACTIVE}'])+'\n'
     if stage == 'cut':
         a = f'add rule ip {NAT} {ACTIVE}'
         # Port-only DNAT keeps the original address, including a secondary VIP. No output hook.
@@ -80,7 +89,7 @@ def render(stage, node, snapshot):
 
 if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('stage', choices=['stage', 'cut', 'rollback'])
+    p.add_argument('stage', choices=['stage','one-test','one-primary','cut','rollback'])
     p.add_argument('--example', choices=('alpha', 'beta'), required=True)
     p.add_argument('--baseline', type=Path, required=True, help='synthetic example fixture or its nft -a listing')
     args = p.parse_args()

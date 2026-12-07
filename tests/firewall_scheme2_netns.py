@@ -168,7 +168,7 @@ def wait_for_slot(target):
 def assert_full():
     before = drops()
     probe('ex-wan', wan, vip, 18443, None)
-    need(drops() > before, '513th SYN did not hit shared connlimit')
+    need(drops() > before, 'overflow SYN did not hit shared connlimit')
 
 
 def guard_negatives():
@@ -230,6 +230,13 @@ def test():
     held = [probe('ex-wan', wan, vip, 18443, 18443, keep=True) for _ in range(256)]
     old_plain = probe('ex-tunnel', wg, wgaddr, 8080, 8080, keep=True)
     need(staged == run('nft', '-s', '-a', 'list', 'ruleset'), 'staged rules/handles changed; refusing cut')
+    for phase,source in [('one-test','198.51.100.4'),('one-primary',wg)]:
+        nft(fw.render(phase,example,snapshot))
+        first=probe('ex-tunnel',source,wgaddr,8080,fw.HTTP,keep=True)
+        probe('ex-tunnel',source,wgaddr,8080,8080)
+        nft(batches['rollback'])
+        echo(first,fw.HTTP); echo(old_plain,8080); first.close()
+        log('PASS: '+phase+' single new connection, withdrawal preserved open sockets')
     nft(batches['cut'])
     new_plain = probe('ex-tunnel', wg, wgaddr, 8080, fw.HTTP, keep=True)
     echo(old_plain, 8080)
@@ -237,12 +244,12 @@ def test():
     matrix('cut')
     guard_negatives()
     time.sleep(1)
-    held.extend(probe('ex-wan', wan, vip, 18443, fw.TLS, keep=True) for _ in range(256))
+    held.extend(probe('ex-wan', wan, vip, 18443, fw.TLS, keep=True) for _ in range(fw.WAN_CAP - 256))
     assert_full()
     probe('ex-lan', lan_both, lan, 18443, fw.TLS)
     echo(held[0], 18443)
     echo(held[-1], fw.TLS)
-    log('PASS: 256 native + 256 translated; #513 hit shared drop; LAN TLS independent')
+    log('PASS: 256 native + 12032 translated; #12289 hit shared drop; LAN TLS independent')
     nft(batches['rollback'])
     echo(old_plain, 8080)
     echo(new_plain, fw.HTTP)
@@ -254,7 +261,7 @@ def test():
     held.pop().close()
     held.append(wait_for_slot(18443))
     assert_full()
-    log('PASS: rollback at cap; both old sockets live; released Rust slot refilled by legacy; #513 dropped')
+    log('PASS: rollback at cap; both old sockets live; released Rust slot refilled by legacy; #12289 dropped')
     for s in held:
         s.close()
     matrix('rollback')
@@ -269,7 +276,7 @@ if __name__ == '__main__':
     need(not run('nft', 'list', 'tables') and run('findmnt', '-n', '-o', 'FSTYPE', '--target', os.getcwd()) == 'tmpfs', 'unexpected lab state')
     example = sys.argv[1]; need(example in ('alpha', 'beta'), 'example')
     _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    resource.setrlimit(resource.RLIMIT_NOFILE, (2048, hard))
+    resource.setrlimit(resource.RLIMIT_NOFILE, (2 * fw.WAN_CAP + 2048, hard))
     server_fd = os.open('/proc/self/ns/net', os.O_RDONLY)
     libc = ctypes.CDLL(None, use_errno=True)
     lan, peer = ('192.0.2.80', '192.0.2.81') if example == 'alpha' else ('192.0.2.81', '192.0.2.80')
@@ -279,7 +286,7 @@ if __name__ == '__main__':
     run('ip', 'link', 'set', 'lo', 'up')
     fds = {'lo': server_fd}
     for num, (iface, local, sources) in enumerate([('ex-lan', lan, [lan_both, lan_plain, lan_denied, peer]),
-            ('ex-tunnel', wgaddr, [wg]), ('ex-wan', otherwan, [wan, bad])], 1):
+            ('ex-tunnel', wgaddr, [wg,'198.51.100.4']), ('ex-wan', otherwan, [wan, bad])], 1):
         fds[iface] = child(iface, f'192.0.2.{4*num+2}', f'192.0.2.{4*num+1}', f'2001:db8:{num}::', sources)
         run('ip', 'addr', 'add', local + '/32', 'dev', iface)
     run('ip', 'addr', 'add', vip + '/32', 'dev', 'ex-wan')

@@ -1707,6 +1707,9 @@ async fn process_inner(
         if let Some(writes) = cache_writes {
             writes.project_chat(&mut value);
         }
+        if api == Api::Responses {
+            crate::protocol::stream::responses_usage(&mut value);
+        }
         if let Some(adapter) = restore {
             adapter.restore_response(&mut value)?;
         }

@@ -263,6 +263,7 @@ pub struct Projector {
     active_choices: HashSet<u64>,
     finished_choices: HashSet<u64>,
     message_stopped: bool,
+    message_blocks: super::message_blocks::MessageBlocks,
 }
 
 impl Projector {
@@ -292,11 +293,13 @@ impl Projector {
             active_choices: HashSet::new(),
             finished_choices: HashSet::new(),
             message_stopped: false,
+            message_blocks: Default::default(),
         }
     }
     pub fn buffered(&self) -> usize {
         self.pending.len()
             + self.held_bytes
+            + self.message_blocks.buffered()
             + self
                 .completed_response
                 .as_ref()
@@ -397,6 +400,25 @@ impl Projector {
                 self.has_content = true;
             }
             self.accounting.observe(&value, self.api);
+            if self.api == Api::Messages {
+                let frames =
+                    self.message_blocks
+                        .push(event, value, metadata.join("\n"), self.max_bytes)?;
+                let mut output = Vec::new();
+                for (name, value, prefix) in frames {
+                    let result = if self.native {
+                        self.native_event(&name, value)?
+                    } else {
+                        self.event(&name, value)?
+                    };
+                    if self.native && !prefix.is_empty() && !result.is_empty() {
+                        output.extend_from_slice(prefix.as_bytes());
+                        output.push(b'\n');
+                    }
+                    output.extend(result);
+                }
+                return Ok(output);
+            }
             if self.api == Api::Responses {
                 if let Some(response) = value.get_mut("response") {
                     responses_usage(response);
@@ -453,6 +475,7 @@ impl Projector {
                 result.extend(encode_event("", &terminal));
             }
             self.held.clear();
+            self.held_bytes = 0;
             self.terminal = true;
             result.extend(encode_event("", &json!("[DONE]")));
             return Ok(result);
@@ -565,6 +588,7 @@ impl Projector {
             self.held[0].1["message"]["usage"] = usage.clone();
             self.started = true;
             let mut result = Vec::new();
+            self.held_bytes = 0;
             for (name, mut item) in std::mem::take(&mut self.held) {
                 if field(&item, "type") == "content_block_delta" {
                     item.as_object_mut().unwrap().remove("usage");

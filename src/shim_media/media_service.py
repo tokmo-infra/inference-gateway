@@ -3,7 +3,7 @@ import argparse
 import asyncio
 import base64
 from collections import deque
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field
 import hmac
 import json
@@ -92,6 +92,7 @@ class Job:
     cache_created: int | None = None
     cache_expires: int = 0
     cache_served: bool = False
+    restored_size: int | None = None
     retired: bool = False
 
 
@@ -255,7 +256,8 @@ class Service:
         # The source file is gone; charge the temporary link at its exact size.
         self.reserved += lease.size - reservation
         job = Job(key, mime, path, 0, lease.size, time.monotonic(), profile, scope,
-                  changed=lease.changed, queued=False, cache_created=lease.created, cache_expires=lease.expires)
+                  changed=lease.changed, queued=False, cache_created=lease.created, cache_expires=lease.expires,
+                  restored_size=lease.size)
         self.jobs[key] = job
         self.index(job, lookup_key)
         self.finish(job, 200, lease.mime)
@@ -590,9 +592,13 @@ class Service:
                     return await self.send_cached(request, key, lease)
             self.counters['lookup_miss'] += 1
             return error('media_job_not_found', 404)
-        self.counters['lookup_hit'] += 1
-        self.counters['reused'] += 1
-        return await self.serve(request, job, reuse=True)
+        response = await self.serve(request, job, reuse=True)
+        if response.status == 404:
+            self.counters['lookup_miss'] += 1
+        else:
+            self.counters['lookup_hit'] += 1
+            self.counters['reused'] += 1
+        return response
 
     async def send_cached(self, request, key, lease):
         try:
@@ -649,7 +655,8 @@ class Service:
                     async with timeout(wait_seconds):
                         await job.done.wait()
             response = await self.send_result(request, job)
-            if response.status in (200, 204) and self.media_cache and job.cache_created is not None:
+            if (not job.retired and response.status in (200, 204)
+                    and self.media_cache and job.cache_created is not None):
                 if reuse or job.cache_served:
                     expires = self.media_cache.touch(job.lookup_key, job.cache_created, job.cache_expires)
                     if expires is not None:
@@ -659,21 +666,56 @@ class Service:
         finally:
             self.end_read(job)
 
+    def invalidate_restored(self, job):
+        self.media_cache.invalidate(job.lookup_key, job.cache_created)
+        if not job.retired:
+            self.forget(job)
+
     async def send_result(self, request, job):
         if not job.finished:
             return web.json_response({'state':'working'}, status=202)
         if job.status != 200:
             return error(job.value, job.status)
-        if not job.changed and request.query.get('skip_unchanged') == '1':
-            return web.Response(status=204, headers={'X-Media-Type':job.value})
-        with (job.path/'out').open('rb') as f:
+        skip = not job.changed and request.query.get('skip_unchanged') == '1'
+        expected_size = job.restored_size
+        with ExitStack() as stack:
+            if not skip or expected_size is not None:
+                try:
+                    f = stack.enter_context((job.path/'out').open('rb'))
+                    size = os.fstat(f.fileno()).st_size
+                    if expected_size is not None and size != expected_size:
+                        raise OSError('invalid restored media result size')
+                except OSError:
+                    if expected_size is None:
+                        raise
+                    self.invalidate_restored(job)
+                    return error('media_job_not_found', 404)
+            if skip:
+                return web.Response(status=204, headers={'X-Media-Type':job.value})
             resp = web.StreamResponse(headers={'Content-Type':job.value,
                 'X-Media-Changed':'1' if job.changed else '0',
                 'X-Media-Queue-Ms':f'{(job.started_at-job.queued_at)*1000 if job.started_at else 0:.3f}',
                 'X-Media-Convert-Ms':f'{(job.finished-job.started_at)*1000 if job.started_at else 0:.3f}',
-                'Content-Length':str(os.fstat(f.fileno()).st_size)})
+                'Content-Length':str(size)})
             await resp.prepare(request)
-            while data := f.read(65536):
+            remaining = size
+            while remaining:
+                count = min(65536, remaining)
+                try:
+                    data = f.read(count)
+                    if expected_size is not None and len(data) != count:
+                        raise OSError('truncated restored media result')
+                except OSError:
+                    if expected_size is None:
+                        raise
+                    self.invalidate_restored(job)
+                    # The status is already on the wire; fail the incomplete body.
+                    if request.transport:
+                        request.transport.close()
+                    return resp
+                if not data:
+                    break
+                remaining -= len(data)
                 await resp.write(data)
             await resp.write_eof()
             return resp

@@ -25,7 +25,7 @@ baseline = lambda: (
     run("nft", "-sa", "list", "ruleset"),
 )
 before = baseline()
-assert env["SHIM_TLS_MAX_CONN_PER_IP"] == "12288"
+assert env["SHIM_TLS_MAX_CONN_PER_IP"] == "512" and env["SHIM_TLS_MAX_CONN"] == "2048"
 assert env["SHIM_MEDIA_SOCKET"] and os.path.exists(env["SHIM_MEDIA_SOCKET"])
 for k in ("SHIM_FAILURE_REASON_DIR", "SHIM_FAILURE_LOG_DIR", "SHIM_LEDGER_DIR"):
     sp.run(

@@ -249,7 +249,7 @@ def test():
     probe('ex-lan', lan_both, lan, 18443, fw.TLS)
     echo(held[0], 18443)
     echo(held[-1], fw.TLS)
-    log('PASS: 256 native + 12032 translated; #12289 hit shared drop; LAN TLS independent')
+    log('PASS: 256 native + 256 translated; #513 hit shared drop; LAN TLS independent')
     nft(batches['rollback'])
     echo(old_plain, 8080)
     echo(new_plain, fw.HTTP)
@@ -261,7 +261,7 @@ def test():
     held.pop().close()
     held.append(wait_for_slot(18443))
     assert_full()
-    log('PASS: rollback at cap; both old sockets live; released Rust slot refilled by legacy; #12289 dropped')
+    log('PASS: rollback at cap; both old sockets live; released Rust slot refilled by legacy; #513 dropped')
     for s in held:
         s.close()
     matrix('rollback')

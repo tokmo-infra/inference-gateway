@@ -244,11 +244,10 @@ pub async fn request_scoped(
         }
         media_wire(body, api, true, binding.dynamo_chat_video)?;
     }
-    let worker_scope = opaque_id(
-        scope.key,
-        "media-worker",
-        &[scope.tenant, &binding.namespace],
-    );
+    // Conversions depend on the submitted bytes and codec policy, not the caller.
+    // The Worker includes kind, profile, policy version and MIME in its digest.
+    // Keep this deployment-local domain separate from history and model routing.
+    let worker_scope = opaque_id(scope.key, "shared-media-conversions/v1", &[]);
     let transform = media.transform(body, api, binding.media_owner(), Some(&worker_scope[3..]));
     let rewrites = if model == "kimi-k3.1-pro" {
         tokio::time::timeout(std::time::Duration::from_secs(210), transform)

@@ -31,10 +31,14 @@ pub fn apply(
     stream_usage: Option<bool>,
 ) -> Result<Vec<String>, ApiError> {
     let allowed_tools = api == Api::Chat && normalize_allowed_tools(body)?;
+    let partial = api == Api::Chat && super::kimi_partial::normalize(body)?;
     let obj = body
         .as_object_mut()
         .ok_or_else(|| ApiError::invalid("", "Request body must be an object."))?;
     let mut rewrites = Vec::new();
+    if partial {
+        rewrites.push("partial->continue_final_message".into());
+    }
     if allowed_tools {
         rewrites.push("tool_choice:allowed_tools->subset".into());
     }

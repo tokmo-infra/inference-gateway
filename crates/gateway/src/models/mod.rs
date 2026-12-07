@@ -4,6 +4,7 @@ pub mod deepseek_controls;
 pub mod effort;
 pub mod glm;
 pub mod kimi;
+mod kimi_partial;
 pub(crate) mod kimi_k3_chat;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

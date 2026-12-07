@@ -15,7 +15,10 @@ IMAGE_DETAILS = ('auto', 'low', 'high', 'original')
 
 def apply(body, endpoint, stream_usage):
     rewrites = []
-    if endpoint == 'chat/completions' and normalize_allowed_tools(body):
+    allowed = endpoint == 'chat/completions' and normalize_allowed_tools(body)
+    if endpoint == 'chat/completions' and normalize_partial(body):
+        rewrites.append('partial->continue_final_message')
+    if allowed:
         rewrites.append('tool_choice:allowed_tools->subset')
     if 'stream' in body and type(body['stream']) is not bool:
         raise ProtocolError('stream', 'Expected a boolean.')
@@ -118,6 +121,40 @@ def apply(body, endpoint, stream_usage):
         elif isinstance(opts, dict) and 'include_usage' not in opts:
             opts['include_usage'] = stream_usage
     return rewrites
+
+
+def normalize_partial(body):
+    messages = body.get('messages')
+    if not isinstance(messages, list):
+        return False
+    partial = False
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict) or 'partial' not in message:
+            continue
+        flag = message['partial']
+        if type(flag) is not bool:
+            raise ProtocolError(f'messages.{index}.partial', 'Expected a boolean.')
+        if not flag:
+            continue
+        if index != len(messages)-1 or message.get('role') != 'assistant' or message.get('tool_calls'):
+            raise ProtocolError(f'messages.{index}.partial', 'Partial requires a final assistant text message without tool calls.')
+        content = message.get('content')
+        if isinstance(content, list):
+            if any(not isinstance(p, dict) or p.get('type') != 'text' or not isinstance(p.get('text'), str) for p in content):
+                raise ProtocolError(f'messages.{index}.content', 'Partial requires text content.')
+            content = ''.join(p['text'] for p in content)
+            message['content'] = content
+        if not isinstance(content, str):
+            raise ProtocolError(f'messages.{index}.content', 'Partial requires text content.')
+        partial = True
+    if not partial:
+        return False
+    if body.get('tool_choice', 'auto') not in ('auto', 'none'):
+        raise ProtocolError('tool_choice', 'Partial text continuation cannot require a tool call.')
+    body.update(continue_final_message=True, add_generation_prompt=False, echo=False)
+    if body.get('tools') or any(isinstance(m, dict) and 'tools' in m for m in messages):
+        body['tool_choice'] = 'none'
+    return True
 
 
 def normalize_allowed_tools(body):

@@ -114,3 +114,16 @@ shim 和 Python 参考策略保留 Responses 的数值 0；配套 vLLM 使用实
 原报告 2 组输入通过候选 Responses render → 现有 D → derender，确认实际
 下发 temperature=0 的贪心采样并完成生成。SSE 变体按非流式生成验证，
 公开 JSON/SSE metadata 和入站参数由真实网关 HTTP 回归覆盖。
+
+## 第 7 类：Messages defer_loading
+
+配套引擎在 K31 Messages/count_tokens 中排除尚未加载的工具；tool_result
+中的 tool_reference 或 system tool_addition 按历史顺序激活工具，之后的
+tool_removal 可撤回。未知引用拒绝，其他模型不改变。转换后重建 K31 的
+模板工具列表，避免序列化时丢失普通工具；使用字段别名保留 JSON Schema。
+
+5 项引擎 CPU/原生控制检查、42 项既有转换回归通过。4 个原生 HTTP render
+场景检查实际 token IDs：隐藏、引用展开、移除、重新添加的定义可见性正确。
+原报告请求经候选 renderer → 现有 D → derender 正常结束，提示中仅有
+ping，未调用 get_weather。旧镜像上的回归测试确认曾暴露隐藏工具。
+此项为引擎修复，shim 继续传递原始工具定义和 defer_loading 标记。

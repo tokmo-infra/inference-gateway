@@ -489,11 +489,11 @@ async fn process_inner(
     }
     let family = Family::resolve(&model, binding.model_family.as_deref());
     obs.failure.received(&body, api, binding.target == Target::Router);
-    if family == Family::Kimi && obs.inbytes > 100_000_000 {
+    if family == Family::Kimi && obs.inbytes > crate::models::kimi::MAX_BODY_BYTES {
         return Err(ApiError {
             status: 413,
             code: "request_too_large".into(),
-            message: "Request body exceeds the 100 MB limit.".into(),
+            message: "Request body exceeds the 150 MB limit.".into(),
             param: None,
         });
     }
@@ -698,6 +698,11 @@ async fn process_inner(
         }
         return Ok((error_response(error, api, &obs.id), None));
     }
+    let cache_writes = if family == Family::Kimi && api == Api::Chat {
+        crate::protocol::cache_usage::CacheWrites::from_headers(upstream.headers())
+    } else {
+        None
+    };
     let sse = upstream
         .headers()
         .get("content-type")
@@ -718,6 +723,7 @@ async fn process_inner(
             family == Family::DeepSeek,
             include,
         );
+        projector.cache_writes = cache_writes;
         if kimi_stateless {
             projector.response_metadata = crate::models::kimi::stateless_response_metadata();
         }
@@ -755,6 +761,9 @@ async fn process_inner(
         if dynamo {
             project_response(&mut value, api, family == Family::DeepSeek)
                 .map_err(|_| ApiError::backend())?;
+        }
+        if let Some(writes) = cache_writes {
+            writes.project_chat(&mut value);
         }
         if let Some(adapter) = restore {
             adapter.restore_response(&mut value)?;

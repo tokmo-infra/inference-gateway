@@ -192,6 +192,8 @@ pub fn inline_key(
     let mut digest = Sha256::new();
     let policy = if profile == "deepseek" {
         "shim-media-ds-v6"
+    } else if profile == "kimi-live-v1" && kind == "video" {
+        "shim-media-kimi-video-v6"
     } else {
         "shim-media-v5"
     };
@@ -327,7 +329,9 @@ impl Adapter {
         }
         let kimi = profile == "kimi-live-v1";
         let deepseek = profile == "deepseek";
-        let limit = if kimi {
+        let limit = if kimi && kind == "video" {
+            crate::models::kimi::MAX_VIDEO_BYTES
+        } else if kimi {
             256 * 1024 * 1024
         } else if deepseek {
             DEEPSEEK_INPUT

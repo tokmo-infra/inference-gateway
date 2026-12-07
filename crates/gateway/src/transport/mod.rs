@@ -35,7 +35,10 @@ use http::{HeaderValue, StatusCode};
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -60,14 +63,74 @@ pub struct App {
     pub legacy_cache: Option<backends::LegacyBindingCache>,
     pub body_budget: Arc<Budget>,
     pub stream_budget: Arc<Budget>,
-    pub slots: Arc<Semaphore>,
+    pub inflight: Inflight,
     pub cpu: Arc<Semaphore>,
     pub metrics: Arc<metrics::Metrics>,
     pub workers: usize,
-    pub max_inflight: usize,
     pub rules_path: PathBuf,
     pub bandwidth: Option<Arc<bandwidth::Bandwidth>>,
 }
+
+pub struct Inflight(InflightMode);
+
+enum InflightMode {
+    Limited { limit: usize, slots: Arc<Semaphore> },
+    Unlimited(Arc<AtomicUsize>),
+}
+
+impl Inflight {
+    pub fn new(limit: usize) -> Self {
+        Self(if limit == 0 {
+            InflightMode::Unlimited(Arc::new(AtomicUsize::new(0)))
+        } else {
+            InflightMode::Limited {
+                limit,
+                slots: Arc::new(Semaphore::new(limit)),
+            }
+        })
+    }
+
+    fn limit(&self) -> usize {
+        match &self.0 {
+            InflightMode::Limited { limit, .. } => *limit,
+            InflightMode::Unlimited(_) => 0,
+        }
+    }
+
+    fn active(&self) -> usize {
+        match &self.0 {
+            InflightMode::Limited { limit, slots } => limit - slots.available_permits(),
+            InflightMode::Unlimited(active) => active.load(Ordering::Relaxed),
+        }
+    }
+
+    fn try_admit(&self) -> Option<InflightGuard> {
+        match &self.0 {
+            InflightMode::Limited { slots, .. } => {
+                let permit = slots.clone().try_acquire_owned().ok()?;
+                Some(InflightGuard::Limited { _permit: permit })
+            }
+            InflightMode::Unlimited(active) => {
+                active.fetch_add(1, Ordering::Relaxed);
+                Some(InflightGuard::Unlimited(active.clone()))
+            }
+        }
+    }
+}
+
+enum InflightGuard {
+    Limited { _permit: OwnedSemaphorePermit },
+    Unlimited(Arc<AtomicUsize>),
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if let Self::Unlimited(active) = self {
+            active.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
 fn timeout() -> ApiError {
     ApiError {
         status: 504,
@@ -244,7 +307,8 @@ struct Observation {
     inbytes: usize,
     status: u16,
     complete: bool,
-    permit: OwnedSemaphorePermit,
+    // The observation moves into the SSE body and is dropped on EOF or cancellation.
+    _inflight: InflightGuard,
     caller: Option<ingress::VerifiedCaller>,
     _pending: Option<OwnedSemaphorePermit>,
     caller_permit: Option<OwnedSemaphorePermit>,
@@ -367,7 +431,6 @@ impl Drop for Observation {
             self.id,
             self.inbytes
         );
-        let _ = &self.permit;
     }
 }
 pub fn router(app: Arc<App>) -> Router {
@@ -632,14 +695,14 @@ fn authorized(
 async fn health(State(app): State<Arc<App>>) -> Json<Value> {
     let rules = app.rules.load();
     Json(
-        json!({"ok":true,"runtime":"rust","pid":std::process::id(),"workers":app.workers,"model_routes":rules.model_routes,"max_inflight":app.max_inflight,"inflight":app.max_inflight-app.slots.available_permits(),"request_memory_bytes":app.body_budget.used(),"stream_memory_bytes":app.stream_budget.used()}),
+        json!({"ok":true,"runtime":"rust","pid":std::process::id(),"workers":app.workers,"model_routes":rules.model_routes,"max_inflight":app.inflight.limit(),"inflight":app.inflight.active(),"request_memory_bytes":app.body_budget.used(),"stream_memory_bytes":app.stream_budget.used()}),
     )
 }
 async fn metrics(State(app): State<Arc<App>>) -> String {
     let mut text = format!(
         "{}shim_inflight {}\nshim_request_memory_bytes {}\nshim_stream_memory_bytes {}\n",
         app.metrics.render(),
-        app.max_inflight - app.slots.available_permits(),
+        app.inflight.active(),
         app.body_budget.used(),
         app.stream_budget.used()
     );
@@ -800,9 +863,9 @@ async fn handle(
         record.put("caller", json!(caller.name()));
         record.put("listener", json!(listener.label()));
     }
-    let permit = match app.slots.clone().try_acquire_owned() {
-        Ok(p) => p,
-        Err(_) => {
+    let inflight = match app.inflight.try_admit() {
+        Some(guard) => guard,
+        None => {
             app.metrics.rejected.fetch_add(1, Ordering::Relaxed);
             let error = budget::overloaded();
             if let (Some(m), Some(c)) = (monitor, &caller) {
@@ -859,7 +922,7 @@ async fn handle(
         inbytes: 0,
         status: 502,
         complete: false,
-        permit,
+        _inflight: inflight,
         caller,
         _pending: pending,
         caller_permit: None,

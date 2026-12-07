@@ -17,7 +17,7 @@ use tokmo_gateway::{
     config::Rules,
     history::Cluster,
     media,
-    transport::{self, App, budget::Budget, metrics::Metrics},
+    transport::{self, App, Inflight, budget::Budget, metrics::Metrics},
 };
 type Error = Box<dyn std::error::Error + Send + Sync>;
 fn env(name: &str, default: &str) -> String {
@@ -482,7 +482,7 @@ async fn run(
     } else {
         None
     };
-    let max_inflight = number("SHIM_MAX_INFLIGHT", 12000, 1, 1000000)?;
+    let max_inflight = number("SHIM_MAX_INFLIGHT", 12000, 0, 1000000)?;
     let memory = number("SHIM_REQUEST_MEMORY_MIB", 4096, 64, 1048576)? * 1024 * 1024;
     let stream_memory = number("SHIM_STREAM_MEMORY_MIB", 4096, 64, 1048576)? * 1024 * 1024;
     let ledger_dir = PathBuf::from(env("SHIM_LEDGER_DIR", "/var/log/tokmo-shim-rust"));
@@ -518,11 +518,10 @@ async fn run(
         legacy_cache,
         body_budget: Budget::new(memory),
         stream_budget: Budget::new(stream_memory),
-        slots: Arc::new(Semaphore::new(max_inflight)),
+        inflight: Inflight::new(max_inflight),
         cpu: Arc::new(Semaphore::new(workers)),
         metrics: Arc::new(Metrics::default()),
         workers,
-        max_inflight,
         rules_path: path,
         bandwidth: std::env::var("SHIM_MEDIA_LINK_BPS")
             .ok()

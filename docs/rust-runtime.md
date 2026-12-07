@@ -5,7 +5,7 @@ Rust 核心使用一个进程和多线程 Tokio 运行时。模型配置选择�
 | 参数 | 初始值 | 含义 |
 |---|---|---|
 | `SHIM_RUNTIME_THREADS` | `SHIM_WORKERS`，默认 32 | Tokio 线程与 JSON / SQLite 阻塞线程的各自上限；应与 CPU 配额一起配置 |
-| `SHIM_MAX_INFLIGHT` | 12000 | 活跃推理请求上限；达到时返回 429，不进入无限队列 |
+| `SHIM_MAX_INFLIGHT` | 12000 | 正数为进程活跃推理请求上限，达到时返回 429；0 关闭此项限制，在途请求与 SSE 仍计数。调用方、连接和内存额度独立生效 |
 | `SHIM_MAX_CONNECTIONS` | 24000 | 已接入客户端连接上限，包含空闲 keep-alive；超额连接关闭 |
 | `SHIM_REQUEST_MEMORY_MIB` | 4096 | 读取、解析和准备请求的共享内存预算 |
 | `SHIM_STREAM_MEMORY_MIB` | 4096 | 响应及流式事件缓冲的共享预算 |

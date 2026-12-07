@@ -1,6 +1,7 @@
 //! Native Messages on the real Rust listeners with a loopback upstream and temporary credentials.
 use axum::{
     Json, Router,
+    body::{Body, Bytes},
     extract::State,
     http::{HeaderMap, Uri},
 };
@@ -8,6 +9,7 @@ use reqwest::{Client, Method, Response};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    convert::Infallible,
     fs,
     net::TcpListener,
     path::{Path, PathBuf},
@@ -15,6 +17,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+use tokio::sync::{mpsc, oneshot};
 
 const MESSAGES: &str = "/v1/messages";
 const COUNT: &str = "/v1/messages/count_tokens";
@@ -88,7 +91,12 @@ fn caller(key: &str, extra: Value) -> Value {
     policy
 }
 
-async fn start(root: &Path, url: &str, client: &Client) -> (Gateway, String, String) {
+async fn start(
+    root: &Path,
+    url: &str,
+    client: &Client,
+    max_inflight: Option<usize>,
+) -> (Gateway, String, String, String) {
     let rules = json!({"model_routes":{MODEL:url}, "backend_bindings":{MODEL:{"target":"legacy",
         "namespace":"fixture", "profile":"official-first-v1", "version":"1",
         "endpoints":["messages","messages/count_tokens"], "upstream_api_key_env":"FIXTURE_UPSTREAM_KEY"}}});
@@ -130,6 +138,7 @@ async fn start(root: &Path, url: &str, client: &Client) -> (Gateway, String, Str
                 ("SHIM_FAILURE_LOG_ENABLE", "0"),
                 ("FIXTURE_UPSTREAM_KEY", "only-for-upstream"),
             ])
+            .envs(max_inflight.map(|limit| ("SHIM_MAX_INFLIGHT", limit.to_string())))
             .env("SHIM_PORT", plain.port().to_string())
             .env("SHIM_TLS_PORT", tls.port().to_string())
             .env("SHIM_MANAGEMENT_PORT", management.port().to_string())
@@ -137,6 +146,7 @@ async fn start(root: &Path, url: &str, client: &Client) -> (Gateway, String, Str
             .unwrap(),
         log_path,
     );
+    let management = format!("http://{management}");
     tokio::time::timeout(Duration::from_secs(8), async {
         loop {
             assert_eq!(
@@ -144,12 +154,10 @@ async fn start(root: &Path, url: &str, client: &Client) -> (Gateway, String, Str
                 None,
                 "gateway exited at startup"
             );
-            if let Ok(health) = client
-                .get(format!("http://{management}/shim_health"))
-                .send()
-                .await
-            {
-                assert_eq!(health.json::<Value>().await.unwrap()["runtime"], "rust");
+            if let Ok(health) = client.get(format!("{management}/shim_health")).send().await {
+                let health = health.json::<Value>().await.unwrap();
+                assert_eq!(health["runtime"], "rust");
+                assert_eq!(health["max_inflight"], max_inflight.unwrap_or(12000));
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -157,7 +165,12 @@ async fn start(root: &Path, url: &str, client: &Client) -> (Gateway, String, Str
     })
     .await
     .unwrap();
-    (gateway, format!("http://{plain}"), format!("https://{tls}"))
+    (
+        gateway,
+        format!("http://{plain}"),
+        format!("https://{tls}"),
+        management,
+    )
 }
 
 async fn send(client: &Client, base: &str, path: &str, key: &str, body: &Value) -> Response {
@@ -187,7 +200,7 @@ async fn hidden(response: Response) {
 async fn legacy_tls_auth_then_path_then_method() {
     let dir = tempfile::tempdir().unwrap();
     let client = tls_client(dir.path());
-    let (_gateway, _, tls) = start(dir.path(), "http://127.0.0.1:1", &client).await;
+    let (_gateway, _, tls, _) = start(dir.path(), "http://127.0.0.1:1", &client, None).await;
     let mut ids = std::collections::HashSet::new();
     for (method, path, key, status, code, allow) in [
         ("GET", "/unknown", "", 403, "missing_caller_key", None),
@@ -329,7 +342,7 @@ async fn only_explicit_tls_paths_dispatch_to_native_messages() {
         .fallback(axum::routing::post(upstream))
         .with_state(calls.clone());
     tokio::spawn(async move { axum::serve(backend, mock).await.unwrap() });
-    let (_gateway, http, https) = start(dir.path(), &url, &client).await;
+    let (_gateway, http, https, _) = start(dir.path(), &url, &client, None).await;
 
     for (path, allowed, other) in [(MESSAGES, "message", "count"), (COUNT, "count", "message")] {
         let mut body = json!({"model":MODEL, "system":"fixture system", "messages":[{"role":"user",
@@ -401,5 +414,139 @@ async fn only_explicit_tls_paths_dispatch_to_native_messages() {
             }
         }
         assert_eq!(calls.lock().unwrap().len(), before + 2);
+    }
+}
+
+async fn held_sse(
+    State(streams): State<mpsc::UnboundedSender<oneshot::Sender<()>>>,
+) -> impl axum::response::IntoResponse {
+    let (finish, held) = oneshot::channel();
+    streams.send(finish).unwrap();
+    let body = async_stream::stream! {
+        yield Ok::<_, Infallible>(Bytes::from_static(
+            b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{}}\n\n",
+        ));
+        if held.await.is_ok() {
+            yield Ok(Bytes::from_static(
+                b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n\
+                  event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+            ));
+        }
+    };
+    (
+        [("content-type", "text/event-stream")],
+        Body::from_stream(body),
+    )
+}
+
+async fn open_stream(mut response: Response) -> Response {
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["content-type"], "text/event-stream");
+    assert!(response.chunk().await.unwrap().is_some());
+    response
+}
+
+fn metric(metrics: &str, name: &str) -> u64 {
+    metrics
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .find_map(|(key, value)| (key == name).then_some(value))
+        .unwrap_or_else(|| panic!("missing metric {name}"))
+        .parse()
+        .unwrap()
+}
+
+async fn wait_for_inflight(client: &Client, management: &str, expected: u64) -> String {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let health: Value = client
+                .get(format!("{management}/shim_health"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if health["inflight"] == expected {
+                let metrics = client
+                    .get(format!("{management}/metrics"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap();
+                assert_eq!(metric(&metrics, "shim_inflight"), expected);
+                return metrics;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("health did not report {expected} requests in flight"))
+}
+
+#[tokio::test]
+async fn process_inflight_limit_and_sse_lifetime_across_listeners() {
+    let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", backend.local_addr().unwrap());
+    let (streams, mut finishes) = mpsc::unbounded_channel();
+    let mock = Router::new()
+        .route(MESSAGES, axum::routing::post(held_sse))
+        .with_state(streams);
+    tokio::spawn(async move { axum::serve(backend, mock).await.unwrap() });
+    let body = json!({"model": MODEL, "max_tokens": 20, "stream": true,
+        "messages": [{"role": "user", "content": "fixture prompt"}]});
+
+    for limit in [0, 1] {
+        let dir = tempfile::tempdir().unwrap();
+        let client = tls_client(dir.path());
+        let (_gateway, http, https, management) =
+            start(dir.path(), &url, &client, Some(limit)).await;
+        wait_for_inflight(&client, &management, 0).await;
+
+        let first = open_stream(send(&client, &http, MESSAGES, "old", &body).await).await;
+        let finish_first = finishes.try_recv().unwrap();
+        wait_for_inflight(&client, &management, 1).await;
+
+        let second = send(&client, &https, MESSAGES, "message", &body).await;
+        let second = if limit == 0 {
+            let second = open_stream(second).await;
+            wait_for_inflight(&client, &management, 2).await;
+            Some(second)
+        } else {
+            assert_eq!(second.status(), 429);
+            assert_eq!(
+                second.json::<Value>().await.unwrap()["error"]["type"],
+                "rate_limit_error"
+            );
+            assert!(matches!(
+                finishes.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+            wait_for_inflight(&client, &management, 1).await;
+            None
+        };
+
+        finish_first.send(()).unwrap();
+        assert!(first.text().await.unwrap().contains("event: message_stop"));
+        wait_for_inflight(&client, &management, u64::from(second.is_some())).await;
+
+        let second = match second {
+            Some(second) => second,
+            None => open_stream(send(&client, &https, MESSAGES, "message", &body).await).await,
+        };
+        let _hold_upstream_open = finishes.try_recv().unwrap();
+        wait_for_inflight(&client, &management, 1).await;
+        drop(second);
+        let metrics = wait_for_inflight(&client, &management, 0).await;
+        assert_eq!(metric(&metrics, "shim_requests_started_total"), 2);
+        assert_eq!(metric(&metrics, "shim_requests_completed_total"), 1);
+        assert_eq!(metric(&metrics, "shim_requests_cancelled_total"), 1);
+        assert_eq!(metric(&metrics, "shim_requests_failed_total"), 0);
+        assert_eq!(
+            metric(&metrics, "shim_capacity_rejected_total"),
+            limit as u64
+        );
     }
 }

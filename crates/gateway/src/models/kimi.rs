@@ -89,6 +89,12 @@ pub fn apply(
         fixed.push(("n", json!(1)));
     }
     for (key, value) in fixed {
+        if api == Api::Responses
+            && key == "top_p"
+            && obj.get(key).and_then(Value::as_f64) == Some(0.0)
+        {
+            continue;
+        }
         if obj.get(key).is_some_and(|v| v.as_f64() != value.as_f64()) {
             // Do not include the caller's value in diagnostics.
             rewrites.push(format!("force_sampling:{key}={value}"));

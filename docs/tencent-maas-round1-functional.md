@@ -102,3 +102,15 @@ K31 请求 auto/concise/detailed 时，将后端已公开返回的 reasoning_tex
 未请求摘要和其他模型的隔离。真实模型原例验证见本地 issue10/live.jsonl。
 候选 shim 接当前 Router 的 6/6 条原始请求通过，包括三种模式的 JSON 和
 完整 SSE；增量拼接与最终摘要逐字相等。未发布生产入口。
+
+## 第 9 类：Responses top_p=0
+
+shim 和 Python 参考策略保留 Responses 的数值 0；配套 vLLM 使用实际贪心
+采样，并在公开响应保留 top_p=0。布尔 false 不作为数值 0，其他显式值
+沿用既有固定采样兼容策略。不能只发布 shim，此前端参数会被旧引擎拒绝。
+
+86 项 Rust、65 项 Python/HTTP 和 14 个子检查通过；冻结策略语料包含
+20,501 条。引擎 4 项 CPU/原生检查通过，新用例在旧镜像上按预期被拒绝。
+原报告 2 组输入通过候选 Responses render → 现有 D → derender，确认实际
+下发 temperature=0 的贪心采样并完成生成。SSE 变体按非流式生成验证，
+公开 JSON/SSE metadata 和入站参数由真实网关 HTTP 回归覆盖。

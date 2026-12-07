@@ -45,6 +45,8 @@ def apply(body, endpoint, stream_usage):
     if endpoint == 'chat/completions':
         fixed['n'] = 1
     for key, value in fixed.items():
+        if endpoint == 'responses' and key == 'top_p' and type(body.get(key)) in (int, float) and body[key] == 0:
+            continue
         if key in body and (type(body[key]) not in (int, float) or body[key] != value):
             # Preserve deployed fixed-parameter compatibility. Omitted fields
             # stay absent, and diagnostics never contain the caller's value.

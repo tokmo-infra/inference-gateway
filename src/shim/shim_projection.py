@@ -101,11 +101,12 @@ def encode_event(event, value):
 
 class SSEProjection:
     def __init__(self, endpoint, *, deepseek=False, include_usage=False, max_bytes=64 * 1024 * 1024,
-                 on_response=None, require_measured_usage=True, response_metadata=None):
+                 on_response=None, require_measured_usage=True, response_metadata=None, cache_writes=None):
         self.endpoint, self.deepseek, self.include_usage = endpoint, deepseek, include_usage
         self.max_bytes, self.on_response = max_bytes, on_response
         self.require_measured_usage = require_measured_usage
         self.response_metadata = response_metadata or {}
+        self.cache_writes = cache_writes
         self.pending = bytearray()
         self.held = []
         self.held_bytes = 0
@@ -146,7 +147,11 @@ class SSEProjection:
         if not data:
             return b""
         text = "\n".join(data)
-        return self.event(event, text if text == "[DONE]" else json.loads(text))
+        value = text if text == "[DONE]" else json.loads(text)
+        if self.endpoint == 'chat/completions':
+            from .shim_cache_usage import project_chat_cache_writes
+            project_chat_cache_writes(value, self.cache_writes)
+        return self.event(event, value)
 
     def event(self, event, value):
         if self.terminal:

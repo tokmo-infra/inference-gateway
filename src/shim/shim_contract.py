@@ -19,6 +19,7 @@ from .shim_binding import BackendBinding, BindingConfig, TrustedRequestContext, 
 from .shim_history import LocalResponseHistory
 from .response_history import HistoryError, HistoryEvents, HistoryTurn, is_shim_id, missing, unavailable
 from .shim_media_adapter import ShimMediaError
+from .shim_cache_usage import cache_writes_from_headers, project_chat_cache_writes
 from .shim_projection import BackendProtocolError, NativeSSEGuard, SSEProjection, project_response
 from .shim_protocol import ProtocolError
 from .shim_session import logical_session_key
@@ -233,6 +234,8 @@ class ContractGateway:
                                 pass
                         return web.json_response(value, status=status, headers={k: v for k, v in headers.items()
                             if k.lower() != "content-type"})
+                    cache_writes = (cache_writes_from_headers(up.headers)
+                        if model.lower() == 'kimi-k3.1-pro' and endpoint == 'chat/completions' else None)
                     is_sse = up.headers.get("Content-Type", "").lower().startswith("text/event-stream")
                     deepseek = model.lower() in ("deepseek-v4.1-flash-1017", "deepseek-v4.1-flash", "deepseek-4.1-flash")
                     if not is_sse:
@@ -244,6 +247,7 @@ class ContractGateway:
                         value = json.loads(data)
                         if dynamo:
                             value = project_response(value, endpoint, deepseek)
+                        project_chat_cache_writes(value, cache_writes)
                         if restore is not None:
                             value = restore.restore_response(value)
                         if endpoint == "responses" and policy.responses_history == "shim":
@@ -259,7 +263,7 @@ class ContractGateway:
                     shim_history = endpoint == "responses" and policy.responses_history == "shim"
                     if dynamo or shim_history:
                         capture = HistoryEvents(history_turn) if history_turn is not None else None
-                        projector = SSEProjection(endpoint, deepseek=deepseek,
+                        projector = SSEProjection(endpoint, deepseek=deepseek, cache_writes=cache_writes,
                             include_usage=(body.get("stream_options") or {}).get("include_usage") is True,
                             on_response=complete if shim_history and capture is None else None,
                             require_measured_usage=dynamo,
@@ -286,7 +290,7 @@ class ContractGateway:
                     else:
                         # Preserve Router's native field/usage policy, while
                         # checking that an HTTP EOF is a protocol completion.
-                        guard = NativeSSEGuard(endpoint)
+                        guard = NativeSSEGuard(endpoint, cache_writes=cache_writes)
                         async for chunk in stream_chunks(up.content):
                             if restore is not None:
                                 chunk = restore.feed_sse(chunk)

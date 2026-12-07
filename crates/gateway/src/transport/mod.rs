@@ -1698,6 +1698,9 @@ async fn process_inner(
         } else if kimi_router_chat {
             crate::protocol::stream::kimi_chat_cache(&mut value);
         }
+        if api == Api::Responses {
+            crate::protocol::stream::responses_usage(&mut value);
+        }
         if let Some(adapter) = restore {
             adapter.restore_response(&mut value)?;
         }

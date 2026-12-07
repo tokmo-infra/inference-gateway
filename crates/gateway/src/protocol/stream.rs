@@ -168,6 +168,36 @@ pub fn fix_created(value: &mut Value) {
     }
 }
 
+/// Empty per-turn vectors carry no measured token counts. Omit the placeholders
+/// while preserving populated backend statistics and user-owned JSON.
+pub fn responses_usage(value: &mut Value) {
+    let Some(usage) = value.get_mut("usage").and_then(Value::as_object_mut) else {
+        return;
+    };
+    for (detail, fields) in [
+        (
+            "input_tokens_details",
+            ["input_tokens_per_turn", "cached_tokens_per_turn"],
+        ),
+        (
+            "output_tokens_details",
+            ["output_tokens_per_turn", "tool_output_tokens_per_turn"],
+        ),
+    ] {
+        if let Some(details) = usage.get_mut(detail).and_then(Value::as_object_mut) {
+            for field in fields {
+                if details
+                    .get(field)
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty)
+                {
+                    details.remove(field);
+                }
+            }
+        }
+    }
+}
+
 pub fn project_response(value: &mut Value, api: Api, deepseek: bool) -> Result<()> {
     if !value.is_object() || value.get("error").is_some_and(truthy) {
         return fail("invalid backend response");
@@ -181,7 +211,10 @@ pub fn project_response(value: &mut Value, api: Api, deepseek: bool) -> Result<(
                 }
             }
         }
-        Api::Responses => fix_created(value),
+        Api::Responses => {
+            responses_usage(value);
+            fix_created(value);
+        }
         Api::Messages if deepseek => stop_fields(value)?,
         _ => (),
     }
@@ -331,7 +364,7 @@ impl Projector {
         let has_data = !data.is_empty();
         let mut result = if has_data {
             let text = data.join("\n");
-            let value = if text == "[DONE]" {
+            let mut value = if text == "[DONE]" {
                 json!(text)
             } else {
                 serde_json::from_str(&text).map_err(|_| ProtocolFailure("invalid event JSON"))?
@@ -357,6 +390,11 @@ impl Projector {
                 self.has_content = true;
             }
             self.accounting.observe(&value, self.api);
+            if self.api == Api::Responses {
+                if let Some(response) = value.get_mut("response") {
+                    responses_usage(response);
+                }
+            }
             if self.native {
                 self.native_event(event, value)?
             } else {

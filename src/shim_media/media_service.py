@@ -89,7 +89,9 @@ class Job:
     lookup_key: str = ''
     decode_bytes: int = 0
     expiry: asyncio.TimerHandle | None = None
+    cache_created: int | None = None
     cache_expires: int = 0
+    cache_served: bool = False
     retired: bool = False
 
 
@@ -243,6 +245,7 @@ class Service:
         if len(self.cache_saves) >= CACHE_SAVES:
             self.image_cache.counters['disk_cache_skipped'] += 1
             return
+        job.cache_created = created
         job.readers += 1  # Pin the spool result until its disk entry is published.
 
         async def save():
@@ -275,7 +278,7 @@ class Service:
         # The source file is gone; charge the temporary link at its exact size.
         self.reserved += lease.size - reservation
         job = Job(key, mime, path, 0, lease.size, time.monotonic(), profile, scope,
-                  changed=True, queued=False, cache_expires=lease.expires)
+                  changed=True, queued=False, cache_created=lease.created, cache_expires=lease.expires)
         self.jobs[key] = job
         self.index(job, lookup_key)
         self.finish(job, 200, lease.mime)
@@ -610,7 +613,7 @@ class Service:
             return error('media_job_not_found', 404)
         self.counters['lookup_hit'] += 1
         self.counters['reused'] += 1
-        return await self.serve(request, job)
+        return await self.serve(request, job, reuse=True)
 
     async def send_cached(self, request, key, lease):
         try:
@@ -633,7 +636,7 @@ class Service:
                 except OSError:
                     # Headers were already sent. Do not return a partial image
                     # as valid; a subsequent lookup falls back to POST.
-                    self.image_cache.invalidate(key, lease.expires)
+                    self.image_cache.invalidate(key, lease.created)
                     if request.transport:
                         request.transport.close()
                     return resp
@@ -654,7 +657,7 @@ class Service:
             return error('media_job_not_found', 404)
         return await self.serve(request, job)
 
-    async def serve(self, request, job):
+    async def serve(self, request, job, *, reuse=False):
         job.readers += 1
         try:
             if not job.finished and request.query.get('wait') == '1':
@@ -664,9 +667,14 @@ class Service:
                                     if job.profile == 'deepseek' else self.wait + self.timeout + .3)
                     async with timeout(wait_seconds):
                         await job.done.wait()
-            if self.image_cache and job.lookup_key and job.finished and job.status == 200 and job.changed:
-                self.image_cache.touch(job.lookup_key)
-            return await self.send_result(request, job)
+            response = await self.send_result(request, job)
+            if response.status == 200 and self.image_cache and job.cache_created is not None:
+                if reuse or job.cache_served:
+                    expires = self.image_cache.touch(job.lookup_key, job.cache_created, job.cache_expires)
+                    if expires is not None:
+                        job.cache_expires = expires
+                job.cache_served = True
+            return response
         finally:
             self.end_read(job)
 

@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 
 from aiohttp import ClientSession, ClientTimeout, UnixConnector
 from PIL import Image
@@ -136,7 +137,7 @@ def test_bad_cache_directory_keeps_image_worker_available():
         asyncio.run(run(Path(tmp)))
 
 
-def test_restored_job_cannot_outlive_disk_expiry():
+def test_restored_job_renews_disk_expiry():
     async def run(root):
         large = png((4096, 4096))
         key = wire_key(large)
@@ -144,23 +145,84 @@ def test_restored_job_cannot_outlive_disk_expiry():
         async with worker(root) as session:
             assert (await submit(session, large))[0] == 200
         dbpath = root/'spool'/'image-cache'/'index-v1.sqlite3'
-        expires = time.time_ns() + 3_000_000_000
+        original_expiry = time.time_ns() + 3_000_000_000
         with sqlite3.connect(dbpath) as db:
-            assert db.execute('UPDATE entries SET expires=? WHERE key=?', (expires, key)).rowcount == 1
+            assert db.execute('UPDATE entries SET expires=? WHERE key=?', (original_expiry, key)).rowcount == 1
         async with worker(root) as session:
             jid = await post_job(session, large)
             assert (await health(session))['disk_cache_hits'] == 1
+            await asyncio.sleep(max(0, (original_expiry-time.time_ns()) / 1e9) + .02)
+            after_old_deadline = time.time_ns()
+            for renewed in (uri, PREFIX+'/v1/jobs/'+jid):
+                async with session.get(renewed, headers=headers()) as reply:
+                    assert reply.status == 200
+                    await reply.read()
+            assert (await health(session))['converted'] == 0
+        with sqlite3.connect(dbpath) as db:
+            used, expires = db.execute('SELECT used, expires FROM entries WHERE key=?', (key,)).fetchone()
+            assert used >= after_old_deadline
+            assert expires - used == DEFAULT_TTL * 10**9
+        async with worker(root) as session:
             async with session.get(uri, headers=headers()) as reply:
                 assert reply.status == 200
                 await reply.read()
-            await asyncio.sleep(max(0, (expires-time.time_ns()) / 1e9) + .02)
-            for expired in (uri, PREFIX+'/v1/jobs/'+jid):
-                async with session.get(expired, headers=headers()) as reply:
-                    assert reply.status == 404
-            assert (await submit(session, large))[0] == 200
-            assert (await health(session))['converted'] == 1
+            assert (await health(session))['converted'] == 0
     with tempfile.TemporaryDirectory(dir='/tmp', prefix='media-disk-') as tmp:
         asyncio.run(run(Path(tmp)))
+
+
+def test_renewal_is_batched_and_no_hit_resurrects_expired_entry(tmp_path, monkeypatch):
+    ns = 10**9
+    clock = SimpleNamespace(time_ns=lambda: clock.now, now=100*ns)
+    monkeypatch.setattr(image_cache, 'time', clock)
+
+    async def run():
+        root = tmp_path/'cache'
+        source = tmp_path/'result'
+        source.write_bytes(b'data')
+        key = '1'*64
+
+        async def get(cache, scope=SCOPE):
+            return await cache.get(key, scope, PROFILE, 'image/png')
+
+        cache = ImageCache(root, 1<<20, 10, free_floor=0)
+        await cache.start()
+        try:
+            await cache.save(source, key, SCOPE, PROFILE, 'image/png', 'image/jpeg', clock.now)
+            clock.now = 109*ns   # Still live at original expiry 110 s.
+            flush = cache._flush_touches
+            def hit_while_sweeping():
+                flush()
+                assert cache.touch(key, 100*ns, 110*ns) == 119*ns
+                clock.now = 110*ns
+            with monkeypatch.context() as patch:
+                patch.setattr(cache, '_flush_touches', hit_while_sweeping)
+                await cache.maintain()
+            assert cache.entries == 1
+            clock.now = 112*ns   # Original deadline has passed; first renewal remains in memory.
+            hit = await get(cache)
+            assert hit.expires == 122*ns
+            hit.close()
+            clock.now = 115*ns
+            assert await get(cache, 'b'*64) is None
+        finally:
+            await cache.close()
+        with sqlite3.connect(root/'index-v1.sqlite3') as db:
+            assert db.execute('SELECT used, expires FROM entries').fetchone() == (112*ns, 122*ns)
+        cache = ImageCache(root, 1<<20, 10, free_floor=0)
+        await cache.start()
+        try:
+            clock.now = 121*ns
+            hit = await get(cache)
+            assert hit.expires == 131*ns
+            hit.close()
+            clock.now = 131*ns
+            assert await get(cache) is None
+            await cache.maintain()
+            assert cache.entries == 0
+        finally:
+            await cache.close()
+    asyncio.run(run())
 
 
 def test_valid_duplicate_skips_eviction_and_expired_entries_are_drained_first(tmp_path):

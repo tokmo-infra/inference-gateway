@@ -78,6 +78,8 @@ fn unique_labels<'de, D: serde::Deserializer<'de>, V: Deserialize<'de>>(
 pub(super) enum HistoryChannel {
     Local(String),
     Shared(String),
+    PythonCredential(String),
+    PythonPeer(String),
 }
 
 struct HistoryGrant {
@@ -111,6 +113,7 @@ struct Policy {
     listeners: Option<Vec<Listener>>,
     allow_keyless_src: bool,
     plain_source_compat: bool,
+    wg_python_history_compat: bool,
     legacy_binding_cache: bool,
     #[serde(deserialize_with = "unique_labels")]
     wg_history_channels: BTreeMap<String, Vec<String>>,
@@ -132,6 +135,7 @@ impl Default for Policy {
             listeners: None,
             allow_keyless_src: false,
             plain_source_compat: false,
+            wg_python_history_compat: false,
             legacy_binding_cache: false,
             wg_history_channels: BTreeMap::new(),
             paths: None,
@@ -161,7 +165,8 @@ impl Policy {
     }
     fn valid_auth(&self) -> bool {
         if !self.plain_source_compat {
-            return self.wg_history_channels.is_empty()
+            return !self.wg_python_history_compat
+                && self.wg_history_channels.is_empty()
                 && (!self.legacy_binding_cache || self.listeners().contains(&Listener::Tls))
                 && (self.allow_keyless_src
                     || self.key_sha256.as_ref().is_some_and(|v| !v.is_empty()));
@@ -172,7 +177,13 @@ impl Policy {
             return false;
         };
         let ip = source.addr();
-        !self.allow_keyless_src
+        (!self.wg_python_history_compat
+            || (self.wg_history_channels.is_empty()
+                && self
+                    .paths
+                    .as_ref()
+                    .is_some_and(|p| p.iter().any(|v| v == "/v1/responses"))))
+            && !self.allow_keyless_src
             && self.key_sha256.is_none()
             && self.listeners.as_deref() == Some(&[Listener::Plain][..])
             && source.prefix_len() == if ip.is_ipv4() { 32 } else { 128 }
@@ -246,7 +257,9 @@ impl Registry {
         hashes: &[String],
         grant: HistoryGrant,
     ) -> Result<(), &'static str> {
-        let (HistoryChannel::Local(label) | HistoryChannel::Shared(label)) = &grant.identity;
+        let (HistoryChannel::Local(label) | HistoryChannel::Shared(label)) = &grant.identity else {
+            return Err("invalid enrolled history grant");
+        };
         if !valid_label(label) || hashes.is_empty() {
             return Err("invalid WG history channel");
         }
@@ -262,7 +275,13 @@ impl Registry {
         Ok(())
     }
     pub fn validate_wg_history(&self, enabled: bool) -> Result<(), &'static str> {
-        if !enabled && !self.history_keys.is_empty() {
+        if !enabled
+            && (!self.history_keys.is_empty()
+                || self
+                    .plain_sources
+                    .values()
+                    .any(|c| c.policy.wg_python_history_compat))
+        {
             return Err("WG history channels require the fresh local history domain");
         }
         Ok(())
@@ -397,6 +416,13 @@ impl Registry {
             {
                 return Err("shared WG history requires two distinct reviewed Responses sources");
             }
+            if grant
+                .sources
+                .iter()
+                .any(|ip| result.plain_sources[ip].policy.wg_python_history_compat)
+            {
+                return Err("overlapping WG history modes");
+            }
             result.add_history_grant(
                 &grant.bearer_sha256,
                 HistoryGrant {
@@ -523,6 +549,23 @@ impl Registry {
                 })
                 .filter(|grant| grant.sources.contains(&source))
                 .map(|grant| grant.identity.clone());
+            // Old Python partitions by full credential or actual peer, never forwarded IP.
+            let history_channel = if caller.policy.wg_python_history_compat {
+                Some(
+                    match one("authorization")?
+                        .filter(|v| !v.is_empty())
+                        .or(caller_key)
+                        .or(api_key)
+                    {
+                        Some(raw) => HistoryChannel::PythonCredential(hex::encode(Sha256::digest(
+                            raw.as_bytes(),
+                        ))),
+                        None => HistoryChannel::PythonPeer(source.to_string()),
+                    },
+                )
+            } else {
+                history_channel
+            };
             return Ok(VerifiedCaller {
                 history_channel,
                 caller: caller.clone(),

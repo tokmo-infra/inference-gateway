@@ -1279,6 +1279,14 @@ async fn process_inner(
                         }
                         let mut parts = vec![app.tenant.as_str()];
                         let purpose = match channel {
+                            ingress::HistoryChannel::PythonCredential(digest) => {
+                                parts.push(digest);
+                                "wg-python-credential-history/v1"
+                            }
+                            ingress::HistoryChannel::PythonPeer(peer) => {
+                                parts.push(peer);
+                                "wg-python-peer-history/v1"
+                            }
                             ingress::HistoryChannel::Local(label) => {
                                 // Preserve the original row-local partition byte for byte.
                                 parts.extend([caller.as_ref().unwrap().name(), label.as_str()]);

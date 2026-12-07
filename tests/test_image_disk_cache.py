@@ -6,6 +6,7 @@ import io
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -13,12 +14,13 @@ import time
 from types import SimpleNamespace
 
 from aiohttp import ClientSession, ClientTimeout, UnixConnector
+from imageio_ffmpeg import get_ffmpeg_exe
 from PIL import Image
 import pytest
 
 from shim_media import image_cache
-from shim_media.image_cache import ImageCache, DEFAULT_MAX_BYTES, DEFAULT_TTL
-from shim_media.media_formats import upload_digest
+from shim_media.image_cache import MediaCache, DEFAULT_MAX_BYTES, DEFAULT_TTL
+from shim_media.media_formats import KIMI_PROFILE, upload_digest
 
 SCOPE = 'a' * 64
 PROFILE = 'deepseek'
@@ -137,6 +139,84 @@ def test_bad_cache_directory_keeps_image_worker_available():
         asyncio.run(run(Path(tmp)))
 
 
+def test_video_cache_restart_native_and_converted_results():
+    async def run(root):
+        video = 'http://media/video'
+        output = root/'native.mp4'
+        subprocess.run([get_ffmpeg_exe(), '-v', 'error', '-f', 'lavfi', '-i', 'color=blue:s=64x64:r=8',
+                        '-t', '1', '-c:v', 'libx264', '-threads', '1', str(output)], check=True, timeout=15)
+        gif = io.BytesIO()
+        Image.new('RGB', (32, 32), 'blue').save(gif, 'GIF', save_all=True, duration=250,
+                                               append_images=[Image.new('RGB', (32, 32), 'red')])
+        fixtures = [(output.read_bytes(), 'video/mp4', False), (gif.getvalue(), 'image/gif', True)]
+        got = []
+        async with worker(root) as session:
+            for data, mime, changed in fixtures:
+                hdrs = headers(mime, **{'X-Media-Profile': KIMI_PROFILE})
+                async with session.post(video+'/v1/jobs', data=data, headers=hdrs) as reply:
+                    assert reply.status == 202, await reply.text()
+                    jid = (await reply.json())['id']
+                async with session.get(video+'/v1/jobs/'+jid+'?wait=1', headers=hdrs) as reply:
+                    body = await reply.read()
+                    assert reply.status == 200 and reply.headers['X-Media-Changed'] == str(int(changed)), body[:200]
+                    assert reply.content_type == 'video/mp4'
+                    assert changed == (body != data)
+                    got.append(body)
+            assert (await health(session))['disk_cache_max_bytes'] == DEFAULT_MAX_BYTES
+        async with worker(root) as session:
+            for (data, mime, changed), body in zip(fixtures, got):
+                digest = upload_digest('video', KIMI_PROFILE, SCOPE, mime)
+                digest.update(base64.b64encode(data))
+                lookup = '/v1/lookup/'+digest.hexdigest()
+                hdrs = headers(mime, **{'X-Media-Profile': KIMI_PROFILE})
+                async with session.get(PREFIX+lookup, headers=hdrs) as reply:
+                    assert reply.status == 404  # A shared quota does not share image/video identities.
+                async with session.get(video+lookup+'?skip_unchanged=1', headers=hdrs) as reply:
+                    assert reply.status == (200 if changed else 204)
+                    assert await reply.read() == (body if changed else b'')
+                    assert reply.headers.get('X-Media-Type', reply.content_type) == 'video/mp4'
+                async with session.get(video+lookup, headers=hdrs) as reply:
+                    assert reply.status == 200 and await reply.read() == body
+            async with session.get(video+'/health') as reply:
+                info = await reply.json()
+                assert info['accepted'] == info['upload_bytes'] == info['converted'] == 0
+                assert info['disk_cache_entries'] == 2 and info['disk_cache_hits'] == 4
+        with sqlite3.connect(root/'spool'/'image-cache'/'index-v1.sqlite3') as db:
+            assert db.execute('SELECT DISTINCT kind, expires-used FROM entries').fetchall() == [('video', DEFAULT_TTL*10**9)]
+    with tempfile.TemporaryDirectory(dir='/tmp', prefix='media-video-') as tmp:
+        asyncio.run(run(Path(tmp)))
+
+
+def test_video_cache_sync_does_not_block_image_lookup(tmp_path, monkeypatch):
+    async def run():
+        cache = MediaCache(tmp_path/'cache', 1<<20, DEFAULT_TTL, free_floor=0)
+        await cache.start()
+        source = tmp_path/'media'
+        source.write_bytes(b'output')
+        entered, release = threading.Event(), threading.Event()
+        sync = cache._sync_source
+        pending = None
+        try:
+            await cache.save(source, '0'*64, SCOPE, PROFILE, 'image/png', 'image/jpeg', time.time_ns())
+            def slow_sync(path):
+                entered.set()
+                assert release.wait(3)
+                sync(path)
+            monkeypatch.setattr(cache, '_sync_source', slow_sync)
+            pending = asyncio.create_task(cache.save(source, '1'*64, SCOPE, KIMI_PROFILE, 'video/mp4', 'video/mp4',
+                                                     time.time_ns(), kind='video', changed=False))
+            assert await asyncio.to_thread(entered.wait, 2)
+            hit = await cache.get('0'*64, SCOPE, PROFILE, 'image/png')
+            assert hit is not None
+            hit.close()
+        finally:
+            release.set()
+            if pending:
+                await pending
+            await cache.close()
+    asyncio.run(run())
+
+
 def test_restored_job_renews_disk_expiry():
     async def run(root):
         large = png((4096, 4096))
@@ -185,7 +265,7 @@ def test_renewal_is_batched_and_no_hit_resurrects_expired_entry(tmp_path, monkey
         async def get(cache, scope=SCOPE):
             return await cache.get(key, scope, PROFILE, 'image/png')
 
-        cache = ImageCache(root, 1<<20, 10, free_floor=0)
+        cache = MediaCache(root, 1<<20, 10, free_floor=0)
         await cache.start()
         try:
             await cache.save(source, key, SCOPE, PROFILE, 'image/png', 'image/jpeg', clock.now)
@@ -209,7 +289,7 @@ def test_renewal_is_batched_and_no_hit_resurrects_expired_entry(tmp_path, monkey
             await cache.close()
         with sqlite3.connect(root/'index-v1.sqlite3') as db:
             assert db.execute('SELECT used, expires FROM entries').fetchone() == (112*ns, 122*ns)
-        cache = ImageCache(root, 1<<20, 10, free_floor=0)
+        cache = MediaCache(root, 1<<20, 10, free_floor=0)
         await cache.start()
         try:
             clock.now = 121*ns
@@ -230,7 +310,7 @@ def test_valid_duplicate_skips_eviction_and_expired_entries_are_drained_first(tm
         unit = 8192
         source = tmp_path/'out'
         source.write_bytes(b'x'*4096)
-        cache = ImageCache(tmp_path/'cache', 100*unit, DEFAULT_TTL, free_floor=0)
+        cache = MediaCache(tmp_path/'cache', 100*unit, DEFAULT_TTL, free_floor=0)
         await cache.start()
         try:
             # Victims must span more than a batch of 64. Use a larger source
@@ -266,7 +346,7 @@ def test_retired_policy_and_read_error_are_misses(tmp_path, monkeypatch):
         source.write_bytes(b'image')
         root = tmp_path/'cache'
         key = '0'*64
-        cache = ImageCache(root, 1<<20, DEFAULT_TTL, free_floor=0)
+        cache = MediaCache(root, 1<<20, DEFAULT_TTL, free_floor=0)
         async def save():
             await cache.save(source, key, SCOPE, PROFILE, 'image/png', 'image/jpeg', time.time_ns())
         async def get():
@@ -304,7 +384,7 @@ def test_lru_frees_ten_percent_by_bytes_and_expired_pins_are_protected(tmp_path)
         a.write_bytes(b'a'*8192)
         b.write_bytes(b'b'*4096)
         root = tmp_path/'cache'
-        cache = ImageCache(root, 120*1024, DEFAULT_TTL, free_floor=0)
+        cache = MediaCache(root, 120*1024, DEFAULT_TTL, free_floor=0)
         await cache.start()
         async def save(n, source):
             await cache.save(source,key(n),SCOPE,PROFILE,'image/png','image/jpeg',time.time_ns())
@@ -343,7 +423,7 @@ def test_lru_frees_ten_percent_by_bytes_and_expired_pins_are_protected(tmp_path)
 
 def test_timed_out_lookup_releases_disk_reader(tmp_path, monkeypatch):
     async def run():
-        cache = ImageCache(tmp_path/'cache', 1<<20, DEFAULT_TTL, free_floor=0)
+        cache = MediaCache(tmp_path/'cache', 1<<20, DEFAULT_TTL, free_floor=0)
         await cache.start()
         gate = threading.Event()
         try:

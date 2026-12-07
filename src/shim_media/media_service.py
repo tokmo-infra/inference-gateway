@@ -29,7 +29,7 @@ from .media_formats import (ANIM_TYPES, IMAGE_PROFILES, IMAGE_TYPES, VIDEO_INPUT
                            KIMI_INPUT, KIMI_VIDEO_INPUT, KIMI_PROCESS_SECONDS, DEEPSEEK_INPUT, DEEPSEEK_PIXELS,
                            DEEPSEEK_PROCESS_SECONDS, DEEPSEEK_QUEUE_SECONDS, DEEPSEEK_DECODE_MEMORY)
 from .video_preprocess import PROFILE as GLM_FRAMES, MAX_INPUT_BYTES as GLM_FRAME_INPUT
-from .image_cache import ImageCache, DEFAULT_MAX_BYTES, DEFAULT_TTL, READ_CHUNK
+from .image_cache import MediaCache, DEFAULT_MAX_BYTES, DEFAULT_TTL, READ_CHUNK
 
 MIB = 1 << 20
 # Resident per-instance limits. Spool reservations include outputs/animation scratch.
@@ -96,7 +96,7 @@ class Job:
 
 
 class Service:
-    def __init__(self, cfg, spool, image_cache=None):
+    def __init__(self, cfg, spool, media_cache=None):
         self.args = cfg
         self.spool = spool
         _, _, self.wait, self.timeout, self.max_input, self.reservation, self.max_spool = DEFAULT[cfg.kind]
@@ -112,9 +112,8 @@ class Service:
                          'ok':0,'converted':0,'bad':0,'timeout':0,'busy':0,
                          'busy_admission':0,'busy_spool':0,'busy_jobs':0,'busy_queue_timeout':0}
         self.workers = []
-        self.image_cache = image_cache if cfg.kind == 'image' else None
+        self.media_cache = media_cache
         self.cache_saves = set()
-        self.cache_maintenance = None
 
     def busy(self, reason, status):
         self.counters['busy'] += 1
@@ -183,16 +182,6 @@ class Service:
                 break
 
     async def start(self, app):
-        if self.image_cache:
-            try:
-                await self.image_cache.start(self.spool)
-            except (OSError, RuntimeError, sqlite3.Error):
-                log.warning('Persistent image cache unavailable; using the transient spool', exc_info=True)
-                with suppress(Exception):
-                    await self.image_cache.close()
-                self.image_cache = None
-            else:
-                self.cache_maintenance = asyncio.create_task(self.maintain_cache())
         self.workers = [asyncio.create_task(self.worker()) for _ in range(self.args.workers)]
         self.workers.append(asyncio.create_task(self.sweeper()))
 
@@ -200,16 +189,8 @@ class Service:
         for work in self.workers:
             work.cancel()
         await asyncio.gather(*self.workers, return_exceptions=True)
-        if self.cache_maintenance:
-            self.cache_maintenance.cancel()
-            await asyncio.gather(self.cache_maintenance, return_exceptions=True)
         if self.cache_saves:
             await asyncio.gather(*self.cache_saves, return_exceptions=True)
-        if self.image_cache:
-            try:
-                await self.image_cache.close()
-            except (OSError, sqlite3.Error):
-                log.warning('Could not close image cache cleanly', exc_info=True)
         for job in list(self.queue):
             self.queue.popleft()
             job.queued = False
@@ -232,26 +213,22 @@ class Service:
             self.retry_cleanup()
             self.reap()
 
-    async def maintain_cache(self):
-        while True:
-            await self.image_cache.maintain()
-            await asyncio.sleep(1)
-
-    def persist_image(self, job):
-        if not self.image_cache or not job.changed or not job.lookup_key:
+    def persist_media(self, job):
+        if not self.media_cache or not job.lookup_key or (self.args.kind == 'image' and not job.changed):
             return
         created = time.time_ns()
-        job.cache_expires = created + self.image_cache.ttl_ns
+        job.cache_expires = created + self.media_cache.ttl_ns
         if len(self.cache_saves) >= CACHE_SAVES:
-            self.image_cache.counters['disk_cache_skipped'] += 1
+            self.media_cache.counters['disk_cache_skipped'] += 1
             return
         job.cache_created = created
         job.readers += 1  # Pin the spool result until its disk entry is published.
 
         async def save():
             try:
-                await self.image_cache.save(job.path/'out', job.lookup_key, job.scope,
-                                            job.profile, job.mime, job.value, created)
+                await self.media_cache.save(job.path/'out', job.lookup_key, job.scope,
+                                            job.profile, job.mime, job.value, created,
+                                            kind=self.args.kind, changed=job.changed)
             finally:
                 self.end_read(job)
 
@@ -259,7 +236,7 @@ class Service:
         self.cache_saves.add(task)
         task.add_done_callback(self.cache_saves.discard)
 
-    def restore_image(self, lease, key, lookup_key, scope, profile, mime, path, reservation):
+    def restore_cached_job(self, lease, key, lookup_key, scope, profile, mime, path, reservation):
         # The codec and another upload may have published this key while the
         # lookup was off the event loop. Only create a job when still vacant.
         if lease.expires <= time.time_ns() or self.find_job(key) is not None:
@@ -278,7 +255,7 @@ class Service:
         # The source file is gone; charge the temporary link at its exact size.
         self.reserved += lease.size - reservation
         job = Job(key, mime, path, 0, lease.size, time.monotonic(), profile, scope,
-                  changed=True, queued=False, cache_created=lease.created, cache_expires=lease.expires)
+                  changed=lease.changed, queued=False, cache_created=lease.created, cache_expires=lease.expires)
         self.jobs[key] = job
         self.index(job, lookup_key)
         self.finish(job, 200, lease.mime)
@@ -320,7 +297,7 @@ class Service:
             status, value = 503, 'media_spool_unavailable'
         self.finish(job, status, value)
         if status == 200:
-            self.persist_image(job)
+            self.persist_media(job)
 
     def queue_timeout(self, job):
         kimi = job.profile == KIMI_PROFILE
@@ -465,9 +442,9 @@ class Service:
         path = None
         owned = False
         digest = job_digest(self.args.kind, profile, scope, mime)
-        # Old adapters skip the lookup for small encoded images. Compute the
+        # Old adapters skip the lookup for small inline media. Compute the
         # same wire key after upload so these can reuse persistent conversions.
-        cache_candidate = self.image_cache is not None and not (kimi_image and mime in NATIVE_IMAGES)
+        cache_candidate = self.media_cache is not None and not (kimi_image and mime in NATIVE_IMAGES)
         wire_digest = upload_digest(self.args.kind, profile, scope, mime) if expected or cache_candidate else None
         carry = b''
         try:
@@ -506,10 +483,10 @@ class Service:
                 self.counters['reused'] += 1
                 return web.json_response({'id': key}, status=202)
             if cache_candidate:
-                lease = await self.image_cache.get(lookup_key, scope, profile, mime)
+                lease = await self.media_cache.get(lookup_key, scope, profile, mime, kind=self.args.kind)
                 if lease:
                     try:
-                        if self.restore_image(lease, key, lookup_key, scope, profile, mime, path, reservation):
+                        if self.restore_cached_job(lease, key, lookup_key, scope, profile, mime, path, reservation):
                             owned = True
                             self.counters['reused'] += 1
                             return web.json_response({'id': key}, status=202)
@@ -603,8 +580,10 @@ class Service:
         if (job is None or job.status in (429,502,503,504)
                 or self.expired(job, time.monotonic())
                 or not hmac.compare_digest(job.scope, scope) or job.profile != profile or job.mime != mime):
-            if self.image_cache:
-                lease = await self.image_cache.get(key, scope, profile, mime)
+            # Reference video is gated by the listener, even if an earlier
+            # process stored a result under the same policy and cache root.
+            if self.media_cache and (profile != GLM_FRAMES or getattr(self.args, 'reference_video', False)):
+                lease = await self.media_cache.get(key, scope, profile, mime, kind=self.args.kind)
                 if lease:
                     self.counters['lookup_hit'] += 1
                     self.counters['reused'] += 1
@@ -617,7 +596,9 @@ class Service:
 
     async def send_cached(self, request, key, lease):
         try:
-            resp = web.StreamResponse(headers={'Content-Type': lease.mime, 'X-Media-Changed': '1',
+            if not lease.changed and request.query.get('skip_unchanged') == '1':
+                return web.Response(status=204, headers={'X-Media-Type': lease.mime})
+            resp = web.StreamResponse(headers={'Content-Type': lease.mime, 'X-Media-Changed': '1' if lease.changed else '0',
                                                'Content-Length': str(lease.size)})
             await resp.prepare(request)
             data = lease.first
@@ -636,7 +617,7 @@ class Service:
                 except OSError:
                     # Headers were already sent. Do not return a partial image
                     # as valid; a subsequent lookup falls back to POST.
-                    self.image_cache.invalidate(key, lease.created)
+                    self.media_cache.invalidate(key, lease.created)
                     if request.transport:
                         request.transport.close()
                     return resp
@@ -668,9 +649,9 @@ class Service:
                     async with timeout(wait_seconds):
                         await job.done.wait()
             response = await self.send_result(request, job)
-            if response.status == 200 and self.image_cache and job.cache_created is not None:
+            if response.status in (200, 204) and self.media_cache and job.cache_created is not None:
                 if reuse or job.cache_served:
-                    expires = self.image_cache.touch(job.lookup_key, job.cache_created, job.cache_expires)
+                    expires = self.media_cache.touch(job.lookup_key, job.cache_created, job.cache_expires)
                     if expires is not None:
                         job.cache_expires = expires
                 job.cache_served = True
@@ -703,7 +684,46 @@ class Service:
             'max_running':self.max_running,'max_queued':self.max_queued,'reserved_bytes':self.reserved,
             'decode_reserved_bytes':self.decode_bytes,'max_decode_reserved_bytes':self.max_decode_bytes,
             'decode_budget_bytes':DEEPSEEK_DECODE_MEMORY,
-            **self.counters, **(self.image_cache.health() if self.image_cache else {})})
+            **self.counters, **(self.media_cache.health() if self.media_cache else {})})
+
+
+def manage_media_cache(app, cache, services):
+    maintenance = None
+
+    async def maintain():
+        while True:
+            await cache.maintain()
+            await asyncio.sleep(1)
+
+    async def start(_):
+        nonlocal maintenance
+        try:
+            # Validate image and video spool filesystems before enabling cache.
+            if any(svc.spool.stat().st_dev != services[0].spool.stat().st_dev for svc in services):
+                raise OSError('media spools must share a filesystem for the persistent cache')
+            await cache.start(services[0].spool)
+        except (OSError, RuntimeError, sqlite3.Error):
+            log.warning('Persistent media cache unavailable; using the transient spool', exc_info=True)
+            with suppress(Exception):
+                await cache.close()
+        else:
+            for svc in services:
+                svc.media_cache = cache
+            maintenance = asyncio.create_task(maintain())
+
+    async def stop(_):
+        if maintenance is None:
+            return
+        maintenance.cancel()
+        await asyncio.gather(maintenance, return_exceptions=True)
+        try:
+            await cache.close()
+        except (OSError, sqlite3.Error):
+            log.warning('Could not close media cache cleanly', exc_info=True)
+
+    # Start before the services, close after both services have joined saves.
+    app.on_startup.insert(0, start)
+    app.on_cleanup.append(stop)
 
 
 def main():
@@ -735,6 +755,7 @@ def main():
             raise RuntimeError('socket path already exists; remove a stale socket after confirming no listener')
         os.umask(0o007)
         app = web.Application(client_max_size=VIDEO_INPUT, handler_args={'auto_decompress':False})
+        services = []
         for kind,(max_workers,max_queue,*_) in DEFAULT.items():
             workers,queue=getattr(a,kind+'_workers'),getattr(a,kind+'_queue')
             if not 1<=workers<=max_workers or not 1<=queue<=max_queue:
@@ -743,16 +764,17 @@ def main():
             spool.mkdir(mode=0o700,exist_ok=True)
             for old in spool.glob('job-*'):
                 if old.is_dir() and not old.is_symlink():shutil.rmtree(old)
-            cache = (ImageCache(cache_root, a.image_cache_max_bytes,
-                                a.image_cache_ttl_seconds) if kind == 'image' and a.image_cache_max_bytes else None)
             svc=Service(argparse.Namespace(kind=kind,workers=workers,queue=queue,
-                                           reference_video=a.reference_video),spool,cache)
+                                           reference_video=a.reference_video),spool)
+            services.append(svc)
             app.on_startup.append(svc.start)
             app.on_cleanup.append(svc.stop)
             prefix='/'+kind
             app.add_routes([web.post(prefix+'/v1/jobs',svc.submit),
                 web.get(prefix+'/v1/jobs/{key:[a-f0-9]{64}}',svc.result),
                 web.get(prefix+'/v1/lookup/{key:[a-f0-9]{64}}',svc.lookup),web.get(prefix+'/health',svc.health)])
+        if a.image_cache_max_bytes:
+            manage_media_cache(app, MediaCache(cache_root, a.image_cache_max_bytes, a.image_cache_ttl_seconds), services)
         try:
             web.run_app(app, path=str(a.socket), access_log=None, handler_cancellation=True, print=None)
         finally:

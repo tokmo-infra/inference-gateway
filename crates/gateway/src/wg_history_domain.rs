@@ -1,5 +1,4 @@
 //! Opt-in fresh history generation. Never initialize a marker in any existing directory.
-use crate::{Error, env};
 use fs2::FileExt;
 use std::{
     fs::{self, File, OpenOptions},
@@ -7,6 +6,11 @@ use std::{
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::PathBuf,
 };
+
+type Error = Box<dyn std::error::Error + Send + Sync>;
+fn env(name: &str, default: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| default.into())
+}
 
 pub struct Domain {
     dir: PathBuf,
@@ -31,12 +35,18 @@ impl Domain {
             || std::env::var_os("SHIM_HISTORY_PEER_URL").is_some()
             || !dir.is_absolute()
             || !owner.starts_with("wgnew")
-            || !tokmo_gateway::history::valid_node(&owner)
+            || !crate::history::valid_node(&owner)
         {
             return Err("WG history requires unified strict-local history, an absolute new directory, wgnew owner, and no peer".into());
         }
         let d = Self { dir, owner };
-        d.check()?;
+        if let Some(socket) = std::env::var_os("SHIM_HISTORY_AUTHORITY_SOCKET") {
+            if !PathBuf::from(socket).is_absolute() {
+                return Err("history authority socket must be absolute".into());
+            }
+        } else {
+            d.check()?;
+        }
         Ok(Some(d))
     }
     // Preflight is read-only; a pre-existing Python/other store is never opened by SQLite.
@@ -95,6 +105,27 @@ impl Domain {
             }
             Err(e) => return Err(e.into()),
         };
+        self.lock_marker(fresh)
+    }
+    /// Transfer an already initialized WG generation without creating a marker.
+    pub fn lock_existing(dir: PathBuf, owner: String) -> Result<File, Error> {
+        let domain = Self::configured(dir, owner)?;
+        domain.check()?;
+        domain.lock_marker(false)
+    }
+    pub(crate) fn lock_new(dir: PathBuf, owner: String) -> Result<File, Error> {
+        let domain = Self::configured(dir, owner)?;
+        fs::DirBuilder::new().mode(0o700).create(&domain.dir)?;
+        domain.lock_marker(true)
+    }
+    fn configured(dir: PathBuf, owner: String) -> Result<Self, Error> {
+        if !dir.is_absolute() || !owner.starts_with("wgnew") || !crate::history::valid_node(&owner)
+        {
+            return Err("invalid WG history authority".into());
+        }
+        Ok(Self { dir, owner })
+    }
+    fn lock_marker(&self, fresh: bool) -> Result<File, Error> {
         let marker = self.marker(fresh)?;
         FileExt::try_lock_exclusive(&marker).map_err(|_| "WG history writer already active")?;
         Ok(marker)

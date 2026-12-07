@@ -1,0 +1,22 @@
+[Unit]
+Description=One-time creation of a new Responses history generation (%i)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=shim
+Group=shim
+UMask=0077
+EnvironmentFile=/etc/shim/history-authority/%i.env
+Environment=SHIM_HISTORY_AUTHORITY_SOCKET=/run/shim-history-init-%i/history.sock
+Environment=SHIM_HISTORY_DIR=/var/lib/shim-history-%i/history
+ExecStart=/opt/shim-history-authority/bin/tokmo-history-authority init
+RuntimeDirectory=shim-history-init-%i
+RuntimeDirectoryMode=0700
+StateDirectory=shim-history-%i
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX

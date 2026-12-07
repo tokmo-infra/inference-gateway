@@ -2,10 +2,10 @@
 use crate::error::ApiError;
 use fs2::FileExt;
 use hmac::{Hmac, Mac};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Value, json};
 use sha2::Sha256;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::{
     fs::{File, OpenOptions},
     path::{Path, PathBuf},
@@ -14,6 +14,7 @@ use std::{
 };
 use tokio::sync::Semaphore;
 pub mod events;
+pub mod unix;
 pub const MAX_HISTORY: usize = 64 * 1024 * 1024;
 pub const PEER_PATH: &str = "/_shim/internal/response-history/v1";
 type Result<T> = std::result::Result<T, ApiError>;
@@ -123,31 +124,58 @@ pub struct LocalHistory {
     db: Connection,
     lock: File,
     ttl: f64,
+    exclusive: bool,
 }
 impl LocalHistory {
     pub fn open(path: &Path, capacity: u64, ttl: f64) -> Result<Self> {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(path)
-            .map_err(|_| unavailable())?;
+        Self::open_inner(path, capacity, ttl, false, true)
+    }
+    fn open_inner(
+        path: &Path,
+        capacity: u64,
+        ttl: f64,
+        exclusive: bool,
+        create: bool,
+    ) -> Result<Self> {
+        if !exclusive {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(path)
+                .map_err(|_| unavailable())?;
+        }
         // The deployment owns mode 0700; refuse an existing shared/symlink directory.
         let meta = std::fs::symlink_metadata(path).map_err(|_| unavailable())?;
         if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
             return Err(unavailable());
         }
         let open = |name: &str| {
-            OpenOptions::new()
+            let file = OpenOptions::new()
                 .read(true)
                 .write(true)
-                .create(true)
+                .create(create)
                 .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
+                .custom_flags(libc::O_NOFOLLOW | if exclusive { libc::O_NONBLOCK } else { 0 })
                 .open(path.join(name))
-                .map_err(|_| unavailable())
+                .map_err(|_| unavailable())?;
+            if exclusive {
+                let meta = file.metadata().map_err(|_| unavailable())?;
+                if !meta.is_file()
+                    || meta.nlink() != 1
+                    || meta.mode() & 0o077 != 0
+                    || meta.uid() != unsafe { libc::geteuid() }
+                {
+                    return Err(unavailable());
+                }
+            }
+            Ok(file)
         };
         let lock = open("responses.lock")?;
-        lock.lock_exclusive().map_err(|_| unavailable())?;
+        if exclusive {
+            FileExt::try_lock_exclusive(&lock).map_err(|_| unavailable())?;
+        } else {
+            lock.lock_exclusive().map_err(|_| unavailable())?;
+        }
         let db_file = open("responses.sqlite3")?;
         if db_file
             .metadata()
@@ -159,7 +187,15 @@ impl LocalHistory {
         {
             return Err(unavailable());
         }
-        let db = Connection::open(path.join("responses.sqlite3")).map_err(db_error)?;
+        let db = if exclusive {
+            Connection::open_with_flags(
+                path.join("responses.sqlite3"),
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+        } else {
+            Connection::open(path.join("responses.sqlite3"))
+        }
+        .map_err(db_error)?;
         let pages = (capacity - capacity.saturating_div(8).min(1024 * 1024 * 1024)) / 4096;
         if pages < 16 {
             return Err(unavailable());
@@ -171,14 +207,31 @@ impl LocalHistory {
         if actual != pages as i64 {
             return Err(unavailable());
         }
+        if exclusive && !create {
+            // A restart must not silently repair a missing schema into an empty history.
+            db.prepare("SELECT root,scope,model,expires,bytes FROM sessions WHERE 0")
+                .map_err(db_error)?;
+            db.prepare("SELECT id,root,parent,input,output FROM turns WHERE 0")
+                .map_err(db_error)?;
+        }
         db.execute_batch("CREATE TABLE IF NOT EXISTS sessions(root TEXT PRIMARY KEY,scope TEXT NOT NULL,model TEXT NOT NULL,expires REAL NOT NULL,bytes INTEGER NOT NULL);
             CREATE INDEX IF NOT EXISTS session_expiry ON sessions(expires);
             CREATE TABLE IF NOT EXISTS turns(id TEXT PRIMARY KEY,root TEXT NOT NULL REFERENCES sessions(root) ON DELETE CASCADE,parent TEXT,input BLOB NOT NULL,output BLOB NOT NULL);
             CREATE INDEX IF NOT EXISTS turns_root ON turns(root);").map_err(db_error)?;
-        FileExt::unlock(&lock).map_err(|_| unavailable())?;
-        Ok(Self { db, lock, ttl })
+        if !exclusive {
+            FileExt::unlock(&lock).map_err(|_| unavailable())?;
+        }
+        Ok(Self {
+            db,
+            lock,
+            ttl,
+            exclusive,
+        })
     }
     pub fn dispatch(&mut self, op: &str, args: &[Value]) -> Result<Value> {
+        if self.exclusive {
+            return self.operation(op, args);
+        }
         self.lock.lock_exclusive().map_err(|_| unavailable())?;
         let result = self.operation(op, args);
         let unlock = FileExt::unlock(&self.lock).map_err(|_| unavailable());
@@ -308,8 +361,13 @@ impl LocalHistory {
     }
 }
 
+enum Storage {
+    Inline(Arc<Mutex<LocalHistory>>),
+    Unix(unix::Client),
+}
+
 pub struct Cluster {
-    local: Arc<Mutex<LocalHistory>>,
+    local: Storage,
     pub node: String,
     pub peer_node: Option<String>,
     peer_url: Option<String>,
@@ -321,6 +379,38 @@ pub struct Cluster {
     pub peer_slots: Arc<Semaphore>,
 }
 impl Cluster {
+    fn validate_config(
+        node: &str,
+        key: &[u8],
+        peer_node: Option<&str>,
+        peer_url: Option<&str>,
+    ) -> Result<()> {
+        if !valid_node(node)
+            || !(32..=4096).contains(&key.len())
+            || peer_node.is_some() != peer_url.is_some()
+            || peer_node.is_some_and(|p| !valid_node(p) || p == node)
+        {
+            return Err(unavailable());
+        }
+        if let Some(url) = peer_url {
+            let parsed = url::Url::parse(url).map_err(|_| unavailable())?;
+            let loopback = parsed
+                .host_str()
+                .and_then(|h| h.parse::<std::net::IpAddr>().ok())
+                .is_some_and(|ip| ip.is_loopback());
+            if parsed.host().is_none()
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+                || parsed.query().is_some()
+                || parsed.fragment().is_some()
+                || !matches!(parsed.path(), "" | "/")
+                || !(parsed.scheme() == "https" || parsed.scheme() == "http" && loopback)
+            {
+                return Err(unavailable());
+            }
+        }
+        Ok(())
+    }
     pub fn contract_scope(&self, binding_scope: &str) -> String {
         digest(&self.key, b"contract-binding/v1", binding_scope.as_bytes())
     }
@@ -352,38 +442,13 @@ impl Cluster {
         capacity: u64,
         prefer_local: bool,
     ) -> Result<Arc<Self>> {
-        if !valid_node(&node)
-            || !(32..=4096).contains(&key.len())
-            || peer_node.is_some() != peer_url.is_some()
-            || peer_node
-                .as_ref()
-                .is_some_and(|p| !valid_node(p) || p == &node)
-        {
-            return Err(unavailable());
-        }
-        if let Some(url) = &peer_url {
-            let parsed = url::Url::parse(url).map_err(|_| unavailable())?;
-            let loopback = parsed
-                .host_str()
-                .and_then(|h| h.parse::<std::net::IpAddr>().ok())
-                .is_some_and(|ip| ip.is_loopback());
-            if parsed.host().is_none()
-                || !parsed.username().is_empty()
-                || parsed.password().is_some()
-                || parsed.query().is_some()
-                || parsed.fragment().is_some()
-                || !matches!(parsed.path(), "" | "/")
-                || !(parsed.scheme() == "https" || parsed.scheme() == "http" && loopback)
-            {
-                return Err(unavailable());
-            }
-        }
+        Self::validate_config(&node, &key, peer_node.as_deref(), peer_url.as_deref())?;
         let local =
             tokio::task::spawn_blocking(move || LocalHistory::open(&directory, capacity, 86400.))
                 .await
                 .map_err(|_| unavailable())??;
         Ok(Arc::new(Self {
-            local: Arc::new(Mutex::new(local)),
+            local: Storage::Inline(Arc::new(Mutex::new(local))),
             node,
             peer_node,
             peer_url: peer_url.map(|v| v.trim_end_matches('/').to_owned()),
@@ -391,6 +456,37 @@ impl Cluster {
             identity_key,
             prefer_local,
             strict_local: false,
+            client,
+            peer_slots: Arc::new(Semaphore::new(4)),
+        }))
+    }
+    /// Uses only the socket for local storage. Explicitly routed peer IDs retain their owner.
+    pub async fn new_unix(
+        socket: PathBuf,
+        node: String,
+        key: Vec<u8>,
+        identity_key: Option<Vec<u8>>,
+        peer_node: Option<String>,
+        peer_url: Option<String>,
+        client: reqwest::Client,
+        prefer_local: bool,
+        strict_local: bool,
+    ) -> Result<Arc<Self>> {
+        Self::validate_config(&node, &key, peer_node.as_deref(), peer_url.as_deref())?;
+        if !socket.is_absolute() || strict_local && peer_node.is_some() {
+            return Err(unavailable());
+        }
+        let unix = unix::Client::new(socket, node.clone(), &key, identity_key.as_deref())?;
+        unix.call("hello", vec![]).await?;
+        Ok(Arc::new(Self {
+            local: Storage::Unix(unix),
+            node,
+            peer_node,
+            peer_url: peer_url.map(|v| v.trim_end_matches('/').to_owned()),
+            key,
+            identity_key,
+            prefer_local,
+            strict_local,
             client,
             peer_slots: Arc::new(Semaphore::new(4)),
         }))
@@ -439,7 +535,10 @@ impl Cluster {
         }
     }
     pub async fn local_call(&self, op: &str, args: Vec<Value>) -> Result<Value> {
-        let local = self.local.clone();
+        let local = match &self.local {
+            Storage::Unix(client) => return client.call(op, args).await,
+            Storage::Inline(local) => local.clone(),
+        };
         let op = op.to_owned();
         // Cancellation only drops the waiter; the owning closure keeps both locks until commit.
         tokio::task::spawn_blocking(move || {
@@ -537,6 +636,16 @@ impl Cluster {
             nodes[(u128::from_str_radix(&root, 16).unwrap() % nodes.len() as u128) as usize]
         };
         let value = make_id(owner, &root);
+        if matches!(self.local, Storage::Unix(_)) {
+            if self
+                .call("room", vec![json!(value), json!(scope), json!(model)])
+                .await?
+                != true
+            {
+                return Err(full());
+            }
+            return Ok(value);
+        }
         if let Some(peer) = &self.peer_node {
             let alternate = make_id(if owner == self.node { peer } else { &self.node }, &root);
             for candidate in [&value, &alternate] {

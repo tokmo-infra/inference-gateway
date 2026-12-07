@@ -3,7 +3,7 @@ mod legacy_monitor;
 mod monitor_health;
 mod primary_standby;
 mod process_monitor;
-mod wg_history_domain;
+use tokmo_gateway::wg_history_domain;
 use primary_standby::Candidate;
 use std::{
     net::SocketAddr,
@@ -453,32 +453,45 @@ async fn run(
         c.verify_interfaces(plan)?;
     }
     let wg_history_enabled = wg_history_domain.is_some();
-    let _wg_writer = wg_history_domain.map(|d| d.lock()).transpose()?;
+    let authority = std::env::var_os("SHIM_HISTORY_AUTHORITY_SOCKET").map(PathBuf::from);
+    if authority.as_ref().is_some_and(|p| !p.is_absolute())
+        || (authority.is_some() && env("SHIM_HISTORY_ENABLE", "0") != "1")
+    {
+        return Err("history authority requires an absolute socket and enabled history".into());
+    }
+    // External storage owns the generation lock. A missing socket must never
+    // cause a gateway to open its own SQLite writer.
+    let inline_history = authority.is_none();
+    let _wg_writer = if inline_history {
+        wg_history_domain.map(|d| d.lock()).transpose()?
+    } else {
+        None
+    };
     let cluster = if env("SHIM_HISTORY_ENABLE", "0") == "1" {
         let identity = match env("SHIM_HISTORY_IDENTITY", "signed").as_str() {
             "signed" => Some(key("SHIM_HISTORY_IDENTITY_KEY_FILE")?),
             "tenant-bearer" | "bearer" => None,
             _ => return Err("invalid history identity mode".into()),
         };
-        Some(
-            Cluster::new(
+        let node = std::env::var("SHIM_HISTORY_NODE")?;
+        let cluster_key = key("SHIM_HISTORY_CLUSTER_KEY_FILE")?;
+        let peer_node = std::env::var("SHIM_HISTORY_PEER_NODE").ok();
+        let peer_url = std::env::var("SHIM_HISTORY_PEER_URL").ok();
+        let prefer_local = match placement.as_str() {
+            "local" | "strict-local" => true,
+            "balanced" => false,
+            _ => return Err("invalid history placement".into()),
+        };
+        let cluster = match authority {
+            Some(socket) => Cluster::new_unix(socket, node, cluster_key, identity,
+                peer_node, peer_url, client(2)?, prefer_local, placement == "strict-local").await?,
+            None => Cluster::new(
                 PathBuf::from(env("SHIM_HISTORY_DIR", "/var/lib/shim-history")),
-                std::env::var("SHIM_HISTORY_NODE")?,
-                key("SHIM_HISTORY_CLUSTER_KEY_FILE")?,
-                identity,
-                std::env::var("SHIM_HISTORY_PEER_NODE").ok(),
-                std::env::var("SHIM_HISTORY_PEER_URL").ok(),
-                client(2)?,
-                96 * 1024 * 1024 * 1024,
-                match placement.as_str() {
-                    "local" | "strict-local" => true,
-                    "balanced" => false,
-                    _ => return Err("invalid history placement".into()),
-                },
-            )
-            .await?
-            .with_strict_local(placement == "strict-local"),
-        )
+                node, cluster_key, identity, peer_node, peer_url, client(2)?,
+                96 * 1024 * 1024 * 1024, prefer_local,
+            ).await?,
+        };
+        Some(cluster.with_strict_local(placement == "strict-local"))
     } else {
         None
     };
@@ -776,7 +789,7 @@ async fn run(
                 .await;
         });
     }
-    if let Some(cluster) = &app.history {
+    if let Some(cluster) = app.history.as_ref().filter(|_| inline_history) {
         let cluster = Arc::downgrade(cluster);
         background.spawn(async move {
             loop {

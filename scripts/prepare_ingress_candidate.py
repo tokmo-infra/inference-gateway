@@ -218,7 +218,7 @@ def add_plain_sources(document, old, result, rules, aliases, sources, digests):
                 occupied.append(source_network(cidr, name))
 
     allowed = {"evidence", "plain_source_compat", "listeners", "src_cidrs", "paths", "models",
-               "max_wait_s", "max_body_bytes", "wg_history_channels"} | COUNTS
+               "max_wait_s", "max_body_bytes", "wg_history_channels", "wg_python_history_compat"} | COUNTS
     response_sources = set()
     for name, grant in grants.items():
         require(re.fullmatch(r"[A-Za-z0-9._-]{1,64}", name), "invalid plain source caller ID")
@@ -242,6 +242,10 @@ def add_plain_sources(document, old, result, rules, aliases, sources, digests):
                 f"{name}: explicit nonempty paths and model names required")
         require(row.get("max_concurrency", 0) > 0 and row.get("max_pending", 0) > 0,
                 f"{name}: explicit positive max_concurrency and max_pending required")
+        if "wg_python_history_compat" in row:
+            require(type(row["wg_python_history_compat"]) is bool, "expected boolean WG Python history compatibility")
+            if row["wg_python_history_compat"]:
+                require("/v1/responses" in row["paths"] and not row.get("wg_history_channels"), "ambiguous WG history policy")
         if "wg_history_channels" in row:
             channels = obj(row["wg_history_channels"], "WG history channels")
             require(channels and "/v1/responses" in row["paths"], "WG history requires channels and Responses access")

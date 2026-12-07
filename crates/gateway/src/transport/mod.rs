@@ -775,11 +775,11 @@ async fn process_inner(
     }
     let family = Family::resolve(&model, binding.model_family.as_deref());
     obs.diagnostic.received(&body, api, binding.target == Target::Router);
-    if family == Family::Kimi && obs.inbytes > 100_000_000 {
+    if family == Family::Kimi && obs.inbytes > crate::models::kimi::MAX_BODY_BYTES {
         return Err(ApiError {
             status: 413,
             code: "request_too_large".into(),
-            message: "Request body exceeds the 100 MB limit.".into(),
+            message: "Request body exceeds the 150 MB limit.".into(),
             param: None,
         });
     }

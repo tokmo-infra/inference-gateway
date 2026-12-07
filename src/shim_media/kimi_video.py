@@ -13,10 +13,10 @@ from fractions import Fraction
 from pathlib import Path
 
 import av
-from .media_formats import KIMI_PIXELS, KIMI_FFMPEG_SECONDS
+from .media_formats import KIMI_PIXELS, KIMI_FFMPEG_SECONDS, KIMI_VIDEO_INPUT
 
 MIB = 1024 * 1024
-VIDEO_BYTES = 100_000_000
+VIDEO_BYTES = KIMI_VIDEO_INPUT
 MAX_SOURCE_PIXELS = KIMI_PIXELS
 DECODE_BYTES = 256 * MIB
 VIDEO_TOKENS = 8192
@@ -92,6 +92,8 @@ def inspect_video(raw, demuxer="mov"):
 
 
 def normalize_video(raw, budget, *, native=True, demuxer="mov", spool=None):
+    if len(raw) > KIMI_VIDEO_INPUT:
+        raise MediaPolicyError("Source video exceeds the 100 MiB limit")
     w, h, duration, fps, frames = inspect_video(raw, demuxer)
     per_chunk = native_cells(w, h, 16384)
     native_n = min(

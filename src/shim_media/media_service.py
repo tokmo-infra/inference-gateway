@@ -24,7 +24,7 @@ except ImportError:  # Python 3.10 uses the aiohttp runtime dependency.
     from async_timeout import timeout
 from .media_formats import (ANIM_TYPES, IMAGE_PROFILES, IMAGE_TYPES, VIDEO_INPUT, VIDEO_PROFILES,
                            VIDEO_TYPES, NATIVE_IMAGES, job_digest, upload_digest, KIMI_PROFILE,
-                           KIMI_INPUT, KIMI_PROCESS_SECONDS, DEEPSEEK_INPUT, DEEPSEEK_PIXELS,
+                           KIMI_INPUT, KIMI_VIDEO_INPUT, KIMI_PROCESS_SECONDS, DEEPSEEK_INPUT, DEEPSEEK_PIXELS,
                            DEEPSEEK_PROCESS_SECONDS, DEEPSEEK_QUEUE_SECONDS, DEEPSEEK_DECODE_MEMORY)
 from .video_preprocess import PROFILE as GLM_FRAMES, MAX_INPUT_BYTES as GLM_FRAME_INPUT
 
@@ -323,9 +323,11 @@ class Service:
         kimi = profile == KIMI_PROFILE
         kimi_image = kimi and self.args.kind == 'image'
         deepseek = profile == 'deepseek'
-        input_limit = (KIMI_INPUT if kimi else DEEPSEEK_INPUT if deepseek else
+        input_limit = (KIMI_INPUT if kimi_image else KIMI_VIDEO_INPUT if kimi else
+                       DEEPSEEK_INPUT if deepseek else
                        GLM_FRAME_INPUT if reference else self.max_input)
-        kimi_workspace = max(self.reservation, 2*input_limit + 2*KIMI_INPUT)
+        # Keep the existing codec workspace reservation independent of upload size.
+        kimi_workspace = max(self.reservation, 4*KIMI_INPUT)
         # Upload owns only src. Unknown length must reserve its ceiling before
         # the first write; the HTTP length is also enforced on every chunk.
         upload_limit = input_limit if request.content_length is None else request.content_length

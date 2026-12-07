@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 pub const MAX_BODY_BYTES: usize = 100_000_000;
 pub const IDLE_TIMEOUT_SECONDS: u64 = 900;
-const EFFORTS: &[&str] = &["low", "high", "max"];
+const EFFORTS: &[&str] = &["none", "low", "high", "max"];
 
 /// Public Responses metadata for the explicitly stateless Kimi binding.
 /// Backend defaults (notably tool_choice=none without tools) are execution
@@ -95,7 +95,9 @@ pub fn apply(
             obj.insert(key.into(), value);
         }
     }
-    if obj.contains_key("thinking") {
+    if obj.contains_key("thinking")
+        && !(api == Api::Messages && obj["thinking"] == json!({"type":"disabled"}))
+    {
         return Err(ApiError::invalid(
             "thinking",
             "This model always reasons; use reasoning effort low, high or max.",
@@ -115,7 +117,7 @@ pub fn apply(
             if let Some(value) = kwargs.get(key) {
                 let effort = value
                     .as_str()
-                    .filter(|v| EFFORTS.contains(v))
+                    .filter(|v| *v != "none" && EFFORTS.contains(v))
                     .ok_or_else(|| {
                         ApiError::invalid(
                             format!("chat_template_kwargs.{key}"),
@@ -159,7 +161,7 @@ pub fn apply(
     let effort = if let Some(value) = parent.get(key) {
         value
             .as_str()
-            .filter(|v| EFFORTS.contains(v))
+            .filter(|v| EFFORTS.contains(v) && !(api == Api::Messages && *v == "none"))
             .ok_or_else(|| {
                 ApiError::invalid(
                     parent_name.map_or_else(|| key.into(), |n| format!("{n}.{key}")),

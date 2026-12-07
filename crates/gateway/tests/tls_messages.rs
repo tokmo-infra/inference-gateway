@@ -382,7 +382,7 @@ async fn only_explicit_tls_paths_dispatch_to_native_messages() {
             assert_eq!(denied.json::<Value>().await.unwrap()["type"], "error");
             if path == MESSAGES {
                 let mut invalid = body.clone();
-                invalid["thinking"] = json!({"type":"disabled"});
+                invalid["thinking"] = json!({"type":"invalid"});
                 let denied = send(&client, base, path, allowed, &invalid).await;
                 assert_eq!(denied.status(), 400);
                 assert_eq!(denied.json::<Value>().await.unwrap()["type"], "error");

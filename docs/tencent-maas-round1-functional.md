@@ -53,3 +53,21 @@ tool_choice=none 继续当前文本；要求新工具调用与文本续写冲突
 Router，原报告 14/14 请求全部通过。逐条校验仅续写、JSON 前缀与续写
 组合后的完整对象；包括工具历史、parts、连续 assistant、中文及 SSE。
 未发布到生产入口。
+
+## 第 5 类：关闭思考
+
+Chat/Responses 的显式 none 保留到引擎；Messages 接受 thinking.disabled，
+其效果优先于 effort。引擎校验同时允许 none，并将 Messages disabled 转为
+none；原生 tokenizer 在生成提示末尾打开 response 通道，不是删除已经
+生成的思考内容。此项依赖配套 vLLM 改动，单独发布 shim 仍会被旧后端拒绝。
+
+验证：85 项 Rust、58 项 Python/HTTP、生产镜像中的 3 项 CPU/原生 tokenizer
+检查通过。报告 9 组输入经隔离候选 renderer → 当前 D 引擎 → 候选 derender
+均无思考输出；SSE 变体使用相同生成参数的非流式模式，因此不是公网 SSE
+完整复测。PD Router 的独立 generate 路径缺少 P 缓存统计元数据，故本次
+模型验证直接请求 D；生产 Chat/Messages/Responses 路由未改。
+
+## 暂缓项（用户 2026-12-07 明确要求）
+
+- 第 11 类 web_search：暂无实际搜索服务，hold。
+- 第 12 类 prompt 模板：没有模板库，hold。

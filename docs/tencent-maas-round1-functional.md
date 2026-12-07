@@ -165,10 +165,10 @@ SSE 分块（整段、1 token、5 tokens），20 项通过。修复前的 servin
 原例复测未复现超时；第 8、11、12 类按用户要求 hold。未归类 logprobs
 补充修复的 vLLM 提交为 `d54ddc0a2d`。
 
-最终 shim 代码 `734dc17` 的 Rust 86 项通过，Python 全套 388 项通过、
+首次汇总时 shim 代码 `734dc17` 的 Rust 86 项通过，Python 全套 388 项通过、
 199 个子检查通过、741 项因外部测试依赖等条件跳过。历史存储跨节点与
 重启、HTTP/TLS 大图片、鉴权及 SSE 排空 smoke 均通过。GitHub CI 在该
-提交的 Python 3.10 和 3.12 两组检查均成功。此后的 shim 提交仅更新文档。
+提交的 Python 3.10 和 3.12 两组检查均成功。后续合入主线后的验证见下段。
 
 shim 分支同步 GitHub/Gitea；配套引擎源码推送 GitHub vLLM 分支，精确补丁链
 同步到 Gitea inference-engine 分支。未合并 main，也未部署生产。视频扩容
@@ -178,3 +178,15 @@ shim 分支同步 GitHub/Gitea；配套引擎源码推送 GitHub vLLM 分支，�
 P59 + D89 独立测试环境准备时，本分支合入 `main eb4a368`，保留主线
 100 MiB 视频、实测缓存用量和历史存储更新。此合并用于测试环境，不改变
 生产 K31 的入口或路由；新的部署与回归记录保存在 model-runtime-config。
+合并提交 `1bf2bd0` 的 Rust 92 项、Python/HTTP 449 项和 199 个子检查通过，
+另有 741 项因依赖条件跳过；GitHub Python 3.10/3.12 两组 CI 成功。
+
+2026-12-08，`1bf2bd0` Shim 与 `d54ddc0a2d` 引擎补丁已在独立 P59/D89
+部署。15 项入口检查通过；55 条报告原请求加 2 条 logprobs 补充检查通过，
+其中 usage 类抽样 4/214 条。allowed_tools 校验脚本的嵌套字段读取已修正，
+对保存的原始响应重新校验通过；并行工具原例各实际产生 2–3 个调用。
+原始长输出超时用例返回 200，用时 140.619 秒，此次仍未复现原始超时。
+2048-token 匹配粒度保持不变，679-token 短控制不命中，7239-token 长控制
+首次写入 6144、重复命中 6144。测试入口为 `192.168.17.89:19880`，模型别名
+`kimi-k3.1-pro-tencent`。New API 尚待运维接入，腾讯公网完整链路尚未专测；
+web_search、远程 image URL 和缺少模板库的 prompt 保持 hold。

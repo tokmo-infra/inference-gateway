@@ -1,0 +1,201 @@
+"""Offline acceptance of persistent cache through the existing Unix HTTP API."""
+import asyncio
+import base64
+from contextlib import asynccontextmanager
+import io
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+import threading
+import time
+
+from aiohttp import ClientSession, ClientTimeout, UnixConnector
+from PIL import Image
+import pytest
+
+from shim_media import image_cache
+from shim_media.image_cache import ImageCache, DEFAULT_MAX_BYTES, DEFAULT_TTL
+from shim_media.media_formats import upload_digest
+
+SCOPE = 'a' * 64
+PROFILE = 'deepseek'
+PREFIX = 'http://media/image'
+
+
+def headers(mime='image/png', **overrides):
+    return {'Content-Type': mime, 'X-Media-Type': mime, 'X-Media-Profile': PROFILE,
+            'X-Media-Scope': SCOPE, **overrides}
+
+
+def png(size):
+    out = io.BytesIO()
+    Image.new('RGB', size, 'blue').save(out, 'PNG')
+    return out.getvalue()
+
+
+@asynccontextmanager
+async def worker(root, cache_dir=None):
+    socket = root / 'media.sock'
+    env = {**os.environ, 'PYTHONPATH': str(Path(image_cache.__file__).resolve().parents[1]),
+           'SHIM_MEDIA_IMAGE_CACHE_MAX_BYTES': str(DEFAULT_MAX_BYTES),
+           'SHIM_MEDIA_IMAGE_CACHE_TTL_SECONDS': str(DEFAULT_TTL)}
+    env.pop('SHIM_MEDIA_IMAGE_CACHE_DIR', None)
+    extra = () if cache_dir is None else ('--image-cache-dir', str(cache_dir))
+    child = await asyncio.create_subprocess_exec(sys.executable, '-B', '-m', 'shim_media.media_service',
+        '--socket', str(socket), '--spool', str(root/'spool'), *extra, env=env,
+        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+    try:
+        async with ClientSession(connector=UnixConnector(path=str(socket)),
+                                 timeout=ClientTimeout(total=10)) as session:
+            async with asyncio.timeout(6):
+                while not socket.exists():
+                    if child.returncode is not None:
+                        raise AssertionError((await child.stderr.read()).decode())
+                    await asyncio.sleep(.01)
+            yield session
+    finally:
+        if child.returncode is None:
+            child.terminate()
+        try:
+            _, stderr = await asyncio.wait_for(child.communicate(), 8)
+        except asyncio.TimeoutError:
+            child.kill()
+            await child.communicate()
+            raise
+        assert child.returncode == 0, stderr.decode()
+
+
+async def health(session):
+    async with session.get(PREFIX+'/health') as reply:
+        return await reply.json()
+
+
+async def submit(session, raw, mime='image/png', extra=None):
+    async with session.post(PREFIX+'/v1/jobs', data=raw, headers=headers(mime, **(extra or {}))) as reply:
+        assert reply.status == 202, await reply.text()
+        jid = (await reply.json())['id']
+    async with session.get(PREFIX+'/v1/jobs/'+jid+'?wait=1&skip_unchanged=1', headers=headers(mime)) as reply:
+        return reply.status, reply.headers.get('X-Media-Type', reply.content_type), await reply.read()
+
+
+def test_restart_get_and_legacy_post_reuse_and_no_second_encoding():
+    async def run(root):
+        large = png((4096, 4096))  # Pixel budget triggers resize even below the old lookup threshold.
+        assert len(large) < 190_000
+        digest = upload_digest('image', PROFILE, SCOPE, 'image/png')
+        digest.update(base64.b64encode(large))
+        uri = PREFIX+'/v1/lookup/'+digest.hexdigest()+'?wait=1&skip_unchanged=1'
+        async with worker(root) as session:
+            status, mime, converted = await submit(session, large)
+            assert status == 200 and mime == 'image/jpeg' and converted != large
+            assert (await health(session))['converted'] == 1
+        async with worker(root) as session:
+            h = await health(session)
+            assert h['disk_cache_max_bytes'] == 128 * 2**30
+            assert h['disk_cache_ttl_seconds'] == 24 * 3600
+            assert h['disk_cache_entries'] == 1
+            async with session.get(uri, headers=headers(**{'X-Media-Scope': 'b'*64})) as r:
+                assert r.status == 404
+            async with session.get(uri, headers=headers()) as r:
+                assert r.status == 200 and r.headers['X-Media-Changed'] == '1'
+                assert await r.read() == converted
+            assert (await health(session))['upload_bytes'] == 0
+            assert await submit(session, large) == (200, mime, converted)
+            h = await health(session)
+            assert h['disk_cache_hits'] == 2 and h['converted'] == h['accepted'] == 0
+            assert await submit(session, converted, mime) == (204, mime, b'')
+            assert await submit(session, png((32,32))) == (204, 'image/png', b'')
+            async with session.post(PREFIX+'/v1/jobs', data=large,
+                                    headers=headers(**{'X-Media-Key': '0'*64})) as r:
+                assert r.status == 400 and (await r.json())['error'] == 'invalid_media_digest'
+            h = await health(session)
+            assert h['converted'] == 0 and h['disk_cache_entries'] == 1
+    with tempfile.TemporaryDirectory(dir='/tmp', prefix='media-disk-') as tmp:
+        asyncio.run(run(Path(tmp)))
+
+
+def test_bad_cache_directory_keeps_image_worker_available():
+    async def run(root):
+        bad = root/'cache'
+        bad.mkdir(mode=0o755)
+        async with worker(root, bad) as session:
+            assert 'disk_cache_entries' not in await health(session)
+            assert await submit(session, png((32,32))) == (204,'image/png',b'')
+    with tempfile.TemporaryDirectory(dir='/tmp', prefix='media-disk-') as tmp:
+        asyncio.run(run(Path(tmp)))
+
+
+def test_lru_frees_ten_percent_by_bytes_and_expired_pins_are_protected(tmp_path):
+    def key(n):
+        return f'{n:064x}'
+
+    async def run():
+        a, b = tmp_path/'a', tmp_path/'b'
+        a.write_bytes(b'a'*8192)
+        b.write_bytes(b'b'*4096)
+        root = tmp_path/'cache'
+        cache = ImageCache(root, 120*1024, DEFAULT_TTL, free_floor=0)
+        await cache.start()
+        async def save(n, source):
+            await cache.save(source,key(n),SCOPE,PROFILE,'image/png','image/jpeg',time.time_ns())
+        async def get(n):
+            return await cache.get(key(n),SCOPE,PROFILE,'image/png')
+        try:
+            for n in range(10):
+                await save(n,a)
+            assert cache.used == cache.capacity
+            active = await get(0)
+            hot = await get(1)
+            hot.close()
+            await save(10,b)
+            assert cache.capacity-cache.used >= cache.capacity//10
+            assert await get(2) is None and await get(3) is None
+            retained = await get(1)
+            assert retained is not None
+            retained.close()
+            assert active.file.read() == b'a'*8192
+            with sqlite3.connect(root/'index-v1.sqlite3') as db:
+                expires, used = db.execute('SELECT expires, used FROM entries WHERE key=?',(key(0),)).fetchone()
+                assert used < expires and expires-used <= DEFAULT_TTL*10**9
+                db.execute('UPDATE entries SET expires=0 WHERE key=?',(key(0),))
+                plan = db.execute('EXPLAIN QUERY PLAN SELECT key, charge FROM entries ORDER BY used,key LIMIT 64').fetchall()
+                assert 'USING INDEX lru' in str(plan) and 'TEMP B-TREE' not in str(plan)
+            assert await get(0) is None
+            await cache.maintain()
+            assert cache.path(key(0)).is_file()
+            active.close()
+            await cache.maintain()
+            assert not cache.path(key(0)).exists()
+        finally:
+            await cache.close()
+    asyncio.run(run())
+
+
+def test_timed_out_lookup_releases_disk_reader(tmp_path, monkeypatch):
+    async def run():
+        cache = ImageCache(tmp_path/'cache', 1<<20, DEFAULT_TTL, free_floor=0)
+        await cache.start()
+        gate = threading.Event()
+        try:
+            source = tmp_path/'result'
+            source.write_bytes(b'result')
+            key = '1'*64
+            await cache.save(source,key,SCOPE,PROFILE,'image/png','image/jpeg',time.time_ns())
+            actual = cache._get
+            def slow(*args):
+                lease = actual(*args)
+                assert gate.wait(3)
+                return lease
+            monkeypatch.setattr(cache,'_get',slow)
+            assert await cache.get(key,SCOPE,PROFILE,'image/png') is None
+            assert cache.health()['disk_cache_lookup_timeouts'] == 1
+            gate.set()
+            async with asyncio.timeout(2):
+                while cache.pending or cache.leases:
+                    await asyncio.sleep(.005)
+        finally:
+            gate.set()
+            await cache.close()
+    asyncio.run(run())

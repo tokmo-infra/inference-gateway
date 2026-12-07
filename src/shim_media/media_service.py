@@ -7,11 +7,13 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 import hmac
 import json
+import logging
 import os
 from pathlib import Path
 import re
 import shutil
 import signal
+import sqlite3
 import sys
 import tempfile
 import time
@@ -27,6 +29,7 @@ from .media_formats import (ANIM_TYPES, IMAGE_PROFILES, IMAGE_TYPES, VIDEO_INPUT
                            KIMI_INPUT, KIMI_VIDEO_INPUT, KIMI_PROCESS_SECONDS, DEEPSEEK_INPUT, DEEPSEEK_PIXELS,
                            DEEPSEEK_PROCESS_SECONDS, DEEPSEEK_QUEUE_SECONDS, DEEPSEEK_DECODE_MEMORY)
 from .video_preprocess import PROFILE as GLM_FRAMES, MAX_INPUT_BYTES as GLM_FRAME_INPUT
+from .image_cache import ImageCache, DEFAULT_MAX_BYTES, DEFAULT_TTL
 
 MIB = 1 << 20
 # Resident per-instance limits. Spool reservations include outputs/animation scratch.
@@ -39,6 +42,8 @@ BAD_REQUEST = {'invalid_media','media_is_animated','unsupported_animation','medi
                'unsupported_media_type','invalid_or_oversized_video','video_reference_unsupported'}
 TTL = 60.0
 READ_TIMEOUT = 8.0
+CACHE_SAVES = 8
+log = logging.getLogger(__name__)
 
 
 def error(code, status):
@@ -87,7 +92,7 @@ class Job:
 
 
 class Service:
-    def __init__(self, cfg, spool):
+    def __init__(self, cfg, spool, image_cache=None):
         self.args = cfg
         self.spool = spool
         _, _, self.wait, self.timeout, self.max_input, self.reservation, self.max_spool = DEFAULT[cfg.kind]
@@ -103,6 +108,9 @@ class Service:
                          'ok':0,'converted':0,'bad':0,'timeout':0,'busy':0,
                          'busy_admission':0,'busy_spool':0,'busy_jobs':0,'busy_queue_timeout':0}
         self.workers = []
+        self.image_cache = image_cache if cfg.kind == 'image' else None
+        self.cache_saves = set()
+        self.cache_maintenance = None
 
     def busy(self, reason, status):
         self.counters['busy'] += 1
@@ -151,6 +159,16 @@ class Service:
                 break
 
     async def start(self, app):
+        if self.image_cache:
+            try:
+                await self.image_cache.start(self.spool)
+            except (OSError, RuntimeError, sqlite3.Error):
+                log.warning('Persistent image cache unavailable; using the transient spool', exc_info=True)
+                with suppress(Exception):
+                    await self.image_cache.close()
+                self.image_cache = None
+            else:
+                self.cache_maintenance = asyncio.create_task(self.maintain_cache())
         self.workers = [asyncio.create_task(self.worker()) for _ in range(self.args.workers)]
         self.workers.append(asyncio.create_task(self.sweeper()))
 
@@ -158,6 +176,16 @@ class Service:
         for work in self.workers:
             work.cancel()
         await asyncio.gather(*self.workers, return_exceptions=True)
+        if self.cache_maintenance:
+            self.cache_maintenance.cancel()
+            await asyncio.gather(self.cache_maintenance, return_exceptions=True)
+        if self.cache_saves:
+            await asyncio.gather(*self.cache_saves, return_exceptions=True)
+        if self.image_cache:
+            try:
+                await self.image_cache.close()
+            except (OSError, sqlite3.Error):
+                log.warning('Could not close image cache cleanly', exc_info=True)
         for job in list(self.queue):
             self.queue.popleft()
             job.queued = False
@@ -179,6 +207,56 @@ class Service:
             await asyncio.sleep(1)
             self.retry_cleanup()
             self.reap()
+
+    async def maintain_cache(self):
+        while True:
+            await self.image_cache.maintain()
+            await asyncio.sleep(1)
+
+    def persist_image(self, job):
+        if not self.image_cache or not job.changed or not job.lookup_key:
+            return
+        if len(self.cache_saves) >= CACHE_SAVES:
+            self.image_cache.counters['disk_cache_skipped'] += 1
+            return
+        job.readers += 1  # Pin the spool result until its disk entry is published.
+        created = time.time_ns()
+
+        async def save():
+            try:
+                await self.image_cache.save(job.path/'out', job.lookup_key, job.scope,
+                                            job.profile, job.mime, job.value, created)
+            finally:
+                job.readers -= 1
+
+        task = asyncio.create_task(save())
+        self.cache_saves.add(task)
+        task.add_done_callback(self.cache_saves.discard)
+
+    def restore_image(self, lease, key, lookup_key, scope, profile, mime, path, reservation):
+        # The codec and another upload may have published this key while the
+        # lookup was off the event loop. Only create a job when still vacant.
+        if key in self.jobs:
+            return None
+        delta = max(0, lease.size - reservation)
+        self.make_room(delta)
+        if self.pending_cleanup or self.reserved + delta > self.max_spool or len(self.jobs) >= 2048:
+            return None
+        try:
+            os.link(lease.path, path/'out')
+            (path/'src').unlink()
+        except OSError:
+            with suppress(FileNotFoundError):
+                (path/'out').unlink()
+            return None
+        # The source file is gone; charge the temporary link at its exact size.
+        self.reserved += lease.size - reservation
+        job = Job(key, mime, path, 0, lease.size, time.monotonic(), profile, scope,
+                  changed=True, queued=False)
+        self.jobs[key] = job
+        self.index(job, lookup_key)
+        self.finish(job, 200, lease.mime)
+        return job
 
     def finish(self, job, status, value):
         job.status = status
@@ -215,6 +293,8 @@ class Service:
             # Keep the entire charge until a retry/eviction really removes it.
             status, value = 503, 'media_spool_unavailable'
         self.finish(job, status, value)
+        if status == 200:
+            self.persist_image(job)
 
     def queue_timeout(self, job):
         kimi = job.profile == KIMI_PROFILE
@@ -359,7 +439,10 @@ class Service:
         path = None
         owned = False
         digest = job_digest(self.args.kind, profile, scope, mime)
-        wire_digest = upload_digest(self.args.kind, profile, scope, mime) if expected else None
+        # Old adapters skip the lookup for small encoded images. Compute the
+        # same wire key after upload so these can reuse persistent conversions.
+        cache_candidate = self.image_cache is not None and not (kimi_image and mime in NATIVE_IMAGES)
+        wire_digest = upload_digest(self.args.kind, profile, scope, mime) if expected or cache_candidate else None
         carry = b''
         try:
             path = Path(tempfile.mkdtemp(prefix='job-', dir=self.spool))
@@ -385,10 +468,32 @@ class Service:
             if request.content_length is not None and size != upload_limit:
                 return error('invalid_media', 400)
             key = digest.hexdigest()
+            lookup_key = expected
             if wire_digest is not None:
                 wire_digest.update(base64.b64encode(carry))
-                if not hmac.compare_digest(wire_digest.hexdigest(),expected):
+                lookup_key = wire_digest.hexdigest()
+                if expected and not hmac.compare_digest(lookup_key, expected):
                     return error('invalid_media_digest', 400)
+            old = self.jobs.get(key)
+            if old is not None and old.status not in (429, 502, 503, 504):
+                self.index(old, lookup_key)
+                self.counters['reused'] += 1
+                return web.json_response({'id': key}, status=202)
+            if cache_candidate:
+                lease = await self.image_cache.get(lookup_key, scope, profile, mime)
+                if lease:
+                    try:
+                        if self.restore_image(lease, key, lookup_key, scope, profile, mime, path, reservation):
+                            owned = True
+                            self.counters['reused'] += 1
+                            return web.json_response({'id': key}, status=202)
+                    finally:
+                        lease.close()
+                old = self.jobs.get(key)
+                if old is not None and old.status not in (429, 502, 503, 504):
+                    self.index(old, lookup_key)
+                    self.counters['reused'] += 1
+                    return web.json_response({'id': key}, status=202)
             decode_bytes = 0
             if deepseek:
                 try:
@@ -402,7 +507,7 @@ class Service:
             # atomic with respect to other uploads, including header probes.
             old = self.jobs.get(key)
             if old is not None and old.status not in (429, 502, 503, 504):
-                self.index(old,expected)
+                self.index(old,lookup_key)
                 self.counters['reused'] += 1
                 return web.json_response({'id': key}, status=202)
             if old is not None:
@@ -438,7 +543,7 @@ class Service:
             job = Job(key, mime, path, float('inf') if kimi and not kimi_image else now+queue_seconds,
                       reservation, now, profile, scope, decode_bytes=decode_bytes)
             self.jobs[key] = job
-            self.index(job,expected)
+            self.index(job,lookup_key)
             owned = True
             self.queue.append(job)
             self.available.set()
@@ -463,16 +568,47 @@ class Service:
         # Key lookup is restricted to the same trusted Shim context. In-flight
         # jobs can be joined; a cached transient error can be retried by POST.
         job = self.lookup_jobs.get(request.match_info['key'])
+        scope = request.headers.get('X-Media-Scope', '')
+        profile = request.headers.get('X-Media-Profile')
+        mime = request.headers.get('X-Media-Type')
+        if not re.fullmatch(r'[a-f0-9]{64}', scope):
+            return error('media_job_not_found', 404)
         if (job is None or job.status in (429,502,503,504)
                 or job.finished and time.monotonic()-job.finished >= TTL
-                or not hmac.compare_digest(job.scope.encode(), request.headers.get('X-Media-Scope','').encode())
-                or job.profile != request.headers.get('X-Media-Profile')
-                or job.mime != request.headers.get('X-Media-Type')):
+                or not hmac.compare_digest(job.scope, scope) or job.profile != profile or job.mime != mime):
+            if self.image_cache:
+                lease = await self.image_cache.get(request.match_info['key'], scope, profile, mime)
+                if lease:
+                    self.counters['lookup_hit'] += 1
+                    self.counters['reused'] += 1
+                    return await self.send_cached(request, lease)
             self.counters['lookup_miss'] += 1
             return error('media_job_not_found', 404)
         self.counters['lookup_hit'] += 1
         self.counters['reused'] += 1
         return await self.serve(request, job)
+
+    async def send_cached(self, request, lease):
+        try:
+            resp = web.StreamResponse(headers={'Content-Type': lease.mime, 'X-Media-Changed': '1',
+                                               'Content-Length': str(lease.size)})
+            await resp.prepare(request)
+            while True:
+                read = asyncio.create_task(asyncio.to_thread(lease.file.read, 256 * 1024))
+                try:
+                    data = await asyncio.shield(read)
+                except asyncio.CancelledError:
+                    # The executor still owns the file when the client disconnects.
+                    with suppress(OSError):
+                        await read
+                    raise
+                if not data:
+                    break
+                await resp.write(data)
+            await resp.write_eof()
+            return resp
+        finally:
+            lease.close()
 
     async def result(self, request):
         key = request.match_info['key']
@@ -491,6 +627,8 @@ class Service:
                                     if job.profile == 'deepseek' else self.wait + self.timeout + .3)
                     async with timeout(wait_seconds):
                         await job.done.wait()
+            if self.image_cache and job.lookup_key and job.finished and job.status == 200 and job.changed:
+                self.image_cache.touch(job.lookup_key)
             return await self.send_result(request, job)
         finally:
             job.readers -= 1
@@ -505,8 +643,8 @@ class Service:
         with (job.path/'out').open('rb') as f:
             resp = web.StreamResponse(headers={'Content-Type':job.value,
                 'X-Media-Changed':'1' if job.changed else '0',
-                'X-Media-Queue-Ms':f'{(job.started_at-job.queued_at)*1000:.3f}',
-                'X-Media-Convert-Ms':f'{(job.finished-job.started_at)*1000:.3f}',
+                'X-Media-Queue-Ms':f'{(job.started_at-job.queued_at)*1000 if job.started_at else 0:.3f}',
+                'X-Media-Convert-Ms':f'{(job.finished-job.started_at)*1000 if job.started_at else 0:.3f}',
                 'Content-Length':str(os.fstat(f.fileno()).st_size)})
             await resp.prepare(request)
             while data := f.read(65536):
@@ -520,18 +658,28 @@ class Service:
             'max_running':self.max_running,'max_queued':self.max_queued,'reserved_bytes':self.reserved,
             'decode_reserved_bytes':self.decode_bytes,'max_decode_reserved_bytes':self.max_decode_bytes,
             'decode_budget_bytes':DEEPSEEK_DECODE_MEMORY,
-            **self.counters})
+            **self.counters, **(self.image_cache.health() if self.image_cache else {})})
 
 
 def main():
     arg = argparse.ArgumentParser()
     arg.add_argument('--socket', required=True, type=Path)
     arg.add_argument('--spool', required=True, type=Path)
+    arg.add_argument('--image-cache-dir', type=Path, default=os.getenv('SHIM_MEDIA_IMAGE_CACHE_DIR') or None)
+    arg.add_argument('--image-cache-max-bytes', type=int, default=os.getenv('SHIM_MEDIA_IMAGE_CACHE_MAX_BYTES', str(DEFAULT_MAX_BYTES)))
+    arg.add_argument('--image-cache-ttl-seconds', type=int, default=os.getenv('SHIM_MEDIA_IMAGE_CACHE_TTL_SECONDS', str(DEFAULT_TTL)))
     arg.add_argument('--reference-video', action='store_true', help='Enable offline GLM artifact jobs on this socket')
     for kind,(workers,queue,*_) in DEFAULT.items():
         arg.add_argument('--'+kind+'-workers',type=int,default=workers)
         arg.add_argument('--'+kind+'-queue',type=int,default=queue)
     a = arg.parse_args()
+    if not 0 <= a.image_cache_max_bytes <= (1 << 60) or not 0 < a.image_cache_ttl_seconds <= 365 * 86400:
+        arg.error('invalid image cache capacity or TTL')
+    cache_root = (a.image_cache_dir or (a.spool/'image-cache')).resolve()
+    spool_root = a.spool.resolve()
+    if a.image_cache_max_bytes and (spool_root.is_relative_to(cache_root) or any(
+            cache_root.is_relative_to(spool_root / kind) for kind in DEFAULT)):
+        arg.error('image cache directory must be separate from the transient image and video spool')
     a.spool.mkdir(mode=0o700, parents=True, exist_ok=True)
     # The directory belongs to this instance; state must not share a directory with another worker service.
     import fcntl
@@ -550,8 +698,10 @@ def main():
             spool.mkdir(mode=0o700,exist_ok=True)
             for old in spool.glob('job-*'):
                 if old.is_dir() and not old.is_symlink():shutil.rmtree(old)
+            cache = (ImageCache(cache_root, a.image_cache_max_bytes,
+                                a.image_cache_ttl_seconds) if kind == 'image' and a.image_cache_max_bytes else None)
             svc=Service(argparse.Namespace(kind=kind,workers=workers,queue=queue,
-                                           reference_video=a.reference_video),spool)
+                                           reference_video=a.reference_video),spool,cache)
             app.on_startup.append(svc.start)
             app.on_cleanup.append(svc.stop)
             prefix='/'+kind

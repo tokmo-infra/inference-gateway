@@ -796,6 +796,7 @@ async fn run(
         }
     };
     let router = transport::router(app.clone());
+    let mut http_routes = Vec::with_capacity(http.len());
     for listener in http {
         let local_probe = candidate.is_some()
             && app.callers.is_some()
@@ -811,17 +812,15 @@ async fn run(
         } else {
             router.clone()
         });
-        let mut changed = shutdown.subscribe();
-        listeners.spawn(
-            axum::serve(
-                transport::listener::LimitedListener::shared(listener, connections.clone()),
-                router.into_make_service_with_connect_info::<transport::listener::Peer>(),
-            )
-            .with_graceful_shutdown(async move {
-                let _ = changed.wait_for(|closing| *closing).await;
-            })
-            .into_future(),
-        );
+        http_routes.push((listener, router));
+    }
+    if !http_routes.is_empty() {
+        listeners.spawn(transport::http_accept::serve(
+            http_routes,
+            connections,
+            app.metrics.clone(),
+            shutdown.subscribe(),
+        ));
     }
     let expected_tls_listeners = tls_listeners.len();
     let tls_port = tls_listeners

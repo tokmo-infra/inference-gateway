@@ -16,7 +16,7 @@ const BOUNDS: [u64; 12] = [
     30000000,
     u64::MAX,
 ];
-const NAMES: [&str; 7] = [
+const NAMES: [&str; 9] = [
     "read_body",
     "parse_queue",
     "prepare",
@@ -24,10 +24,18 @@ const NAMES: [&str; 7] = [
     "upstream_first_byte",
     "first_content",
     "total",
+    "http_accept_dispatch",
+    "http_accept_first_request",
 ];
 pub struct Metrics {
-    counts: [[AtomicU64; 12]; 7],
-    sum: [AtomicU64; 7],
+    counts: [[AtomicU64; 12]; 9],
+    sum: [AtomicU64; 9],
+    pub http_accepted: AtomicU64,
+    pub http_pending: AtomicU64,
+    pub http_rejected: AtomicU64,
+    pub http_task_failed: AtomicU64,
+    pub http_socket_failed: AtomicU64,
+    pub http_accept_errors: [AtomicU64; 3],
     pub started: AtomicU64,
     pub done: AtomicU64,
     pub rejected: AtomicU64,
@@ -41,6 +49,12 @@ impl Default for Metrics {
         Self {
             counts: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
             sum: std::array::from_fn(|_| AtomicU64::new(0)),
+            http_accepted: AtomicU64::new(0),
+            http_pending: AtomicU64::new(0),
+            http_rejected: AtomicU64::new(0),
+            http_task_failed: AtomicU64::new(0),
+            http_socket_failed: AtomicU64::new(0),
+            http_accept_errors: std::array::from_fn(|_| AtomicU64::new(0)),
             started: AtomicU64::new(0),
             done: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
@@ -69,11 +83,32 @@ impl Metrics {
             ("requests_failed", &self.failed),
             ("input_bytes", &self.input_bytes),
             ("output_bytes", &self.output_bytes),
+            ("http_connections_accepted", &self.http_accepted),
+            ("http_connections_rejected", &self.http_rejected),
+            ("http_connection_task_failed", &self.http_task_failed),
+            ("http_connection_socket_failed", &self.http_socket_failed),
         ] {
             writeln!(
                 &mut text,
                 "shim_{key}_total {}",
                 value.load(Ordering::Relaxed)
+            )
+            .unwrap();
+        }
+        writeln!(
+            &mut text,
+            "shim_http_dispatch_pending {}",
+            self.http_pending.load(Ordering::Relaxed)
+        )
+        .unwrap();
+        for (class, counter) in ["transient", "backoff", "fatal"]
+            .into_iter()
+            .zip(&self.http_accept_errors)
+        {
+            writeln!(
+                &mut text,
+                "shim_http_accept_errors_total{{class=\"{class}\"}} {}",
+                counter.load(Ordering::Relaxed)
             )
             .unwrap();
         }

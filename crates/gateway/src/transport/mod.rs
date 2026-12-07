@@ -2,6 +2,7 @@ pub mod bandwidth;
 pub mod budget;
 pub mod failure_log;
 pub mod failure_reason;
+pub mod http_accept;
 pub mod ingress;
 pub mod ledger;
 pub mod listener;

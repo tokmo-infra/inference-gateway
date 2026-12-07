@@ -20,6 +20,15 @@ pub struct Connection {
     _permit: OwnedSemaphorePermit,
     _source: Option<SourcePermit>,
 }
+impl Connection {
+    pub(super) fn plain(inner: TcpStream, permit: OwnedSemaphorePermit) -> Self {
+        Self {
+            inner,
+            _permit: permit,
+            _source: None,
+        }
+    }
+}
 #[derive(Clone, Copy)]
 pub struct Peer(pub SocketAddr);
 impl LimitedListener {

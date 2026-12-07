@@ -11,6 +11,8 @@ import stat
 import threading
 import time
 
+from .media_formats import policy_version
+
 
 DEFAULT_MAX_BYTES = 128 * 2**30
 DEFAULT_TTL = 24 * 60 * 60
@@ -18,11 +20,14 @@ FREE_FLOOR = 16 * 2**30
 BATCH = 64
 BLOCK = 4096
 LOOKUP_TIMEOUT = 0.050
+READ_CHUNK = 256 * 1024
+MAX_LEASES = 64
 
 
 class Lease:
-    def __init__(self, file, path, mime, size, release):
+    def __init__(self, file, path, mime, size, expires, first, release):
         self.file, self.path, self.mime, self.size, self.release = file, path, mime, size, release
+        self.expires, self.first = expires, first
 
     def close(self):
         if not self.file.closed:
@@ -45,11 +50,13 @@ class ImageCache:
         self.touches = {}
         self.touch_lock = threading.Lock()
         self.leases = {}
+        self.lease_count = 0
+        self.invalid = {}
         self.lease_lock = threading.Lock()
         self.counters = dict(disk_cache_hits=0, disk_cache_misses=0, disk_cache_writes=0,
                              disk_cache_evicted=0, disk_cache_expired=0, disk_cache_errors=0,
                              disk_cache_skipped=0, disk_cache_evicted_bytes=0,
-                             disk_cache_lookup_timeouts=0)
+                             disk_cache_lookup_timeouts=0, disk_cache_invalidated=0)
 
     async def run(self, fn, *args):
         return await asyncio.get_running_loop().run_in_executor(self.pool, fn, *args)
@@ -73,11 +80,17 @@ class ImageCache:
             CREATE TABLE IF NOT EXISTS entries (
                 key TEXT PRIMARY KEY, scope TEXT NOT NULL, profile TEXT NOT NULL,
                 source_mime TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL,
-                charge INTEGER NOT NULL, expires INTEGER NOT NULL, used INTEGER NOT NULL
+                charge INTEGER NOT NULL, expires INTEGER NOT NULL, used INTEGER NOT NULL,
+                policy TEXT NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS expiry ON entries(expires, key);
             CREATE INDEX IF NOT EXISTS lru ON entries(used, key);
         ''')
+        if 'policy' not in {row[1] for row in self.db.execute('PRAGMA table_info(entries)')}:
+            # Opaque wire keys alone can't prove which policy produced an old row.
+            with self.db:
+                self.db.execute("ALTER TABLE entries ADD COLUMN policy TEXT NOT NULL DEFAULT ''")
+                self.db.execute('UPDATE entries SET expires=0')
         self.used, self.entries = self.db.execute(
             'SELECT coalesce(sum(charge), 0), count(*) FROM entries').fetchone()
 
@@ -122,6 +135,9 @@ class ImageCache:
         task.add_done_callback(self._query_done)
         try:
             lease = await asyncio.wait_for(asyncio.shield(task), LOOKUP_TIMEOUT)
+            if lease and lease.expires <= time.time_ns():
+                lease.close()
+                lease = None
             if lease:
                 self.touch(key)
                 self.counters['disk_cache_hits'] += 1
@@ -146,32 +162,63 @@ class ImageCache:
 
     def _get(self, key, scope, profile, source_mime):
         try:
-            row = self.db.execute('''SELECT scope, profile, source_mime, mime, size, expires
+            row = self.db.execute('''SELECT scope, profile, source_mime, mime, size, expires, policy, charge
                                          FROM entries WHERE key=?''', (key,)).fetchone()
-            now = time.time_ns()
-            if row and row[5] > now and hmac.compare_digest(row[0], scope) and row[1:3] == (profile, source_mime):
-                path = self.path(key)
+            if (not row or row[5] <= time.time_ns() or not hmac.compare_digest(row[0], scope)
+                    or row[1:3] != (profile, source_mime)):
+                return None
+            with self.lease_lock:
+                invalid = self.invalid.get(key) == row[5]
+                if not invalid and self.lease_count >= MAX_LEASES:
+                    self.counters['disk_cache_skipped'] += 1
+                    return None
+            if invalid or row[6] != policy_version(profile, 'image'):
+                self._remove([(key, row[7])], 'disk_cache_invalidated')
+                return None
+            path = self.path(key)
+            try:
+                file = self._open_result(path, row[4])
                 try:
-                    file = path.open('rb')
-                except FileNotFoundError:
-                    pass  # Incomplete publication after a crash: treat it as a miss.
-                else:
-                    keep = False
-                    try:
-                        if os.fstat(file.fileno()).st_size == row[4]:
-                            with self.lease_lock:
-                                self.leases[key] = self.leases.get(key, 0) + 1
-                            keep = True
-                            return Lease(file, path, row[3], row[4], lambda: self._release(key))
-                    finally:
-                        if not keep:
-                            file.close()
+                    # Validate the first read before an HTTP 200 is committed.
+                    first = os.pread(file.fileno(), min(READ_CHUNK, row[4]), 0)
+                    if len(first) != min(READ_CHUNK, row[4]):
+                        raise OSError('truncated image cache result')
+                except BaseException:
+                    file.close()
+                    raise
+            except OSError:
+                self.invalidate(key, row[5])
+                self._remove([(key, row[7])], 'disk_cache_invalidated')
+                return None
+            with self.lease_lock:
+                self.leases[key] = self.leases.get(key, 0) + 1
+                self.lease_count += 1
+            return Lease(file, path, row[3], row[4], row[5], first, lambda: self._release(key))
         except (OSError, sqlite3.Error, TypeError):
             self.counters['disk_cache_errors'] += 1
         return None
 
+    @staticmethod
+    def _open_result(path, size):
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size != size or not size:
+                raise OSError('invalid image cache result')
+            return os.fdopen(fd, 'rb', buffering=0)
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def invalidate(self, key, expires):
+        # Mark the precise generation unreadable even when a response pins it.
+        with self.lease_lock:
+            if len(self.invalid) < MAX_LEASES * 2 or key in self.invalid:
+                self.invalid[key] = expires
+
     def _release(self, key):
         with self.lease_lock:
+            self.lease_count -= 1
             n = self.leases[key] - 1
             if n:
                 self.leases[key] = n
@@ -226,20 +273,42 @@ class ImageCache:
             freed = sum(charge for _, charge in removed)
             self.used -= freed
             self.entries -= len(removed)
+            with self.lease_lock:
+                for key, _ in removed:
+                    self.invalid.pop(key, None)
             self.counters[counter] += len(removed)
             if counter == 'disk_cache_evicted':
                 self.counters['disk_cache_evicted_bytes'] += freed
         return len(removed)
 
-    def _expire(self):
+    def _expire(self, target=None):
         self._flush_touches()
         with self.lease_lock:
             limit = BATCH + len(self.leases)
-        rows = self.db.execute('''SELECT key, charge FROM entries WHERE expires<=?
-                                  ORDER BY expires, key LIMIT ?''', (time.time_ns(), limit)).fetchall()
+            invalid = list(self.invalid.items())
+        invalid_rows = [row for k, expires in invalid for row in self.db.execute(
+            'SELECT key, charge FROM entries WHERE key=? AND expires=?', (k, expires))]
+        removed = self._remove(invalid_rows, 'disk_cache_invalidated')
+        if target is not None and self.used <= target:
+            return removed
+        now = time.time_ns()
+        return removed + self._remove_batch('expires', 'disk_cache_expired', target, limit, now=now)
+
+    def _remove_batch(self, order, counter, target, limit, *, now=None):
+        # Both sort keys have order indexes. Read at most one batch plus the
+        # number of pinned keys; an I/O failure never makes a charge disappear.
+        where, args = ('WHERE expires<=?', (now,)) if now is not None else ('', ())
+        rows = self.db.execute(f'SELECT key, charge FROM entries {where} ORDER BY {order}, key LIMIT ?',
+                               (*args, limit)).fetchall()
+        candidates, remaining = [], 0 if target is None else self.used - target
         with self.lease_lock:
-            candidates = [(k, c) for k, c in rows if k not in self.leases][:BATCH]
-        return self._remove(candidates, 'disk_cache_expired')
+            for key, charge in rows:
+                if key not in self.leases:
+                    candidates.append((key, charge))
+                    remaining -= charge
+                    if len(candidates) >= BATCH or target is not None and remaining <= 0:
+                        break
+        return self._remove(candidates, counter)
 
     async def maintain(self):
         try:
@@ -256,19 +325,11 @@ class ImageCache:
         self._flush_touches()
         with self.lease_lock:
             limit = BATCH + len(self.leases)
-        rows = self.db.execute('SELECT key, charge FROM entries ORDER BY used, key LIMIT ?', (limit,))
-        candidates = []
-        remaining = self.used - target
-        with self.lease_lock:
-            for key, charge in rows:
-                if key not in self.leases:
-                    candidates.append((key, charge))
-                    remaining -= charge
-                    if len(candidates) >= BATCH or remaining <= 0:
-                        break
-        return self._remove(candidates, 'disk_cache_evicted')
+        return self._remove_batch('used', 'disk_cache_evicted', target, limit)
 
     async def _trim(self, target):
+        while self.used > target and await self.run(self._expire, target):
+            pass
         while self.used > target:
             if not await self.run(self._evict, target):
                 return False
@@ -279,25 +340,38 @@ class ImageCache:
         # Account for small-file allocation and index overhead, not just payload.
         return info.st_size, max(info.st_blocks * 512, (info.st_size + BLOCK - 1) // BLOCK * BLOCK) + BLOCK
 
-    def _put(self, source, key, scope, profile, source_mime, mime, created, size, charge):
+    def _check_save(self, key, scope, profile, source_mime, created):
         now = time.time_ns()
         if created + self.ttl_ns <= now:
-            return False
+            return 'skip'
         path = self.path(key)
-        row = self.db.execute('SELECT key, charge, expires, size FROM entries WHERE key=?', (key,)).fetchone()
-        if row and row[2] > now:
+        row = self.db.execute('''SELECT charge, expires, size, scope, profile, source_mime, policy
+                                 FROM entries WHERE key=?''', (key,)).fetchone()
+        with self.lease_lock:
+            invalid = bool(row and self.invalid.get(key) == row[1])
+        if (row and not invalid and row[1] > now
+                and row[3:] == (scope, profile, source_mime, policy_version(profile, 'image'))):
             try:
-                if path.stat().st_size == row[3]:
-                    return True
-            except FileNotFoundError:
+                with self._open_result(path, row[2]):
+                    return 'duplicate'
+            except OSError:
                 pass
-        if row and not self._remove([row[:2]], 'disk_cache_expired'):
+        if row and not self._remove([(key, row[0])], 'disk_cache_expired' if row[1] <= now
+                                    else 'disk_cache_invalidated'):
+            return 'skip'
+        return 'write' if self._has_space() else 'skip'
+
+    def _has_space(self):
+        disk = os.statvfs(self.root)
+        return disk.f_bavail * disk.f_frsize >= self.free_floor
+
+    def _put(self, source, key, scope, profile, source_mime, mime, created, size, charge):
+        now = time.time_ns()
+        if created + self.ttl_ns <= now or not self._has_space():
             return False
         if self.used + charge > self.capacity:
             return False
-        disk = os.statvfs(self.root)
-        if disk.f_bavail * disk.f_frsize < self.free_floor:
-            return False
+        path = self.path(key)
         if not path.parent.exists():
             path.parent.mkdir(mode=0o700)
             self._sync_directory(self.root)
@@ -306,9 +380,11 @@ class ImageCache:
         # Index first, then link the completed spool inode without copying it.
         # The single executor makes publication atomic to cache readers.
         with self.db:
-            self.db.execute('INSERT INTO entries VALUES (?,?,?,?,?,?,?,?,?)',
+            self.db.execute('''INSERT INTO entries
+                (key, scope, profile, source_mime, mime, size, charge, expires, used, policy)
+                VALUES (?,?,?,?,?,?,?,?,?,?)''',
                             (key, scope, profile, source_mime, mime, size, charge,
-                             created + self.ttl_ns, now))
+                             created + self.ttl_ns, now, policy_version(profile, 'image')))
         self.used += charge
         self.entries += 1
         try:
@@ -323,12 +399,16 @@ class ImageCache:
     async def save(self, source, key, scope, profile, source_mime, mime, created):
         try:
             async with self.writer:
+                action = await self.run(self._check_save, key, scope, profile, source_mime, created)
+                if action != 'write':
+                    if action == 'skip':
+                        self.counters['disk_cache_skipped'] += 1
+                    return
                 size, charge = await self.run(self._prepare, source)
                 low = self.capacity - (self.capacity + 9) // 10
                 if charge <= low:
                     if self.used + charge > self.capacity:
                         # Remove enough that the new result still leaves 10% headroom.
-                        await self.run(self._expire)
                         if not await self._trim(low - charge):
                             self.counters['disk_cache_skipped'] += 1
                             return

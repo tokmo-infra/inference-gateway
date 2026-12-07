@@ -72,10 +72,20 @@ async def health(session):
         return await reply.json()
 
 
-async def submit(session, raw, mime='image/png', extra=None):
+def wire_key(raw, mime='image/png'):
+    digest = upload_digest('image', PROFILE, SCOPE, mime)
+    digest.update(base64.b64encode(raw))
+    return digest.hexdigest()
+
+
+async def post_job(session, raw, mime='image/png', extra=None):
     async with session.post(PREFIX+'/v1/jobs', data=raw, headers=headers(mime, **(extra or {}))) as reply:
         assert reply.status == 202, await reply.text()
-        jid = (await reply.json())['id']
+        return (await reply.json())['id']
+
+
+async def submit(session, raw, mime='image/png', extra=None):
+    jid = await post_job(session, raw, mime, extra)
     async with session.get(PREFIX+'/v1/jobs/'+jid+'?wait=1&skip_unchanged=1', headers=headers(mime)) as reply:
         return reply.status, reply.headers.get('X-Media-Type', reply.content_type), await reply.read()
 
@@ -84,9 +94,7 @@ def test_restart_get_and_legacy_post_reuse_and_no_second_encoding():
     async def run(root):
         large = png((4096, 4096))  # Pixel budget triggers resize even below the old lookup threshold.
         assert len(large) < 190_000
-        digest = upload_digest('image', PROFILE, SCOPE, 'image/png')
-        digest.update(base64.b64encode(large))
-        uri = PREFIX+'/v1/lookup/'+digest.hexdigest()+'?wait=1&skip_unchanged=1'
+        uri = PREFIX+'/v1/lookup/'+wire_key(large)+'?wait=1&skip_unchanged=1'
         async with worker(root) as session:
             status, mime, converted = await submit(session, large)
             assert status == 200 and mime == 'image/jpeg' and converted != large
@@ -119,12 +127,110 @@ def test_restart_get_and_legacy_post_reuse_and_no_second_encoding():
 def test_bad_cache_directory_keeps_image_worker_available():
     async def run(root):
         bad = root/'cache'
-        bad.mkdir(mode=0o755)
+        bad.mkdir()
+        bad.chmod(0o755)  # Explicitly override the runner's umask.
         async with worker(root, bad) as session:
             assert 'disk_cache_entries' not in await health(session)
             assert await submit(session, png((32,32))) == (204,'image/png',b'')
     with tempfile.TemporaryDirectory(dir='/tmp', prefix='media-disk-') as tmp:
         asyncio.run(run(Path(tmp)))
+
+
+def test_restored_job_cannot_outlive_disk_expiry():
+    async def run(root):
+        large = png((4096, 4096))
+        key = wire_key(large)
+        uri = PREFIX+'/v1/lookup/'+key
+        async with worker(root) as session:
+            assert (await submit(session, large))[0] == 200
+        dbpath = root/'spool'/'image-cache'/'index-v1.sqlite3'
+        expires = time.time_ns() + 3_000_000_000
+        with sqlite3.connect(dbpath) as db:
+            assert db.execute('UPDATE entries SET expires=? WHERE key=?', (expires, key)).rowcount == 1
+        async with worker(root) as session:
+            jid = await post_job(session, large)
+            assert (await health(session))['disk_cache_hits'] == 1
+            async with session.get(uri, headers=headers()) as reply:
+                assert reply.status == 200
+                await reply.read()
+            await asyncio.sleep(max(0, (expires-time.time_ns()) / 1e9) + .02)
+            for expired in (uri, PREFIX+'/v1/jobs/'+jid):
+                async with session.get(expired, headers=headers()) as reply:
+                    assert reply.status == 404
+            assert (await submit(session, large))[0] == 200
+            assert (await health(session))['converted'] == 1
+    with tempfile.TemporaryDirectory(dir='/tmp', prefix='media-disk-') as tmp:
+        asyncio.run(run(Path(tmp)))
+
+
+def test_valid_duplicate_skips_eviction_and_expired_entries_are_drained_first(tmp_path):
+    async def run():
+        unit = 8192
+        source = tmp_path/'out'
+        source.write_bytes(b'x'*4096)
+        cache = ImageCache(tmp_path/'cache', 100*unit, DEFAULT_TTL, free_floor=0)
+        await cache.start()
+        try:
+            # Victims must span more than a batch of 64. Use a larger source
+            # for the new write while keeping live entries older in LRU order.
+            def key(n):
+                return f'{n:064x}'
+            async def save(n, data=source):
+                await cache.save(data, key(n), SCOPE, PROFILE, 'image/png', 'image/jpeg', time.time_ns())
+            for n in range(100):
+                await save(n)
+            assert cache.used == cache.capacity
+            await save(99)
+            assert cache.used == cache.capacity
+            assert cache.counters['disk_cache_evicted'] == 0
+            assert cache.counters['disk_cache_writes'] == 100
+            with sqlite3.connect(cache.root/'index-v1.sqlite3') as db:
+                db.execute('UPDATE entries SET expires=0 WHERE key>=?', (key(20),))
+            big = tmp_path/'big'
+            big.write_bytes(b'B' * (65*unit-4096))
+            await save(100, big)
+            assert cache.counters['disk_cache_expired'] == 75
+            assert cache.counters['disk_cache_evicted'] == 0
+            assert cache.used == 90*unit
+            assert cache.path(key(0)).exists()
+        finally:
+            await cache.close()
+    asyncio.run(run())
+
+
+def test_retired_policy_and_read_error_are_misses(tmp_path, monkeypatch):
+    async def run():
+        source = tmp_path/'out'
+        source.write_bytes(b'image')
+        root = tmp_path/'cache'
+        key = '0'*64
+        cache = ImageCache(root, 1<<20, DEFAULT_TTL, free_floor=0)
+        async def save():
+            await cache.save(source, key, SCOPE, PROFILE, 'image/png', 'image/jpeg', time.time_ns())
+        async def get():
+            return await cache.get(key, SCOPE, PROFILE, 'image/png')
+        await cache.start()
+        try:
+            await save()
+            lease = await get()
+            assert lease is not None
+            lease.close()
+            monkeypatch.setattr(image_cache, 'policy_version', lambda *_: 'revised-policy')
+            assert await get() is None
+            assert cache.used == 0 and not cache.path(key).exists()
+            await save()
+            with monkeypatch.context() as patch:
+                def unreadable(*_):
+                    raise OSError('injected read failure')
+                patch.setattr(image_cache.os, 'pread', unreadable)
+                assert await get() is None
+            assert cache.used == 0 and cache.counters['disk_cache_invalidated'] == 2
+            await save()
+            cache.path(key).unlink()  # Simulate interruption between row commit and link.
+            assert await get() is None and cache.used == 0
+        finally:
+            await cache.close()
+    asyncio.run(run())
 
 
 def test_lru_frees_ten_percent_by_bytes_and_expired_pins_are_protected(tmp_path):

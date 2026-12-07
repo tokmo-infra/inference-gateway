@@ -29,7 +29,7 @@ from .media_formats import (ANIM_TYPES, IMAGE_PROFILES, IMAGE_TYPES, VIDEO_INPUT
                            KIMI_INPUT, KIMI_VIDEO_INPUT, KIMI_PROCESS_SECONDS, DEEPSEEK_INPUT, DEEPSEEK_PIXELS,
                            DEEPSEEK_PROCESS_SECONDS, DEEPSEEK_QUEUE_SECONDS, DEEPSEEK_DECODE_MEMORY)
 from .video_preprocess import PROFILE as GLM_FRAMES, MAX_INPUT_BYTES as GLM_FRAME_INPUT
-from .image_cache import ImageCache, DEFAULT_MAX_BYTES, DEFAULT_TTL
+from .image_cache import ImageCache, DEFAULT_MAX_BYTES, DEFAULT_TTL, READ_CHUNK
 
 MIB = 1 << 20
 # Resident per-instance limits. Spool reservations include outputs/animation scratch.
@@ -89,6 +89,8 @@ class Job:
     lookup_key: str = ''
     decode_bytes: int = 0
     expiry: asyncio.TimerHandle | None = None
+    cache_expires: int = 0
+    retired: bool = False
 
 
 class Service:
@@ -131,11 +133,31 @@ class Service:
         self.reserved -= amount
 
     def forget(self, job):
-        assert job.finished and not job.readers
-        self.release(job.path, job.charged)
-        self.jobs.pop(job.key)
-        if job.lookup_key:
-            self.lookup_jobs.pop(job.lookup_key, None)
+        assert job.finished and not job.retired
+        job.retired = True
+        if self.jobs.get(job.key) is job:
+            del self.jobs[job.key]
+        if job.lookup_key and self.lookup_jobs.get(job.lookup_key) is job:
+            del self.lookup_jobs[job.lookup_key]
+        if not job.readers:
+            self.release(job.path, job.charged)
+
+    def end_read(self, job):
+        job.readers -= 1
+        if job.retired and not job.readers:
+            self.release(job.path, job.charged)
+
+    @staticmethod
+    def expired(job, now):
+        return bool(job.finished and (now - job.finished >= TTL or
+                    job.cache_expires and job.cache_expires <= time.time_ns()))
+
+    def find_job(self, key):
+        job = self.jobs.get(key)
+        if job and self.expired(job, time.monotonic()):
+            self.forget(job)
+            return None
+        return job
 
     def index(self, job, lookup_key):
         if lookup_key:
@@ -145,7 +167,7 @@ class Service:
     def reap(self):
         now = time.monotonic()
         for job in list(self.jobs.values()):
-            if job.finished and not job.readers and (now - job.finished >= TTL or job.value == 'media_spool_unavailable'):
+            if self.expired(job, now) or (job.finished and not job.readers and job.value == 'media_spool_unavailable'):
                 self.forget(job)
 
     def make_room(self, reservation):
@@ -216,18 +238,19 @@ class Service:
     def persist_image(self, job):
         if not self.image_cache or not job.changed or not job.lookup_key:
             return
+        created = time.time_ns()
+        job.cache_expires = created + self.image_cache.ttl_ns
         if len(self.cache_saves) >= CACHE_SAVES:
             self.image_cache.counters['disk_cache_skipped'] += 1
             return
         job.readers += 1  # Pin the spool result until its disk entry is published.
-        created = time.time_ns()
 
         async def save():
             try:
                 await self.image_cache.save(job.path/'out', job.lookup_key, job.scope,
                                             job.profile, job.mime, job.value, created)
             finally:
-                job.readers -= 1
+                self.end_read(job)
 
         task = asyncio.create_task(save())
         self.cache_saves.add(task)
@@ -236,7 +259,7 @@ class Service:
     def restore_image(self, lease, key, lookup_key, scope, profile, mime, path, reservation):
         # The codec and another upload may have published this key while the
         # lookup was off the event loop. Only create a job when still vacant.
-        if key in self.jobs:
+        if lease.expires <= time.time_ns() or self.find_job(key) is not None:
             return None
         delta = max(0, lease.size - reservation)
         self.make_room(delta)
@@ -252,7 +275,7 @@ class Service:
         # The source file is gone; charge the temporary link at its exact size.
         self.reserved += lease.size - reservation
         job = Job(key, mime, path, 0, lease.size, time.monotonic(), profile, scope,
-                  changed=True, queued=False)
+                  changed=True, queued=False, cache_expires=lease.expires)
         self.jobs[key] = job
         self.index(job, lookup_key)
         self.finish(job, 200, lease.mime)
@@ -474,7 +497,7 @@ class Service:
                 lookup_key = wire_digest.hexdigest()
                 if expected and not hmac.compare_digest(lookup_key, expected):
                     return error('invalid_media_digest', 400)
-            old = self.jobs.get(key)
+            old = self.find_job(key)
             if old is not None and old.status not in (429, 502, 503, 504):
                 self.index(old, lookup_key)
                 self.counters['reused'] += 1
@@ -489,7 +512,7 @@ class Service:
                             return web.json_response({'id': key}, status=202)
                     finally:
                         lease.close()
-                old = self.jobs.get(key)
+                old = self.find_job(key)
                 if old is not None and old.status not in (429, 502, 503, 504):
                     self.index(old, lookup_key)
                     self.counters['reused'] += 1
@@ -505,7 +528,7 @@ class Service:
                     return error('invalid_media', 400)
             # Final deduplication and all admission/ownership changes must be
             # atomic with respect to other uploads, including header probes.
-            old = self.jobs.get(key)
+            old = self.find_job(key)
             if old is not None and old.status not in (429, 502, 503, 504):
                 self.index(old,lookup_key)
                 self.counters['reused'] += 1
@@ -567,44 +590,58 @@ class Service:
     async def lookup(self, request):
         # Key lookup is restricted to the same trusted Shim context. In-flight
         # jobs can be joined; a cached transient error can be retried by POST.
-        job = self.lookup_jobs.get(request.match_info['key'])
+        key = request.match_info['key']
+        job = self.lookup_jobs.get(key)
         scope = request.headers.get('X-Media-Scope', '')
         profile = request.headers.get('X-Media-Profile')
         mime = request.headers.get('X-Media-Type')
         if not re.fullmatch(r'[a-f0-9]{64}', scope):
             return error('media_job_not_found', 404)
         if (job is None or job.status in (429,502,503,504)
-                or job.finished and time.monotonic()-job.finished >= TTL
+                or self.expired(job, time.monotonic())
                 or not hmac.compare_digest(job.scope, scope) or job.profile != profile or job.mime != mime):
             if self.image_cache:
-                lease = await self.image_cache.get(request.match_info['key'], scope, profile, mime)
+                lease = await self.image_cache.get(key, scope, profile, mime)
                 if lease:
                     self.counters['lookup_hit'] += 1
                     self.counters['reused'] += 1
-                    return await self.send_cached(request, lease)
+                    return await self.send_cached(request, key, lease)
             self.counters['lookup_miss'] += 1
             return error('media_job_not_found', 404)
         self.counters['lookup_hit'] += 1
         self.counters['reused'] += 1
         return await self.serve(request, job)
 
-    async def send_cached(self, request, lease):
+    async def send_cached(self, request, key, lease):
         try:
             resp = web.StreamResponse(headers={'Content-Type': lease.mime, 'X-Media-Changed': '1',
                                                'Content-Length': str(lease.size)})
             await resp.prepare(request)
-            while True:
-                read = asyncio.create_task(asyncio.to_thread(lease.file.read, 256 * 1024))
+            data = lease.first
+            offset = 0
+            while data:
+                await resp.write(data)
+                offset += len(data)
+                if offset == lease.size:
+                    break
+                read = asyncio.create_task(asyncio.to_thread(os.pread, lease.file.fileno(),
+                                                              min(READ_CHUNK, lease.size - offset), offset))
                 try:
                     data = await asyncio.shield(read)
+                    if not data:
+                        raise OSError('truncated image cache result')
+                except OSError:
+                    # Headers were already sent. Do not return a partial image
+                    # as valid; a subsequent lookup falls back to POST.
+                    self.image_cache.invalidate(key, lease.expires)
+                    if request.transport:
+                        request.transport.close()
+                    return resp
                 except asyncio.CancelledError:
                     # The executor still owns the file when the client disconnects.
                     with suppress(OSError):
                         await read
                     raise
-                if not data:
-                    break
-                await resp.write(data)
             await resp.write_eof()
             return resp
         finally:
@@ -612,7 +649,7 @@ class Service:
 
     async def result(self, request):
         key = request.match_info['key']
-        job = self.jobs.get(key)
+        job = self.find_job(key)
         if job is None or not hmac.compare_digest(job.scope.encode(), request.headers.get('X-Media-Scope', '').encode()):
             return error('media_job_not_found', 404)
         return await self.serve(request, job)
@@ -631,7 +668,7 @@ class Service:
                 self.image_cache.touch(job.lookup_key)
             return await self.send_result(request, job)
         finally:
-            job.readers -= 1
+            self.end_read(job)
 
     async def send_result(self, request, job):
         if not job.finished:

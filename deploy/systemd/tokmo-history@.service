@@ -1,0 +1,28 @@
+[Unit]
+Description=Local Responses history writer (%i)
+After=local-fs.target
+
+[Service]
+Type=simple
+User=shim
+Group=shim
+UMask=0077
+EnvironmentFile=/etc/shim/history-authority/%i.env
+Environment=SHIM_HISTORY_AUTHORITY_SOCKET=/run/shim-history-%i/history.sock
+Environment=SHIM_HISTORY_DIR=/var/lib/shim-history-%i/history
+ExecStart=/opt/shim-history-authority/bin/tokmo-history-authority serve
+RuntimeDirectory=shim-history-%i
+RuntimeDirectoryMode=0700
+StateDirectory=shim-history-%i
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX
+TimeoutStopSec=infinity
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

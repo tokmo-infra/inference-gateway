@@ -201,7 +201,20 @@ fn append(dir: &Path, v: &Value) -> io::Result<()> {
     {
         return Err(io::Error::other("unsafe ledger file"));
     }
-    fs2::FileExt::try_lock_exclusive(&file)?;
+    // Compatible ingress generations append to the same local daily ledger during
+    // drain. Only the dedicated ledger thread waits; an abandoned lock cannot
+    // stall shutdown indefinitely. Do not retry a write once it has started.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => break,
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted)
+                && std::time::Instant::now() < until => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            Err(e) => return Err(e),
+        }
+    }
     let end = file.metadata()?.len();
     let mut line = serde_json::to_vec(v)?;
     line.push(b'\n');
@@ -215,6 +228,28 @@ fn append(dir: &Path, v: &Value) -> io::Result<()> {
 #[cfg(test)]
 mod drain_tests {
     use super::*;
+
+    #[test]
+    fn overlapping_generations_append_once_to_the_same_daily_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        append(tmp.path(), &Value::from(0)).unwrap();
+        let path = fs::read_dir(tmp.path()).unwrap().next().unwrap().unwrap().path();
+        let held = fs::File::open(&path).unwrap();
+        fs2::FileExt::lock_exclusive(&held).unwrap();
+        let a = Ledger::start(tmp.path().into()).unwrap();
+        let b = Ledger::start(tmp.path().into()).unwrap();
+        for n in 1..=300 {
+            (if n % 2 == 0 { &a } else { &b }).submit(Value::from(n));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        drop(held);
+        drop((a, b));
+        let mut rows: Vec<u64> = fs::read_to_string(path).unwrap().lines()
+            .map(|line| serde_json::from_str(line).unwrap()).collect();
+        rows.sort_unstable();
+        assert_eq!(rows, (0..=300).collect::<Vec<_>>());
+    }
 
     #[test]
     fn pending_includes_queued_rows_and_excludes_rejected_submissions() {

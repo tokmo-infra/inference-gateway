@@ -1,0 +1,494 @@
+//! Local Responses history authority. Ingress still authenticates callers and derives scopes.
+use super::{
+    LocalHistory, MAX_HISTORY, Result, digest, full, is_hex, missing, parse_id, too_large,
+    unavailable, valid_node, verify,
+};
+use crate::wg_history_domain::Domain;
+use fs2::FileExt;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    fs::{self, File, OpenOptions},
+    future::Future,
+    io::{self, Read, Write},
+    os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{UnixListener, UnixStream},
+    sync::Semaphore,
+    task::JoinSet,
+    time::timeout,
+};
+
+type StartupError = Box<dyn std::error::Error + Send + Sync>;
+const MAGIC: [u8; 4] = *b"THA1";
+const TIMEOUT: Duration = Duration::from_secs(12);
+const LIMIT: usize = MAX_HISTORY + 8192;
+const SLOTS: usize = 4;
+const SEAL: &str = ".history-authority-v1";
+
+/// CreateNew never adopts a directory. Existing never creates a database or seal.
+#[derive(Clone, Copy)]
+pub enum Init {
+    CreateNew,
+    Existing,
+}
+
+pub struct Config {
+    pub socket: PathBuf,
+    pub directory: PathBuf,
+    pub owner: String,
+    pub key: Vec<u8>,
+    pub identity_key: Option<Vec<u8>>,
+    pub capacity: u64,
+    pub init: Init,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    op: String,
+    args: Vec<Value>,
+}
+#[derive(Deserialize, Serialize)]
+enum Response {
+    Ok(Value),
+    Error(u16),
+}
+
+struct Auth(String);
+impl Auth {
+    fn new(owner: &str, key: &[u8], identity: Option<&[u8]>) -> Result<Self> {
+        let valid_key = |k: &[u8]| (32..=4096).contains(&k.len());
+        if !valid_node(owner) || !valid_key(key) || identity.is_some_and(|k| !valid_key(k)) {
+            return Err(unavailable());
+        }
+        let identity = identity.map_or_else(
+            || "bearer".to_owned(),
+            |k| digest(k, b"uds-identity/v1", owner.as_bytes()),
+        );
+        let binding = format!("{owner}\0{identity}");
+        Ok(Self(digest(key, b"uds-authority/v1", binding.as_bytes())))
+    }
+    fn sign(&self, label: &[u8], data: &[u8]) -> String {
+        digest(self.0.as_bytes(), label, data)
+    }
+    fn check(&self, label: &[u8], data: &[u8], tag: &[u8]) -> bool {
+        std::str::from_utf8(tag)
+            .is_ok_and(|tag| is_hex(tag, 64) && verify(self.0.as_bytes(), label, data, tag))
+    }
+    async fn authenticate_client(&self, io: &mut UnixStream) -> io::Result<()> {
+        let mut magic = [0; 4];
+        io.read_exact(&mut magic).await?;
+        if magic != MAGIC {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut challenge = [0; 32];
+        io.read_exact(&mut challenge[..16]).await?;
+        challenge[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        io.write_all(&challenge[16..]).await?;
+        io.write_all(self.sign(b"uds-server/v1", &challenge).as_bytes())
+            .await?;
+        let mut proof = [0; 64];
+        io.read_exact(&mut proof).await?;
+        if !self.check(b"uds-client/v1", &challenge, &proof) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+    async fn authenticate_server(&self, io: &mut UnixStream) -> io::Result<()> {
+        let mut challenge = [0; 32];
+        challenge[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        io.write_all(&MAGIC).await?;
+        io.write_all(&challenge[..16]).await?;
+        io.read_exact(&mut challenge[16..]).await?;
+        let mut proof = [0; 64];
+        io.read_exact(&mut proof).await?;
+        if !self.check(b"uds-server/v1", &challenge, &proof) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        io.write_all(self.sign(b"uds-client/v1", &challenge).as_bytes())
+            .await
+    }
+}
+
+fn uid() -> u32 {
+    unsafe { libc::geteuid() }
+}
+fn peer_ok(io: &UnixStream) -> bool {
+    io.peer_cred().is_ok_and(|p| p.uid() == uid())
+}
+
+// Canonicalize the parent only. Refuse a symlink at the socket itself and
+// parent directories that another local principal can replace or modify.
+fn private_path(path: &Path) -> io::Result<PathBuf> {
+    if !path.is_absolute() || path.file_name().is_none() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let dir = path.parent().unwrap().canonicalize()?;
+    for (depth, ancestor) in dir.ancestors().enumerate() {
+        let m = ancestor.symlink_metadata()?;
+        if !m.is_dir()
+            || if depth == 0 {
+                m.uid() != uid() || m.mode() & 0o077 != 0
+            } else {
+                m.uid() != 0 && m.uid() != uid() || m.mode() & 0o022 != 0 && m.mode() & 0o1000 == 0
+            }
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+    }
+    Ok(dir.join(path.file_name().unwrap()))
+}
+fn socket_metadata(path: &Path) -> io::Result<fs::Metadata> {
+    let m = path.symlink_metadata()?;
+    if !m.file_type().is_socket() || m.uid() != uid() || m.mode() & 0o777 != 0o600 || m.nlink() != 1
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(m)
+}
+fn private_file(path: &Path, create: bool, write: bool, exclusive: bool) -> io::Result<File> {
+    let f = OpenOptions::new()
+        .read(true)
+        .write(write)
+        .create(create && !exclusive)
+        .create_new(exclusive)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let m = f.metadata()?;
+    if !m.is_file() || m.uid() != uid() || m.mode() & 0o077 != 0 || m.nlink() != 1 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(f)
+}
+
+async fn recv(io: &mut UnixStream) -> io::Result<Vec<u8>> {
+    let size = io.read_u32().await? as usize;
+    if size == 0 || size > LIMIT {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut bytes = vec![0; size];
+    io.read_exact(&mut bytes).await?;
+    Ok(bytes)
+}
+async fn send(io: &mut UnixStream, bytes: &[u8]) -> io::Result<()> {
+    io.write_u32(bytes.len() as u32).await?;
+    io.write_all(bytes).await
+}
+
+pub(super) struct Client {
+    socket: PathBuf,
+    auth: Auth,
+    slots: Semaphore,
+}
+impl Client {
+    pub(super) fn new(
+        socket: PathBuf,
+        owner: String,
+        key: &[u8],
+        identity: Option<&[u8]>,
+    ) -> Result<Self> {
+        Ok(Self {
+            socket,
+            auth: Auth::new(&owner, key, identity)?,
+            slots: Semaphore::new(SLOTS),
+        })
+    }
+    pub(super) async fn call(&self, op: &str, args: Vec<Value>) -> Result<Value> {
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        let _slot = tokio::time::timeout_at(deadline, self.slots.acquire())
+            .await
+            .map_err(|_| unavailable())?
+            .map_err(|_| unavailable())?;
+        let request = Request {
+            op: op.to_owned(),
+            args,
+        };
+        let bytes = serde_json::to_vec(&request).map_err(|_| unavailable())?;
+        if bytes.len() > LIMIT {
+            return Err(too_large());
+        }
+        let result = tokio::time::timeout_at(deadline, async {
+            // Validate on every connection, including after an authority restart.
+            let path = private_path(&self.socket)?;
+            socket_metadata(&path)?;
+            let mut io = UnixStream::connect(path).await?;
+            if !peer_ok(&io) {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            self.auth.authenticate_server(&mut io).await?;
+            send(&mut io, &bytes).await?;
+            recv(&mut io).await
+        })
+        .await
+        .map_err(|_| unavailable())?
+        .map_err(|_| unavailable())?;
+        match serde_json::from_slice(&result).map_err(|_| unavailable())? {
+            Response::Ok(value) if op != "hello" || value.as_u64() == Some(1) => Ok(value),
+            Response::Error(404) => Err(missing()),
+            Response::Error(413) => Err(too_large()),
+            Response::Error(507) => Err(full()),
+            _ => Err(unavailable()),
+        }
+    }
+}
+
+struct Socket {
+    path: PathBuf,
+    _lock: File,
+    inode: Option<(u64, u64)>,
+}
+impl Drop for Socket {
+    fn drop(&mut self) {
+        if self
+            .path
+            .symlink_metadata()
+            .is_ok_and(|m| self.inode == Some((m.dev(), m.ino())))
+        {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+impl Socket {
+    async fn bind(path: &Path) -> std::result::Result<(Self, UnixListener), StartupError> {
+        let path = private_path(path)?;
+        let lock = private_file(
+            &path.parent().unwrap().join(".history-socket.lock"),
+            true,
+            true,
+            false,
+        )?;
+        FileExt::try_lock_exclusive(&lock)?;
+        match socket_metadata(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Ok(_) => match timeout(Duration::from_secs(1), UnixStream::connect(&path)).await {
+                Ok(Err(e)) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                    fs::remove_file(&path)?
+                }
+                _ => return Err("history authority socket is already in use".into()),
+            },
+            Err(e) => return Err(e.into()),
+        }
+        let listener = UnixListener::bind(&path)?;
+        let mut socket = Self {
+            path,
+            _lock: lock,
+            inode: None,
+        };
+        let meta = socket.path.symlink_metadata()?;
+        socket.inode = Some((meta.dev(), meta.ino()));
+        fs::set_permissions(&socket.path, fs::Permissions::from_mode(0o600))?;
+        Ok((socket, listener))
+    }
+}
+
+struct Store {
+    db: LocalHistory,
+    // Drop the DB and its responses.lock before releasing the generation locks.
+    _seal: File,
+    _wg_owner: Option<File>,
+}
+impl Store {
+    fn open(config: Config, auth: &Auth) -> std::result::Result<Self, StartupError> {
+        let dir = private_path(&config.directory)?;
+        let create = matches!(config.init, Init::CreateNew);
+        let wg_owner = if config.owner.starts_with("wgnew") {
+            Some(if create {
+                Domain::lock_new(dir.clone(), config.owner)?
+            } else {
+                Domain::lock_existing(dir.clone(), config.owner)?
+            })
+        } else {
+            if create {
+                fs::DirBuilder::new().mode(0o700).create(&dir)?;
+            } else {
+                let meta = dir.symlink_metadata()?;
+                if !meta.is_dir() || meta.uid() != uid() || meta.mode() & 0o077 != 0 {
+                    return Err("unsafe history authority directory".into());
+                }
+            }
+            None
+        };
+        let mut seal = private_file(&dir.join(SEAL), create, create, create)?;
+        FileExt::try_lock_exclusive(&seal)?;
+        if !create {
+            let mut got = Vec::new();
+            (&mut seal).take(65).read_to_end(&mut got)?;
+            if !auth.check(b"uds-disk-generation/v1", b"", &got) {
+                return Err("history authority generation/key mismatch".into());
+            }
+        }
+        let db = LocalHistory::open_inner(&dir, config.capacity, 86400., true, create)?;
+        if create {
+            seal.write_all(auth.sign(b"uds-disk-generation/v1", b"").as_bytes())?;
+            seal.sync_all()?;
+            File::open(&dir)?.sync_all()?;
+            File::open(dir.parent().unwrap())?.sync_all()?;
+        }
+        Ok(Self {
+            db,
+            _seal: seal,
+            _wg_owner: wg_owner,
+        })
+    }
+}
+
+/// Owns the socket, generation seal, responses.lock, and any WG marker for its lifetime.
+/// Use an absolute 0600 socket in a precreated private directory owned by the
+/// same dedicated UID as the connecting gateways. No TCP listener is provided.
+pub struct Authority {
+    listener: UnixListener,
+    _socket: Socket,
+    store: Arc<Mutex<Store>>,
+    owner: Arc<str>,
+    auth: Arc<Auth>,
+}
+impl Authority {
+    /// Provision a new generation without accepting any RPCs.
+    pub async fn initialize(config: Config) -> std::result::Result<(), StartupError> {
+        if !matches!(config.init, Init::CreateNew) {
+            return Err("authority initialization requires CreateNew".into());
+        }
+        let authority = Self::bind(config).await?;
+        drop(authority);
+        Ok(())
+    }
+
+    pub async fn bind(config: Config) -> std::result::Result<Self, StartupError> {
+        let owner = Arc::from(config.owner.as_str());
+        let auth = Arc::new(Auth::new(
+            &config.owner,
+            &config.key,
+            config.identity_key.as_deref(),
+        )?);
+        let (socket, listener) = Socket::bind(&config.socket).await?;
+        let store = {
+            let auth = auth.clone();
+            tokio::task::spawn_blocking(move || Store::open(config, &auth)).await??
+        };
+        Ok(Self {
+            listener,
+            _socket: socket,
+            store: Arc::new(Mutex::new(store)),
+            owner,
+            auth,
+        })
+    }
+
+    pub async fn serve_until(self, shutdown: impl Future<Output = ()>) -> io::Result<()> {
+        let slots = Arc::new(Semaphore::new(SLOTS));
+        let mut tasks = JoinSet::new();
+        let mut tick = tokio::time::interval(Duration::from_secs(30));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tick.tick().await;
+        tokio::pin!(shutdown);
+        let outcome = loop {
+            tokio::select! {
+                _ = &mut shutdown => break Ok(()),
+                _ = tasks.join_next(), if !tasks.is_empty() => (),
+                _ = tick.tick() => {
+                    if let Ok(slot) = slots.clone().try_acquire_owned() {
+                        let store = self.store.clone();
+                        tasks.spawn_blocking(move || {
+                            let _slot = slot;
+                            if let Ok(mut store) = store.lock() {
+                                let _ = store.db.dispatch("cleanup", &[]);
+                            }
+                        });
+                    }
+                }
+                (accepted, slot) = async {
+                    let slot = slots.clone().acquire_owned().await.expect("authority slots stay open");
+                    (self.listener.accept().await, slot)
+                } => {
+                    let (io, _) = match accepted {
+                        Ok(pair) => pair,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => break Err(e),
+                    };
+                    if peer_ok(&io) {
+                        let (auth, store, owner) = (self.auth.clone(), self.store.clone(), self.owner.clone());
+                        tasks.spawn(async move {
+                            let _ = serve_one(io, auth, store, owner, slot).await;
+                        });
+                    }
+                }
+            }
+        };
+        drop(self.listener);
+        while tasks.join_next().await.is_some() {}
+        outcome
+    }
+}
+
+async fn serve_one(
+    mut io: UnixStream,
+    auth: Arc<Auth>,
+    store: Arc<Mutex<Store>>,
+    owner: Arc<str>,
+    slot: tokio::sync::OwnedSemaphorePermit,
+) -> io::Result<()> {
+    let bytes = timeout(TIMEOUT, async {
+        auth.authenticate_client(&mut io).await?;
+        recv(&mut io).await
+    })
+    .await??;
+    // Once received, dispatch owns the permit and the DB even if the client
+    // disconnects or times out. Never try a second writer or replay the write.
+    let (bytes, _slot) = tokio::task::spawn_blocking(move || {
+        let result = serde_json::from_slice(&bytes)
+            .map_err(|_| unavailable())
+            .and_then(|request| dispatch(&store, &owner, request));
+        let reply = result.map_or_else(|e| Response::Error(e.status), Response::Ok);
+        let mut bytes = serde_json::to_vec(&reply)?;
+        if bytes.len() > LIMIT {
+            bytes = serde_json::to_vec(&Response::Error(413))?;
+        }
+        Ok::<_, serde_json::Error>((bytes, slot))
+    })
+    .await??;
+    timeout(TIMEOUT, send(&mut io, &bytes)).await?
+}
+
+fn dispatch(store: &Mutex<Store>, owner: &str, request: Request) -> Result<Value> {
+    let Request { op, args } = request;
+    if op == "hello" && args.is_empty() {
+        return Ok(Value::from(1));
+    }
+    if !(matches!(op.as_str(), "room" | "read") && args.len() == 3
+        || op == "write" && args.len() == 6)
+    {
+        return Err(unavailable());
+    }
+    let (id_owner, root) = args[0].as_str().and_then(parse_id).ok_or_else(missing)?;
+    if !args[1].as_str().is_some_and(|s| is_hex(s, 64))
+        || !args[2]
+            .as_str()
+            .is_some_and(|s| !s.is_empty() && s.chars().count() <= 256)
+    {
+        return Err(missing());
+    }
+    // An imported ID retains its original owner. Only the exact existing
+    // parent and scope can authorize a continuation; no foreign roots are issued.
+    if op == "room" && id_owner != owner
+        || op == "write"
+            && if args[3].is_null() {
+                id_owner != owner
+            } else {
+                args[3].as_str().and_then(parse_id) != Some((id_owner, root))
+            }
+    {
+        return Err(missing());
+    }
+    store
+        .lock()
+        .map_err(|_| unavailable())?
+        .db
+        .dispatch(&op, &args)
+}

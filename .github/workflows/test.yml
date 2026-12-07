@@ -30,7 +30,13 @@ jobs:
       - if: matrix.python == '3.12'
         run: cargo +1.95.0 test --workspace --locked
       - if: matrix.python == '3.12'
-        run: cargo +1.95.0 build --locked --bin tokmo-gateway
+        run: cargo +1.95.0 build --locked --bin tokmo-gateway --bin tokmo-history-authority
+      - if: matrix.python == '3.12'
+        name: Black-box history authority rollout
+        run: >-
+          python tests/fixtures/history_authority_rollout.py
+          --gateway-a target/debug/tokmo-gateway
+          --authority target/debug/tokmo-history-authority
       - if: matrix.python == '3.12'
         run: python tests/fixtures/kimi_history_smoke.py target/debug/tokmo-gateway
       - if: matrix.python == '3.12'

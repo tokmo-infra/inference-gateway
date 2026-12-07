@@ -7,3 +7,4 @@ pub mod media;
 pub mod models;
 pub mod protocol;
 pub mod transport;
+pub mod wg_history_domain;

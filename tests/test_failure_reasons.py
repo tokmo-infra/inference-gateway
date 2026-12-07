@@ -2,6 +2,7 @@
 import asyncio
 import json
 from pathlib import Path
+import time
 
 import pytest
 from aiohttp import web
@@ -190,4 +191,95 @@ def test_content_shape_distinguishes_router_failures_without_changing_requests(t
                 await asyncio.sleep(.08)
                 found, _ = await records(client, 4)
                 assert len(found) == 4  # successful requests do not acquire a log record
+    asyncio.run(run())
+
+
+async def budget_metrics(client, **expected):
+    for _ in range(150):
+        async with await client.get('/metrics') as response:
+            assert response.status == 200
+            metrics = dict(line.split() for line in (await response.text()).splitlines()
+                           if line.startswith('shim_failure_reason_'))
+        if all(metrics.get('shim_failure_reason_' + k) == str(v) for k, v in expected.items()):
+            return
+        await asyncio.sleep(.02)
+    raise AssertionError(f'expected {expected}, got {metrics}')
+
+
+@pytest.fixture
+def reason_budget(tmp_path, monkeypatch, rust_environment):
+    directory = tmp_path / 'reasons'
+    directory.mkdir(mode=0o700)
+    monkeypatch.setenv('SHIM_FAILURE_REASON_DIR', str(directory))
+    monkeypatch.setenv('SHIM_FAILURE_LOG_ENABLE', '0')
+    monkeypatch.setattr(shim, 'rules', lambda: {
+        'model_routes': {'model': 'http://127.0.0.1:9'},
+        'backend_bindings': {'model': binding()},
+    })
+    return directory
+
+
+async def emit_failure(client):
+    async with await client.post('/v1/chat/completions', data=b'{',
+                                 headers={'Content-Type': 'application/json'}) as response:
+        assert response.status == 400
+        await response.read()
+
+
+@pytest.mark.parametrize('mib', [None, '1', '32', '1024', '', '0', '+32', '32 ', '32MiB',
+                                 '1025', '18446744073709551616', '\udcff'])
+def test_reason_budget_parsing_and_metrics(mib, reason_budget, monkeypatch):
+    if mib is None:
+        monkeypatch.delenv('SHIM_FAILURE_REASON_MAX_MIB', raising=False)
+    else:
+        monkeypatch.setenv('SHIM_FAILURE_REASON_MAX_MIB', mib)
+    configured = {None: 1024, '1': 1, '32': 32, '1024': 1024}.get(mib, 0)
+
+    async def run():
+        async with RustClient({}) as client:
+            await emit_failure(client)
+            await budget_metrics(client, max_bytes=configured << 20, persistent=1,
+                                 writer_available=int(configured != 0), written_total=int(configured != 0),
+                                 dropped_total=int(configured == 0), write_errors_total=int(configured == 0))
+            assert bool(list(reason_budget.glob('failure-*.jsonl'))) == bool(configured)
+            if not configured:
+                assert not list(reason_budget.iterdir())
+                stderr = Path(client.log.name).read_text()
+                assert 'SHIM_FAILURE_REASON_MAX_MIB must be a decimal integer' in stderr
+                assert '[shim failure]' not in stderr
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('preexisting_bytes', [(32 << 20) + 1, 32 << 20])
+def test_reason_budget_preserves_overlimit_store_but_rotates_at_limit(
+        preexisting_bytes, reason_budget, monkeypatch):
+    monkeypatch.setenv('SHIM_FAILURE_REASON_MAX_MIB', '32')
+    # Recognizable, nonexpired sparse segment. Startup must not silently evict it.
+    segment = reason_budget / f'failure-{int(time.time())}-{"0" * 32}.jsonl'
+    with segment.open('wb') as file:
+        file.write(b'preserve me\n')
+        file.truncate(preexisting_bytes)
+    segment.chmod(0o600)
+    over = preexisting_bytes > 32 << 20
+
+    async def run():
+        async with RustClient({}) as client:
+            assert segment.stat().st_size == preexisting_bytes
+            await emit_failure(client)
+            await budget_metrics(client, max_bytes=32 << 20, writer_available=int(not over),
+                                 written_total=int(not over), dropped_total=int(over),
+                                 write_errors_total=int(over), pruned_files_total=int(not over),
+                                 pruned_bytes_total=0 if over else preexisting_bytes)
+            if over:
+                assert list(reason_budget.glob('failure-*.jsonl')) == [segment]
+                assert segment.stat().st_size == preexisting_bytes
+                with segment.open('rb') as file:
+                    assert file.readline() == b'preserve me\n'
+                stderr = Path(client.log.name).read_text()
+                assert 'existing failure reason files exceed the configured budget' in stderr
+                assert '[shim failure]' not in stderr
+            else:
+                assert not segment.exists()
+                segments = list(reason_budget.glob('failure-*.jsonl'))
+                assert len(segments) == 1 and 0 < segments[0].stat().st_size <= 32 << 20
     asyncio.run(run())

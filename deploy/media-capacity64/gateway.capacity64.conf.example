@@ -1,0 +1,4 @@
+# For the reviewed candidate Rust gateway unit only. Keep its existing CPU
+# affinity, limits, listener/selector, rules, ledger and history settings.
+[Service]
+EnvironmentFile=/etc/shim-media/image-capacity64.env

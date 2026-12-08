@@ -843,6 +843,7 @@ class Service:
             'max_running':self.max_running,'max_queued':self.max_queued,'reserved_bytes':self.reserved,
             'decode_reserved_bytes':self.decode_bytes,'max_decode_reserved_bytes':self.max_decode_bytes,
             'decode_budget_bytes':self.decode_budget,
+            'waiting_for_decode_budget':sum(j.decode_bytes > self.decode_budget - self.decode_bytes for j in self.queue),
             **self.counters, **(self.media_cache.health() if self.media_cache else {})})
 
 

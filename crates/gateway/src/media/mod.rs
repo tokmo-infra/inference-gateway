@@ -206,7 +206,7 @@ pub fn inline_key(
     Ok(hex::encode(digest.finalize()))
 }
 
-// At most one speculative image per process, independent of the worker's global limits.
+// One speculative image per process, or four with the expanded image profile.
 static EXTRA_IMAGE_LANE: Semaphore = Semaphore::const_new(1);
 static EXPANDED_IMAGE_LANES: Semaphore = Semaphore::const_new(4);
 struct Candidate {
@@ -275,7 +275,7 @@ impl Adapter {
         };
         let tokens = Arc::new(Semaphore::new(if expanded { 64 } else { 30 }));
         let video_tokens = if expanded {
-            Arc::new(Semaphore::new(6))
+            Arc::new(Semaphore::new(30))
         } else {
             tokens.clone()
         };

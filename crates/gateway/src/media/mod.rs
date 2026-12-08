@@ -208,6 +208,7 @@ pub fn inline_key(
 
 // At most one speculative image per process, independent of the worker's global limits.
 static EXTRA_IMAGE_LANE: Semaphore = Semaphore::const_new(1);
+static EXPANDED_IMAGE_LANES: Semaphore = Semaphore::const_new(4);
 struct Candidate {
     slot: Slot,
     mode: String,
@@ -242,6 +243,8 @@ pub struct Adapter {
     client: Option<reqwest::Client>,
     video: bool,
     tokens: Arc<Semaphore>,
+    video_tokens: Arc<Semaphore>,
+    expanded: bool,
 }
 impl Adapter {
     pub fn new(enabled: bool, video: bool, socket: &str) -> Result<Self> {
@@ -259,10 +262,29 @@ impl Adapter {
         } else {
             None
         };
+        let expanded = match std::env::var("SHIM_MEDIA_IMAGE_CAPACITY").as_deref() {
+            Ok("64") => true,
+            Err(&std::env::VarError::NotPresent) | Ok("16") => false,
+            _ => {
+                return Err(error(
+                    "invalid_media_capacity",
+                    500,
+                    "SHIM_MEDIA_IMAGE_CAPACITY",
+                ));
+            }
+        };
+        let tokens = Arc::new(Semaphore::new(if expanded { 64 } else { 30 }));
+        let video_tokens = if expanded {
+            Arc::new(Semaphore::new(6))
+        } else {
+            tokens.clone()
+        };
         Ok(Self {
             client,
             video,
-            tokens: Arc::new(Semaphore::new(30)),
+            tokens,
+            video_tokens,
+            expanded,
         })
     }
     async fn read_result(
@@ -376,19 +398,21 @@ impl Adapter {
         if url.len() - offset > ((limit + 2) / 3) * 4 {
             return Err(error("media_too_large", 413, path));
         }
+        let tokens = if kind == "video" {
+            &self.video_tokens
+        } else {
+            &self.tokens
+        };
         let _permit = if kimi {
-            self.tokens
+            tokens
                 .clone()
                 .try_acquire_owned()
                 .map_err(|_| error("media_queue_full", 429, path))?
         } else {
-            tokio::time::timeout(
-                Duration::from_millis(200),
-                self.tokens.clone().acquire_owned(),
-            )
-            .await
-            .map_err(|_| error("media_queue_full", 503, path))?
-            .map_err(|_| error("media_worker_unavailable", 503, path))?
+            tokio::time::timeout(Duration::from_millis(200), tokens.clone().acquire_owned())
+                .await
+                .map_err(|_| error("media_queue_full", 503, path))?
+                .map_err(|_| error("media_worker_unavailable", 503, path))?
         };
         let mut headers = http::HeaderMap::new();
         for (name, value) in [
@@ -686,7 +710,13 @@ impl Adapter {
                 && current.small_jpeg(body)
                 && candidates.peek().is_some_and(|next| next.small_jpeg(body))
             {
-                EXTRA_IMAGE_LANE.try_acquire().ok()
+                (if self.expanded {
+                    &EXPANDED_IMAGE_LANES
+                } else {
+                    &EXTRA_IMAGE_LANE
+                })
+                .try_acquire()
+                .ok()
             } else {
                 None
             };

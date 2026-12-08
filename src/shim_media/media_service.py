@@ -603,7 +603,7 @@ class Service:
                                  413 if str(exc) == 'media_source_pixels_exceeded' else 400)
                 except Exception:
                     return error('invalid_media', 400)
-            elif self.args.kind == 'image' and not kimi_image and self.decode_budget > DEEPSEEK_DECODE_MEMORY:
+            elif self.args.kind == 'image' and not kimi_image:
                 # Charge generic and GLM codecs to the same pool, including resize and
                 # format conversion. Keep authoritative format checks in the codec.
                 try:
@@ -843,6 +843,7 @@ class Service:
             'max_running':self.max_running,'max_queued':self.max_queued,'reserved_bytes':self.reserved,
             'decode_reserved_bytes':self.decode_bytes,'max_decode_reserved_bytes':self.max_decode_bytes,
             'decode_budget_bytes':self.decode_budget,
+            'waiting_for_decode_budget':sum(j.decode_bytes > self.decode_budget - self.decode_bytes for j in self.queue),
             **self.counters, **(self.media_cache.health() if self.media_cache else {})})
 
 

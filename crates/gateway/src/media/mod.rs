@@ -232,12 +232,6 @@ impl Candidate {
         .as_str()
         .unwrap()
     }
-    fn small_jpeg(&self, body: &Value) -> bool {
-        self.kind == "image" && self.mime == "image/jpeg" && {
-            let encoded = &self.url(body)[self.offset..];
-            encoded.len() <= 1024 * 1024 && encoded.starts_with("/9j/")
-        }
-    }
 }
 pub struct Adapter {
     client: Option<reqwest::Client>,
@@ -707,8 +701,8 @@ impl Adapter {
         while let Some(current) = candidates.next() {
             let lane = if prefetched.is_none()
                 && self.tokens.available_permits() >= 16
-                && current.small_jpeg(body)
-                && candidates.peek().is_some_and(|next| next.small_jpeg(body))
+                && current.kind == "image"
+                && candidates.peek().is_some_and(|next| next.kind == "image")
             {
                 (if self.expanded {
                     &EXPANDED_IMAGE_LANES

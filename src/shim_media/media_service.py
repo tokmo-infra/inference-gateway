@@ -110,7 +110,7 @@ class Service:
         self.spool = spool
         _, _, self.wait, self.timeout, self.max_input, self.reservation, self.max_spool = DEFAULT[cfg.kind]
         scale = getattr(cfg, 'image_capacity', 16) // 16 if cfg.kind == 'image' else 1
-        self.decode_budget = DEEPSEEK_DECODE_MEMORY * scale
+        self.decode_budget = 16 * 1024 * MIB if scale == 4 else DEEPSEEK_DECODE_MEMORY
         self.max_spool *= scale
         self.queue = deque()
         self.available = asyncio.Event()

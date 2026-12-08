@@ -4,15 +4,18 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import errno
 import fcntl
+import hashlib
 import hmac
+import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import stat
 import threading
 import time
 
-from .media_formats import policy_version
+from .media_formats import KIMI_INPUT, policy_version
 
 
 DEFAULT_MAX_BYTES = 128 * 2**30
@@ -23,13 +26,52 @@ BLOCK = 4096
 LOOKUP_TIMEOUT = 0.050
 READ_CHUNK = 256 * 1024
 MAX_LEASES = 64
+MAX_RECEIPT_LEASES = 8
+RECEIPT_VERSION = 1
+MAX_RECEIPT_BYTES = 1024
+RECEIPT_KIND = 'image-receipt'
+
+
+def receipt_key(wire_key):
+    # Old workers address only hex wire keys. Keep receipts in the same LRU
+    # with an unreachable key, directory and kind, without changing SQLite.
+    return 'r' + wire_key
+
+
+def _receipt_bytes(key, scope, profile, mime, created, digest, size):
+    payload = json.dumps(dict(version=RECEIPT_VERSION, kind='image', key=key, scope=scope,
+                              profile=profile, mime=mime, policy=policy_version(profile, 'image'),
+                              created=created, digest=digest, size=size),
+                         sort_keys=True, separators=(',', ':')).encode()
+    return hashlib.sha256(payload).digest() + payload
+
+
+def _read_receipt(data, key, scope, profile, mime, created, source):
+    # The directory is private; the checksum detects damage, including within
+    # a same-size record. The contents must also bind to this index generation.
+    checksum, payload = data[:32], data[32:]
+    if not hmac.compare_digest(checksum, hashlib.sha256(payload).digest()):
+        raise OSError('invalid image validation receipt checksum')
+    try:
+        fields = json.loads(payload)
+        digest, size = fields['digest'], fields['size']
+        if (not isinstance(digest, str) or not re.fullmatch(r'[a-f0-9]{64}', digest)
+                or type(size) is not int or not 0 < size <= KIMI_INPUT
+                or data != _receipt_bytes(key, scope, profile, mime, created, digest, size)
+                or (source is not None and (digest, size) != source)):
+            raise ValueError('validation receipt does not match its source')
+    except (ValueError, KeyError, TypeError, RecursionError) as exc:
+        raise OSError('invalid image validation receipt') from exc
+    return size
 
 
 class Lease:
-    def __init__(self, file, path, mime, size, created, expires, changed, release):
+    def __init__(self, file, path, mime, size, created, expires, changed, release, *, receipt=False):
         self.file, self.path, self.mime, self.size, self.release = file, path, mime, size, release
         self.created, self.expires, self.first = created, expires, None
         self.changed = changed
+        self.receipt = receipt
+        self.source_size = None  # Filled only by a successfully checked receipt read.
 
     def close(self):
         if not self.file.closed:
@@ -46,8 +88,8 @@ class MediaCache:
         self.ttl_ns = int(ttl * 1e9)
         self.free_floor = free_floor
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='media-cache')
-        self.readers = {kind: ThreadPoolExecutor(max_workers=4, thread_name_prefix=f'media-cache-{kind}')
-                        for kind in ('image', 'video')}
+        self.readers = {kind: ThreadPoolExecutor(max_workers=workers, thread_name_prefix=f'media-cache-{kind}')
+                        for kind, workers in (('image', 4), ('video', 4), (RECEIPT_KIND, 2))}
         self.lookups = set()
         self.closing = False
         self.writer = asyncio.Lock()
@@ -57,6 +99,7 @@ class MediaCache:
         self.saving = Counter()
         self.leases = {}
         self.lease_count = 0
+        self.receipt_lease_count = 0
         self.invalid = {}
         self.lease_lock = threading.Lock()
         self.counters = dict(disk_cache_hits=0, disk_cache_misses=0, disk_cache_writes=0,
@@ -161,17 +204,17 @@ class MediaCache:
     def pending(self):
         return len(self.lookups)
 
-    async def get(self, key, scope, profile, source_mime, *, kind='image'):
+    async def get(self, key, scope, profile, source_mime, *, kind='image', allow_receipt=False, source=None):
         if self.closing or self.pending >= BATCH:
             self.counters['disk_cache_skipped'] += 1
             return None
-        task = asyncio.create_task(self._lookup(key, scope, profile, source_mime, kind))
+        task = asyncio.create_task(self._lookup(key, scope, profile, source_mime, kind, allow_receipt, source))
         self.lookups.add(task)
         task.add_done_callback(self.lookups.discard)
         try:
             lease = await asyncio.wait_for(asyncio.shield(task), LOOKUP_TIMEOUT)
             if lease:
-                deadline = self.touch(key, lease.created, lease.expires)
+                deadline = self.touch(lease.path.name, lease.created, lease.expires)
                 if deadline is None:
                     lease.close()
                     lease = None
@@ -195,23 +238,26 @@ class MediaCache:
         if not task.cancelled() and task.exception() is None and (lease := task.result()):
             lease.close()
 
-    async def _lookup(self, key, scope, profile, source_mime, kind):
-        lease = await self.run(self._get, key, scope, profile, source_mime, kind)
+    async def _lookup(self, key, scope, profile, source_mime, kind, allow_receipt, source):
+        lease = await self.run(self._get, key, scope, profile, source_mime, kind, allow_receipt)
         if lease is None:
             return None
         try:
-            # The index lane pinned this file. Keep the pin through the first read,
-            # even if get() timed out, and keep stalled video reads away from images.
-            pool = self.readers['video' if kind == 'video' else 'image']
+            # Keep the pin even on timeout. A stalled receipt read must not
+            # block converted image or video reads.
+            pool = self.readers[RECEIPT_KIND if lease.receipt else kind]
             read = asyncio.get_running_loop().run_in_executor(pool, self._read_first, lease)
             try:
-                lease.first = await asyncio.shield(read)
+                data = await asyncio.shield(read)
             except asyncio.CancelledError:
                 await asyncio.gather(read, return_exceptions=True)
                 raise
+            if lease.receipt:
+                lease.source_size = _read_receipt(data, key, scope, profile, source_mime, lease.created, source)
+            lease.first = data
             return lease
         except OSError:
-            self.invalidate(key, lease.created)
+            self.invalidate(lease.path.name, lease.created)
         except TypeError:
             self.counters['disk_cache_errors'] += 1
             return None
@@ -219,7 +265,7 @@ class MediaCache:
             if lease.first is None:
                 lease.close()
         try:
-            await self.run(self._remove_generation, key, lease.created)
+            await self.run(self._remove_generation, lease.path.name, lease.created)
         except (OSError, sqlite3.Error):
             self.counters['disk_cache_errors'] += 1
         return None
@@ -229,43 +275,53 @@ class MediaCache:
         # Validate the first read before an HTTP 200 is committed.
         size = min(READ_CHUNK, lease.size)
         first = os.pread(lease.file.fileno(), size, 0)
-        if len(first) != size:
+        if len(first) != size or (lease.receipt and os.fstat(lease.file.fileno()).st_size != lease.size):
             raise OSError('truncated media cache result')
         return first
 
-    def _get(self, key, scope, profile, source_mime, kind):
+    def _get(self, key, scope, profile, source_mime, kind, allow_receipt):
         try:
+            internal_key = receipt_key(key) if kind == 'image' and allow_receipt else key
             row = self.db.execute('''SELECT scope, profile, source_mime, mime, size, expires, policy, charge,
-                                            created, kind, changed
-                                         FROM entries WHERE key=?''', (key,)).fetchone()
-            if (not row or not hmac.compare_digest(row[0], scope)
-                    or row[1:3] != (profile, source_mime) or row[9] != kind):
+                                            created, kind, changed, key
+                                         FROM entries WHERE key IN (?,?) ORDER BY key LIMIT 1''',
+                                  (key, internal_key)).fetchone()
+            if not row:
+                return None
+            storage_key = row[11]
+            receipt = storage_key != key
+            if (not hmac.compare_digest(row[0], scope)
+                    or row[1:3] != (profile, source_mime) or row[9] != (RECEIPT_KIND if receipt else kind)):
                 return None
             created = row[8]
             with self.lease_lock:
-                pending = self.touches.get((key, created))
+                pending = self.touches.get((storage_key, created))
                 expires = pending[2] if pending else row[5]
                 if expires <= time.time_ns():
                     return None
-                invalid = self.invalid.get(key) == created
-                if not invalid and self.lease_count >= MAX_LEASES:
+                invalid = self.invalid.get(storage_key) == created
+                if not invalid and (self.lease_count >= MAX_LEASES
+                                    or receipt and self.receipt_lease_count >= MAX_RECEIPT_LEASES):
                     self.counters['disk_cache_skipped'] += 1
                     return None
-            if invalid or row[6] != policy_version(profile, kind):
-                self._remove([(key, row[7])], 'disk_cache_invalidated')
+            if (invalid or row[6] != policy_version(profile, kind)
+                    or (receipt and (row[10] or row[3] != source_mime or not 32 < row[4] <= MAX_RECEIPT_BYTES))
+                    or (kind == 'image' and not receipt and not row[10])):
+                self._remove([(storage_key, row[7])], 'disk_cache_invalidated')
                 return None
-            path = self.path(key)
+            path = self.path(storage_key)
             try:
                 file = self._open_result(path, row[4])
             except OSError:
-                self.invalidate(key, created)
-                self._remove([(key, row[7])], 'disk_cache_invalidated')
+                self.invalidate(storage_key, created)
+                self._remove([(storage_key, row[7])], 'disk_cache_invalidated')
                 return None
             with self.lease_lock:
-                self.leases[key] = self.leases.get(key, 0) + 1
+                self.leases[storage_key] = self.leases.get(storage_key, 0) + 1
                 self.lease_count += 1
+                self.receipt_lease_count += receipt
             return Lease(file, path, row[3], row[4], created, expires, bool(row[10]),
-                         lambda: self._release(key))
+                         lambda: self._release(storage_key, receipt), receipt=receipt)
         except (OSError, sqlite3.Error, TypeError):
             self.counters['disk_cache_errors'] += 1
         return None
@@ -288,9 +344,10 @@ class MediaCache:
             if len(self.invalid) < MAX_LEASES * 2 or key in self.invalid:
                 self.invalid[key] = created
 
-    def _release(self, key):
+    def _release(self, key, receipt):
         with self.lease_lock:
             self.lease_count -= 1
+            self.receipt_lease_count -= receipt
             n = self.leases[key] - 1
             if n:
                 self.leases[key] = n
@@ -434,12 +491,12 @@ class MediaCache:
         # Account for small-file allocation and index overhead, not just payload.
         return info.st_size, max(info.st_blocks * 512, (info.st_size + BLOCK - 1) // BLOCK * BLOCK) + BLOCK
 
-    def _check_save(self, key, scope, profile, source_mime, created, kind):
+    def _check_save(self, key, scope, profile, source_mime, created, kind, receipt):
         now = time.time_ns()
         if created + self.ttl_ns <= now:
             return 'skip'
         path = self.path(key)
-        row = self.db.execute('''SELECT charge, expires, size, scope, profile, source_mime, policy, created, kind
+        row = self.db.execute('''SELECT charge, expires, size, scope, profile, source_mime, policy, created, kind, changed
                                  FROM entries WHERE key=?''', (key,)).fetchone()
         expires = 0
         invalid = False
@@ -448,8 +505,11 @@ class MediaCache:
                 pending = self.touches.get((key, row[7]))
                 expires = pending[2] if pending else row[1]
                 invalid = self.invalid.get(key) == row[7]
-        if (row and not invalid and expires > now
-                and row[3:7] == (scope, profile, source_mime, policy_version(profile, kind)) and row[8] == kind):
+        # A codec-produced receipt is already small and trusted. Replace any
+        # older receipt without a potentially stalled file read on the index lane.
+        if (receipt is None and row and not invalid and expires > now
+                and (kind != 'image' or row[9]) and row[8] == kind
+                and row[3:7] == (scope, profile, source_mime, policy_version(profile, kind))):
             try:
                 with self._open_result(path, row[2]):
                     return 'duplicate'
@@ -469,7 +529,7 @@ class MediaCache:
         with source.open('rb') as f:
             os.fsync(f.fileno())
 
-    def _put(self, source, key, scope, profile, source_mime, mime, created, size, charge, kind, changed):
+    def _put(self, source, key, scope, profile, source_mime, mime, created, size, charge, kind, changed, receipt):
         now = time.time_ns()
         if created + self.ttl_ns <= now or not self._has_space():
             return False
@@ -479,18 +539,25 @@ class MediaCache:
         if not path.parent.exists():
             path.parent.mkdir(mode=0o700)
             self._sync_directory(self.root)
-        # Index first, then link the completed spool inode without copying it.
+        # Index first, then link the finished result or write the small receipt.
         # The single executor makes publication atomic to cache readers.
         with self.db:
             self.db.execute('''INSERT INTO entries
                 (key, scope, profile, source_mime, mime, size, charge, expires, used, policy, created, kind, changed)
                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)''',
-                            (key, scope, profile, source_mime, mime, size, charge,
-                             created + self.ttl_ns, now, policy_version(profile, kind), created, kind, changed))
+                            (key, scope, profile, source_mime, mime, size, charge, created + self.ttl_ns,
+                             now, policy_version(profile, 'image' if receipt is not None else kind),
+                             created, kind, changed))
         self.used += charge
         self.entries += 1
         try:
-            os.link(source, path)
+            if receipt is not None:
+                with path.open('xb') as f:
+                    f.write(receipt)
+                    f.flush()
+                    os.fsync(f.fileno())
+            else:
+                os.link(source, path)
             self._sync_directory(path.parent)
         except OSError:
             self._remove([(key, charge)], 'disk_cache_expired')
@@ -499,29 +566,41 @@ class MediaCache:
         return True
 
     async def save(self, source, key, scope, profile, source_mime, mime, created, *, kind='image', changed=True):
+        if kind == 'image' and not changed:
+            return  # Native originals must never be linked into the cache.
+        await self._save(source, key, scope, profile, source_mime, mime, created, kind, changed, None)
+
+    async def save_receipt(self, key, scope, profile, mime, created, digest, size):
+        receipt = _receipt_bytes(key, scope, profile, mime, created, digest, size)
+        if 0 < size <= KIMI_INPUT and len(receipt) <= MAX_RECEIPT_BYTES:
+            await self._save(None, receipt_key(key), scope, profile, mime, mime, created, RECEIPT_KIND, False, receipt)
+
+    async def _save(self, source, key, scope, profile, source_mime, mime, created, kind, changed, receipt):
         identity = (key, created)
         with self.lease_lock:
             self.saving[identity] += 1
         try:
             async with self.writer:
-                action = await self.run(self._check_save, key, scope, profile, source_mime, created, kind)
+                action = await self.run(self._check_save, key, scope, profile, source_mime, created, kind, receipt)
                 if action != 'write':
                     if action == 'skip':
                         self.counters['disk_cache_skipped'] += 1
                     return
-                size, charge = await self.run(self._prepare, source)
+                size, charge = (await self.run(self._prepare, source) if receipt is None
+                                else (len(receipt), 2 * BLOCK))
                 low = self.capacity - (self.capacity + 9) // 10
                 if charge <= low:
                     # A large video fsync must not occupy the SQLite/lookup lane.
                     # The writer lock still limits source sync to one at a time.
-                    await asyncio.to_thread(self._sync_source, source)
+                    if receipt is None:
+                        await asyncio.to_thread(self._sync_source, source)
                     if self.used + charge > self.capacity:
                         # Remove enough that the new result still leaves 10% headroom.
                         if not await self._trim(low - charge):
                             self.counters['disk_cache_skipped'] += 1
                             return
                     if await self.run(self._put, source, key, scope, profile, source_mime, mime,
-                                      created, size, charge, kind, changed):
+                                      created, size, charge, kind, changed, receipt):
                         return
                 self.counters['disk_cache_skipped'] += 1
         except (OSError, sqlite3.Error):

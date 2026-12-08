@@ -59,7 +59,7 @@ def headers(actor):
     return {'X-Session-ID':'same-affinity', **({'Authorization':'Bearer key-'+actor} if actor else {})}
 
 
-def test_tls_shared_prefix_has_no_history_or_media_authority(lab, tmp_path):
+def test_tls_callers_share_prefix_and_media_conversions_but_not_history(lab, tmp_path):
     gateway, plain, tls, trust, seen, scopes = lab
     env = configure(tmp_path)
     with gateway(BIN, extra_env=env):
@@ -88,7 +88,7 @@ def test_tls_shared_prefix_has_no_history_or_media_authority(lab, tmp_path):
                 assert 'untrusted' not in json.dumps([wire,h])
                 salts.append(h.get('x-tenant-id',wire.get('cache_salt')))
             assert len(set(salts)) == 1 and salts[0]
-            assert len(scopes) == base+4 and len(set(scopes[-4:])) == 3 and scopes[-4] == scopes[-1]
+            assert len(scopes) == base+4 and len(set(scopes[base:])) == 1
         start = len(seen)
         for model in MODELS:
             assert request(tls,RESP,dict(model=model,input=[{'type':'item_reference','id':'missing'}],store=False),headers('a'),trust)[0] == 404

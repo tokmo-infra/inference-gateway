@@ -1,5 +1,8 @@
 # Tencent fixes compatible with the current production engine
 
+Historical rollout record. The production engines and Shim were subsequently
+updated together; current state is in [the 2026-12-09 record](tencent-k31-production-20261209.md).
+
 The production Shim rollout is based on main `c57eaed` and keeps the running
 K31 engine unchanged. It contains the five gateway-only fixes: Responses usage
 object shape, Chat allowed-tools selection, final assistant text continuation,

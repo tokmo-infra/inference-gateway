@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 pub const MAX_BODY_BYTES: usize = 150_000_000;
 pub const MAX_VIDEO_BYTES: usize = 100 * 1024 * 1024;
 pub const IDLE_TIMEOUT_SECONDS: u64 = 900;
-const EFFORTS: &[&str] = &["none", "low", "high", "max"];
+const EFFORTS: &[&str] = &["low", "high", "max"];
 
 /// Public Responses metadata for the explicitly stateless Kimi binding.
 /// Backend defaults (notably tool_choice=none without tools) are execution
@@ -92,26 +92,13 @@ pub fn apply(
         fixed.push(("n", json!(1)));
     }
     for (key, value) in fixed {
-        if api == Api::Responses
-            && key == "top_p"
-            && obj.get(key).and_then(Value::as_f64) == Some(0.0)
-        {
-            continue;
-        }
         if obj.get(key).is_some_and(|v| v.as_f64() != value.as_f64()) {
             // Do not include the caller's value in diagnostics.
             rewrites.push(format!("force_sampling:{key}={value}"));
             obj.insert(key.into(), value);
         }
     }
-    if obj.contains_key("thinking")
-        && !(api == Api::Messages
-            && (obj["thinking"] == json!({"type":"disabled"})
-                || obj["thinking"]["type"] == "enabled"
-                    && obj["thinking"]["budget_tokens"]
-                        .as_u64()
-                        .is_some_and(|v| v >= 1024)))
-    {
+    if obj.contains_key("thinking") {
         return Err(ApiError::invalid(
             "thinking",
             "This model always reasons; use reasoning effort low, high or max.",
@@ -131,7 +118,7 @@ pub fn apply(
             if let Some(value) = kwargs.get(key) {
                 let effort = value
                     .as_str()
-                    .filter(|v| *v != "none" && EFFORTS.contains(v))
+                    .filter(|v| EFFORTS.contains(v))
                     .ok_or_else(|| {
                         ApiError::invalid(
                             format!("chat_template_kwargs.{key}"),
@@ -175,7 +162,7 @@ pub fn apply(
     let effort = if let Some(value) = parent.get(key) {
         value
             .as_str()
-            .filter(|v| EFFORTS.contains(v) && !(api == Api::Messages && *v == "none"))
+            .filter(|v| EFFORTS.contains(v))
             .ok_or_else(|| {
                 ApiError::invalid(
                     parent_name.map_or_else(|| key.into(), |n| format!("{n}.{key}")),

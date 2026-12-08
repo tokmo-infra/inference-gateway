@@ -17,7 +17,7 @@ pub fn normalize(body: &mut Value, model: &str, family: Family, profile: &str, a
     let canonical = |value: &mut Value, template: bool| {
         let supported = match value.as_str() {
             Some("low" | "high" | "max") => true,
-            Some("none") => ds || ((k || g) && !template && (api != Api::Messages || !k)),
+            Some("none") => ds || (g && !template),
             Some("medium" | "xhigh") => ds,
             Some("minimal") => {
                 ds && (api != Api::Messages || template || profile == deepseek_controls::PROFILE)

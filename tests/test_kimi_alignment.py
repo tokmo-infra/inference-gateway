@@ -34,7 +34,7 @@ async def gateway(tmp_path, monkeypatch, handler=None):
 
 @pytest.mark.parametrize('endpoint', ('chat/completions', 'responses', 'messages'))
 @pytest.mark.parametrize('field,value', (
-    ('thinking', {'type': 'invalid'}),
+    ('thinking', {'type': 'disabled'}),
     ('chat_template_kwargs', {'thinking_effort': 'medium'}),
     ('chat_template_kwargs', {'enable_thinking': 0}),
     ('chat_template_kwargs', {'thinking': 'false'}),

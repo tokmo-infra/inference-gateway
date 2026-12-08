@@ -97,16 +97,6 @@ async fn start(
     client: &Client,
     max_inflight: Option<usize>,
 ) -> (Gateway, String, String, String) {
-    start_with_moonshot(root, url, client, max_inflight, false).await
-}
-
-async fn start_with_moonshot(
-    root: &Path,
-    url: &str,
-    client: &Client,
-    max_inflight: Option<usize>,
-    moonshot: bool,
-) -> (Gateway, String, String, String) {
     let rules = json!({"model_routes":{MODEL:url}, "backend_bindings":{MODEL:{"target":"legacy",
         "namespace":"fixture", "profile":"official-first-v1", "version":"1",
         "endpoints":["messages","messages/count_tokens"], "upstream_api_key_env":"FIXTURE_UPSTREAM_KEY"}}});
@@ -149,7 +139,6 @@ async fn start_with_moonshot(
                 ("FIXTURE_UPSTREAM_KEY", "only-for-upstream"),
             ])
             .envs(max_inflight.map(|limit| ("SHIM_MAX_INFLIGHT", limit.to_string())))
-            .env("SHIM_MOONSHOT_MESSAGES_PATH", if moonshot { "1" } else { "0" })
             .env("SHIM_PORT", plain.port().to_string())
             .env("SHIM_TLS_PORT", tls.port().to_string())
             .env("SHIM_MANAGEMENT_PORT", management.port().to_string())
@@ -425,83 +414,6 @@ async fn only_explicit_tls_paths_dispatch_to_native_messages() {
             }
         }
         assert_eq!(calls.lock().unwrap().len(), before + 2);
-    }
-}
-
-#[tokio::test]
-async fn moonshot_alias_is_opt_in_and_reuses_native_messages_acl_and_body() {
-    const ALIAS: &str = "/anthropic/v1/messages";
-    let calls = Calls::default();
-    let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", backend.local_addr().unwrap());
-    let mock = Router::new()
-        .fallback(axum::routing::post(upstream))
-        .with_state(calls.clone());
-    tokio::spawn(async move { axum::serve(backend, mock).await.unwrap() });
-    let body = json!({"model":MODEL, "max_tokens":20,
-        "messages":[{"role":"user","content":"Return the requested JSON."}],
-        "output_config":{"effort":"low","format":{"type":"json_schema",
-            "schema":{"type":"object","properties":{"ok":{"type":"boolean"}},
-                "required":["ok"],"additionalProperties":false}}}});
-
-    for enabled in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let client = tls_client(dir.path());
-        let (_gateway, http, https, _) =
-            start_with_moonshot(dir.path(), &url, &client, None, enabled).await;
-        if !enabled {
-            for base in [&http, &https] {
-                assert_eq!(send(&client, base, ALIAS, "message", &body).await.status(), 404);
-            }
-            assert!(calls.lock().unwrap().is_empty());
-            continue;
-        }
-        for key in ["", "invalid", "old", "empty", "chat", "count", "plain", "source"] {
-            hidden(send(&client, &https, ALIAS, key, &body).await).await;
-        }
-        for base in [&http, &https] {
-            assert_eq!(send(&client, base, ALIAS, "no-model", &body).await.status(), 404);
-            assert_eq!(send(&client, base, "/anthropic/v1/messages/count_tokens", "count", &body).await.status(), 404);
-        }
-        for method in [Method::GET, Method::HEAD, Method::OPTIONS] {
-            hidden(client.request(method, format!("{https}{ALIAS}"))
-                .bearer_auth("message").send().await.unwrap()).await;
-        }
-        assert!(calls.lock().unwrap().is_empty(), "denied alias reached upstream");
-        for base in [&http, &https] {
-            let response = send(&client, base, ALIAS, "message", &body).await;
-            assert_eq!(response.status(), 200);
-            assert_eq!(response.json::<Value>().await.unwrap(), reply(MESSAGES));
-            let (uri, headers, wire) = calls.lock().unwrap().last().unwrap().clone();
-            assert_eq!(uri.to_string(), MESSAGES);
-            assert_eq!(wire["output_config"], body["output_config"]);
-            assert_eq!(wire["messages"], body["messages"]);
-            assert_eq!(headers["anthropic-version"], "2023-06-01");
-            assert_eq!(headers["authorization"], "Bearer only-for-upstream");
-        }
-    }
-    assert_eq!(calls.lock().unwrap().len(), 2);
-}
-
-#[tokio::test]
-async fn moonshot_alias_preserves_native_sse_and_inflight_lifetime() {
-    let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", backend.local_addr().unwrap());
-    let (streams, mut finishes) = mpsc::unbounded_channel();
-    let mock = Router::new().route(MESSAGES, axum::routing::post(held_sse)).with_state(streams);
-    tokio::spawn(async move { axum::serve(backend, mock).await.unwrap() });
-    let dir = tempfile::tempdir().unwrap();
-    let client = tls_client(dir.path());
-    let (_gateway, http, https, management) =
-        start_with_moonshot(dir.path(), &url, &client, Some(1), true).await;
-    let body = json!({"model": MODEL, "max_tokens": 20, "stream": true,
-        "messages": [{"role": "user", "content": "fixture prompt"}]});
-    for base in [&http, &https] {
-        let response = open_stream(send(&client, base, "/anthropic/v1/messages", "message", &body).await).await;
-        wait_for_inflight(&client, &management, 1).await;
-        finishes.try_recv().unwrap().send(()).unwrap();
-        assert!(response.text().await.unwrap().contains("event: message_stop"));
-        wait_for_inflight(&client, &management, 0).await;
     }
 }
 

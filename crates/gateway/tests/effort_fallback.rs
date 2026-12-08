@@ -47,8 +47,7 @@ fn explicit_unsupported_values_reach_each_models_canonical_wire_policy() {
                     || ds
                         && (value.is_null()
                             || matches!(value.as_str(), Some("medium" | "xhigh" | "none")))
-                    || glm::supports(model) && value == "none"
-                    || family == Family::Kimi && api != Api::Messages && value == "none";
+                    || glm::supports(model) && value == "none";
                 assert_eq!(changed, !accepted);
                 assert!(!effort::normalize(&mut body, model, family, profile, api));
                 if ds {

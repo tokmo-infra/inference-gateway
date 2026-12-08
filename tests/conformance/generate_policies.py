@@ -88,10 +88,6 @@ for nested, top in itertools.product([None, 1, {}, {'name':'f'}, {'strict':True}
     record('responses','responses',{'tools':[tool], 'tool_choice':deepcopy(tool),
         'input':[{'role':'assistant','content':[{'type':'output_text','text':'x'}]},
                  {'role':'assistant','content':[]}, {'role':'user','content':'unchanged'}]})
-for api in ('chat/completions', 'responses', 'messages'):
-    for top_p in (0, 0.0, False, .2, .95):
-        record('kimi', api, {'model':'kimi-k3.1-pro', 'top_p':top_p}, None)
-
 OUT.write_text(''.join(json.dumps(row,ensure_ascii=False,separators=(',',':'))+'\n' for row in rows))
 OUT.with_suffix('.jsonl.gz').write_bytes(gzip.compress(OUT.read_bytes(),mtime=0))
 Path(__file__).with_name('provenance.json').write_text(json.dumps({

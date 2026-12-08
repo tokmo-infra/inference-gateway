@@ -199,17 +199,24 @@ def test_native_receipt_fallback_and_post_owns_source(tmp_path, monkeypatch, fai
                             assert response.status == 202
                             return (await response.json())['id']
 
-                    monkeypatch.setattr(svc, 'convert', fail_revalidation)
-                    try:
-                        b, c = await asyncio.gather(post_image(), post_image())
-                        assert b == c and b != jid
-                        assert svc.counters['accepted'] == 1
-                        await asyncio.wait_for(started.wait(), 3)
-                        async with client.get('/jobs/'+jid, headers=receipt_headers) as response:
-                            assert response.status == 404
-                    finally:
-                        finish.set()
-                    async with client.get('/jobs/'+b+'?wait=1', headers=receipt_headers) as response:
+                    with monkeypatch.context() as patch:
+                        patch.setattr(svc, 'convert', fail_revalidation)
+                        try:
+                            b, c = await asyncio.gather(post_image(), post_image())
+                            assert b == c and b != jid
+                            assert svc.counters['accepted'] == 1
+                            await asyncio.wait_for(started.wait(), 3)
+                            async with client.get('/jobs/'+jid, headers=receipt_headers) as response:
+                                assert response.status == 404
+                        finally:
+                            finish.set()
+                        async with client.get('/jobs/'+b+'?wait=1', headers=receipt_headers) as response:
+                            assert response.status == 502
+                    recovered = await post_image()
+                    assert recovered not in (b, jid)
+                    async with client.get('/jobs/'+recovered+'?wait=1', headers=receipt_headers) as response:
+                        assert response.status == 200 and await response.read() == original
+                    async with client.get('/jobs/'+b, headers=receipt_headers) as response:
                         assert response.status == 502
                     async with client.get('/jobs/'+jid, headers=receipt_headers) as response:
                         assert response.status == 404
@@ -224,8 +231,13 @@ def test_native_receipt_fallback_and_post_owns_source(tmp_path, monkeypatch, fai
 
                     monkeypatch.setattr(svc, 'convert', unavailable_codec)
                     # B must join A's readable job. A has not fetched its result yet.
-                    async with client.post('/jobs', data=original, headers=receipt_headers) as response:
-                        assert response.status == 202 and (await response.json())['id'] == jid
+                    async def unexpected_disk_lookup(*args, **kwargs):
+                        pytest.fail('a readable transient job must win before checking the receipt')
+
+                    with monkeypatch.context() as patch:
+                        patch.setattr(cache, 'get', unexpected_disk_lookup)
+                        async with client.post('/jobs', data=original, headers=receipt_headers) as response:
+                            assert response.status == 202 and (await response.json())['id'] == jid
                 else:
                     assert svc.counters['accepted'] == 1
                     if failure == 'slow':

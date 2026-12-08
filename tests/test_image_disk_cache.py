@@ -2,6 +2,7 @@
 import asyncio
 import base64
 from contextlib import asynccontextmanager
+import hashlib
 import io
 import os
 from pathlib import Path
@@ -32,9 +33,9 @@ def headers(mime='image/png', **overrides):
             'X-Media-Scope': SCOPE, **overrides}
 
 
-def png(size):
+def png(size, **options):
     out = io.BytesIO()
-    Image.new('RGB', size, 'blue').save(out, 'PNG')
+    Image.new('RGB', size, 'blue').save(out, 'PNG', **options)
     return out.getvalue()
 
 
@@ -122,7 +123,9 @@ def test_restart_get_and_legacy_post_reuse_and_no_second_encoding():
                                     headers=headers(**{'X-Media-Key': '0'*64})) as r:
                 assert r.status == 400 and (await r.json())['error'] == 'invalid_media_digest'
             h = await health(session)
-            assert h['converted'] == 0 and h['disk_cache_entries'] == 1
+            assert h['converted'] == 0
+        with sqlite3.connect(root/'spool'/'image-cache'/'index-v1.sqlite3') as db:
+            assert db.execute('SELECT changed, count(*) FROM entries GROUP BY changed').fetchall() == [(0, 2), (1, 1)]
     with tempfile.TemporaryDirectory(dir='/tmp', prefix='media-disk-') as tmp:
         asyncio.run(run(Path(tmp)))
 
@@ -137,6 +140,207 @@ def test_bad_cache_directory_keeps_image_worker_available():
             assert await submit(session, png((32,32))) == (204,'image/png',b'')
     with tempfile.TemporaryDirectory(dir='/tmp', prefix='media-disk-') as tmp:
         asyncio.run(run(Path(tmp)))
+
+
+KIMI_PNG_HEADERS = headers(**{'X-Media-Profile': KIMI_PROFILE})
+
+
+def screenshot_key(raw):
+    # The Gateway hashes the canonical Base64 wire bytes, not the raw job ID.
+    prefix = f'shim-media-v5:image:kimi-live-v1:{SCOPE}:image/png\0inline-base64-v1\0'
+    digest = hashlib.sha256(prefix.encode())
+    digest.update(base64.b64encode(raw))
+    return digest.hexdigest()
+
+
+async def assert_original(session, url, raw):
+    async with session.get(url, headers=KIMI_PNG_HEADERS) as reply:
+        assert reply.status == 200 and reply.headers['X-Media-Changed'] == '0'
+        assert reply.content_type == 'image/png' and await reply.read() == raw
+    separator = '&' if '?' in url else '?'
+    async with session.get(url + separator + 'skip_unchanged=1', headers=KIMI_PNG_HEADERS) as reply:
+        assert reply.status == 204 and reply.headers['X-Media-Type'] == 'image/png'
+        assert await reply.read() == b''
+
+
+def test_native_screenshot_reuses_verified_original_across_restart():
+    async def run(root):
+        # A PNG screenshot candidate spanning several wire and cache read chunks.
+        raw = png((480, 260), compress_level=0)
+        assert len(raw) > image_cache.READ_CHUNK
+        key = screenshot_key(raw)
+        lookup = PREFIX+'/v1/lookup/'+key
+        cache = root/'spool'/'image-cache'
+        blob = cache/key[0]/key
+        dbpath = cache/'index-v1.sqlite3'
+
+        async def stream():
+            for start in range(0, len(raw), 16385):
+                yield raw[start:start+16385]
+
+        async with worker(root) as session:
+            async with session.get(lookup, headers=KIMI_PNG_HEADERS) as reply:
+                assert reply.status == 404
+            jid = await post_job(session, stream(), extra={**KIMI_PNG_HEADERS, 'X-Media-Key': key})
+            await assert_original(session, PREFIX+'/v1/jobs/'+jid+'?wait=1', raw)
+            await assert_original(session, lookup, raw)
+            h = await health(session)
+            assert h['accepted'] == 1 and h['converted'] == 0 and h['upload_bytes'] == len(raw)
+
+        with sqlite3.connect(dbpath) as db:
+            policy, changed, created, used, expires = db.execute(
+                'SELECT policy, changed, created, used, expires FROM entries WHERE key=?', (key,)).fetchone()
+            assert (policy, changed, expires-used) == ('shim-media-v5', 0, 24*3600*10**9)
+            # Near the original deadline, so renewal must persist independently of created.
+            previous_expiry = time.time_ns() + 60*10**9
+            db.execute('UPDATE entries SET expires=? WHERE key=?', (previous_expiry, key))
+        assert blob.read_bytes() == raw and blob.stat().st_nlink == 1
+
+        async with worker(root) as session:
+            for mismatch in ({'X-Media-Scope': 'b'*64}, {'X-Media-Profile': 'default'},
+                             {'X-Media-Type': 'image/jpeg'}):
+                async with session.get(lookup, headers={**KIMI_PNG_HEADERS, **mismatch}) as reply:
+                    assert reply.status == 404
+            await assert_original(session, lookup, raw)
+            h = await health(session)
+            assert h['disk_cache_hits'] == 2 and h['accepted'] == h['upload_bytes'] == 0
+
+            # A warm key cannot authenticate a different uploaded body.
+            damaged = bytearray(raw)
+            damaged[image_cache.READ_CHUNK + 10] ^= 1
+            async with session.post(PREFIX+'/v1/jobs', data=bytes(damaged),
+                                    headers={**KIMI_PNG_HEADERS, 'X-Media-Key': key}) as reply:
+                assert reply.status == 400 and (await reply.json())['error'] == 'invalid_media_digest'
+            assert await post_job(session, raw, extra=KIMI_PNG_HEADERS) == jid  # legacy POST without a key
+            await assert_original(session, PREFIX+'/v1/jobs/'+jid, raw)
+            out, = (root/'spool'/'image').glob('job-*/out')
+            assert out.samefile(blob)
+            assert not (out.parent/'src').exists()
+            h = await health(session)
+            assert h['disk_cache_hits'] == 3 and h['accepted'] == h['converted'] == 0
+
+        with sqlite3.connect(dbpath) as db:
+            renewed_created, renewed_used, renewed_expiry = db.execute(
+                'SELECT created, used, expires FROM entries WHERE key=?', (key,)).fetchone()
+            assert renewed_created == created and renewed_used > used
+            assert renewed_expiry > previous_expiry and renewed_expiry - renewed_used == 24*3600*10**9
+
+        # Retire a cache generation without changing the incoming policy key.
+        with sqlite3.connect(dbpath) as db:
+            db.execute("UPDATE entries SET policy='retired-policy' WHERE key=?", (key,))
+        async with worker(root) as session:
+            async with session.get(lookup+'?skip_unchanged=1', headers=KIMI_PNG_HEADERS) as reply:
+                assert reply.status == 404
+            assert (await health(session))['disk_cache_invalidated'] == 1
+
+    with tempfile.TemporaryDirectory(dir='/tmp', prefix='media-disk-') as tmp:
+        asyncio.run(run(Path(tmp)))
+
+
+@pytest.mark.parametrize('damage', ['same_size', 'truncated', 'missing', 'hot_post', 'hot_lookup'])
+def test_damaged_native_screenshot_revalidates_and_repopulates(damage):
+    async def run(root):
+        raw = png((4000, 3001))  # Match the large PNG in the append-screenshot regression.
+        key = screenshot_key(raw)
+        lookup = PREFIX+'/v1/lookup/'+key
+        blob = root/'spool'/'image-cache'/key[0]/key
+        async with worker(root) as session:
+            jid = await post_job(session, raw, extra=KIMI_PNG_HEADERS)
+            await assert_original(session, PREFIX+'/v1/jobs/'+jid+'?wait=1', raw)
+
+        def corrupt(path):
+            with path.open('r+b') as file:
+                # Edit IEND without a size change; a stat/first-read check alone would hit.
+                file.seek(-8, os.SEEK_END)
+                file.write(b'XXXX')
+
+        if damage == 'missing':
+            blob.unlink()
+        elif damage == 'truncated':
+            with blob.open('r+b') as file:
+                file.truncate(len(raw) - 1)
+        elif damage == 'same_size':
+            corrupt(blob)
+        async with worker(root) as session:
+            if damage.startswith('hot_'):
+                assert await post_job(session, raw, extra=KIMI_PNG_HEADERS) == jid
+                await assert_original(session, PREFIX+'/v1/jobs/'+jid, raw)
+                corrupt(blob)
+            if damage != 'hot_post':
+                async with session.get(lookup+'?skip_unchanged=1', headers=KIMI_PNG_HEADERS) as reply:
+                    assert reply.status == 404
+            assert await post_job(session, raw, extra=KIMI_PNG_HEADERS) == jid
+            await assert_original(session, PREFIX+'/v1/jobs/'+jid+'?wait=1', raw)
+            h = await health(session)
+            assert h['disk_cache_invalidated'] == h['accepted'] == 1 and h['converted'] == 0
+        async with worker(root) as session:
+            await assert_original(session, lookup, raw)
+            assert (await health(session))['upload_bytes'] == 0
+
+    with tempfile.TemporaryDirectory(dir='/tmp', prefix='media-disk-') as tmp:
+        asyncio.run(run(Path(tmp)))
+
+
+def test_native_screenshot_requires_codec_validation_before_publication():
+    async def run(root):
+        raw = bytearray(png((480, 260), compress_level=0))
+        raw[image_cache.READ_CHUNK + 10] ^= 1  # Valid PNG header, invalid IDAT CRC.
+        key = screenshot_key(raw)
+        async with worker(root) as session:
+            jid = await post_job(session, bytes(raw), extra={**KIMI_PNG_HEADERS, 'X-Media-Key': key})
+            async with session.get(PREFIX+'/v1/jobs/'+jid+'?wait=1&skip_unchanged=1',
+                                   headers=KIMI_PNG_HEADERS) as reply:
+                assert reply.status == 400 and (await reply.json())['error'] == 'invalid_media'
+        async with worker(root) as session:
+            async with session.get(PREFIX+'/v1/lookup/'+key, headers=KIMI_PNG_HEADERS) as reply:
+                assert reply.status == 404
+            assert (await health(session))['disk_cache_entries'] == 0
+
+    with tempfile.TemporaryDirectory(dir='/tmp', prefix='media-disk-') as tmp:
+        asyncio.run(run(Path(tmp)))
+
+
+def test_hot_native_screenshot_hashes_once_per_file_state(tmp_path, monkeypatch):
+    raw = png((480, 260), compress_level=0)
+    source = tmp_path/'screenshot.png'
+    source.write_bytes(raw)
+    key = screenshot_key(raw)
+    fields = key, SCOPE, KIMI_PROFILE, 'image/png'
+    calls = []
+    verify = image_cache.verify_native_image
+
+    def count_verifications(*args):
+        calls.append(args[1])
+        return verify(*args)
+
+    monkeypatch.setattr(image_cache, 'verify_native_image', count_verifications)
+
+    async def run():
+        cache = MediaCache(tmp_path/'cache', 2 << 20, DEFAULT_TTL, free_floor=0)
+        await cache.start()
+        try:
+            await cache.save(source, *fields, 'image/png', time.time_ns(), changed=False)
+            blob = cache.path(key)
+            for _ in range(4):
+                lease = await cache.get(*fields)
+                assert lease is not None
+                lease.close()
+                # The retained job uses the same check without a first-block read.
+                with blob.open('rb') as file:
+                    await cache.read('image', cache.check_native_image, file, *fields, len(raw))
+            assert calls == [key]
+
+            before = blob.stat()
+            with blob.open('r+b') as file:
+                file.seek(-8, os.SEEK_END)
+                file.write(b'XXXX')
+            os.utime(blob, ns=(before.st_atime_ns, before.st_mtime_ns))
+            assert await cache.get(*fields) is None
+            assert calls == [key, key] and cache.counters['disk_cache_invalidated'] == 1
+        finally:
+            await cache.close()
+
+    asyncio.run(run())
 
 
 def test_video_cache_restart_native_and_converted_results():

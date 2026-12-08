@@ -1,6 +1,7 @@
 """Best-effort, host-local cache for image and video Worker results."""
 import asyncio
-from collections import Counter
+import base64
+from collections import Counter, OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 import errno
 import fcntl
@@ -12,7 +13,7 @@ import stat
 import threading
 import time
 
-from .media_formats import policy_version
+from .media_formats import policy_version, upload_digest
 
 
 DEFAULT_MAX_BYTES = 128 * 2**30
@@ -21,8 +22,28 @@ FREE_FLOOR = 16 * 2**30
 BATCH = 64
 BLOCK = 4096
 LOOKUP_TIMEOUT = 0.050
+NATIVE_VERIFY_BYTES_PER_SECOND = 128 * 2**20  # Budget for streaming the full blob.
 READ_CHUNK = 256 * 1024
 MAX_LEASES = 64
+MAX_VERIFIED_IMAGES = 2048
+
+
+def verify_native_image(fd, key, scope, profile, mime, size):
+    digest = upload_digest('image', profile, scope, mime)
+    # Only the last block may add Base64 padding.
+    block = READ_CHUNK - READ_CHUNK % 3
+    first = b''
+    for offset in range(0, size, block):
+        count = min(block, size - offset)
+        data = os.pread(fd, count, offset)
+        if len(data) != count:
+            raise OSError('truncated native image result')
+        if offset == 0:
+            first = data
+        digest.update(base64.b64encode(data))
+    if not hmac.compare_digest(key, digest.hexdigest()):
+        raise OSError('invalid native image result')
+    return first
 
 
 class Lease:
@@ -58,6 +79,7 @@ class MediaCache:
         self.leases = {}
         self.lease_count = 0
         self.invalid = {}
+        self.verified_images = OrderedDict()
         self.lease_lock = threading.Lock()
         self.counters = dict(disk_cache_hits=0, disk_cache_misses=0, disk_cache_writes=0,
                              disk_cache_evicted=0, disk_cache_expired=0, disk_cache_errors=0,
@@ -165,11 +187,19 @@ class MediaCache:
         if self.closing or self.pending >= BATCH:
             self.counters['disk_cache_skipped'] += 1
             return None
-        task = asyncio.create_task(self._lookup(key, scope, profile, source_mime, kind))
+        verify_budget = asyncio.get_running_loop().create_future()
+        task = asyncio.create_task(self._lookup(key, scope, profile, source_mime, kind, verify_budget))
         self.lookups.add(task)
         task.add_done_callback(self.lookups.discard)
         try:
-            lease = await asyncio.wait_for(asyncio.shield(task), LOOKUP_TIMEOUT)
+            done, _ = await asyncio.wait((task, verify_budget), timeout=LOOKUP_TIMEOUT,
+                                         return_when=asyncio.FIRST_COMPLETED)
+            if task in done:
+                lease = task.result()
+            elif verify_budget in done:
+                lease = await asyncio.wait_for(asyncio.shield(task), verify_budget.result())
+            else:
+                raise asyncio.TimeoutError
             if lease:
                 deadline = self.touch(key, lease.created, lease.expires)
                 if deadline is None:
@@ -195,20 +225,23 @@ class MediaCache:
         if not task.cancelled() and task.exception() is None and (lease := task.result()):
             lease.close()
 
-    async def _lookup(self, key, scope, profile, source_mime, kind):
+    async def _lookup(self, key, scope, profile, source_mime, kind, verify_budget):
         lease = await self.run(self._get, key, scope, profile, source_mime, kind)
         if lease is None:
             return None
         try:
             # The index lane pinned this file. Keep the pin through the first read,
             # even if get() timed out, and keep stalled video reads away from images.
-            pool = self.readers['video' if kind == 'video' else 'image']
-            read = asyncio.get_running_loop().run_in_executor(pool, self._read_first, lease)
-            try:
-                lease.first = await asyncio.shield(read)
-            except asyncio.CancelledError:
-                await asyncio.gather(read, return_exceptions=True)
-                raise
+            if kind == 'image' and not lease.changed:
+                if lease.mime != source_mime:
+                    raise OSError('invalid native image result type')
+                # Keep the metadata lookup deadline, but large originals can
+                # need more time for a full byte check than a first-block read.
+                verify_budget.set_result(max(LOOKUP_TIMEOUT, lease.size / NATIVE_VERIFY_BYTES_PER_SECOND))
+                lease.first = await self.read(kind, self.check_native_image, lease.file, key, scope,
+                                              profile, source_mime, lease.size, True)
+            else:
+                lease.first = await self.read(kind, self._read_first, lease)
             return lease
         except OSError:
             self.invalidate(key, lease.created)
@@ -224,14 +257,65 @@ class MediaCache:
             self.counters['disk_cache_errors'] += 1
         return None
 
+    async def read(self, kind, fn, *args):
+        pool = self.readers['video' if kind == 'video' else 'image']
+        read = asyncio.get_running_loop().run_in_executor(pool, fn, *args)
+        try:
+            return await asyncio.shield(read)
+        except asyncio.CancelledError:
+            # The caller must keep the file open until the read has ended.
+            await asyncio.gather(read, return_exceptions=True)
+            raise
+
+    @staticmethod
+    def _native_file_state(fd, size):
+        info = os.fstat(fd)
+        if not size or info.st_size != size or not stat.S_ISREG(info.st_mode):
+            raise OSError('invalid native image result size or file type')
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    def check_native_image(self, file, key, scope, profile, mime, size, read_first=False):
+        """Memoize a full wire-key check only for the same file state in this process."""
+        fd = file.fileno()
+        before = self._native_file_state(fd, size)
+        with self.lease_lock:
+            verified = self.verified_images.get(key) == before
+            if verified:
+                self.verified_images.move_to_end(key)
+        if verified:
+            first = self._read_block(fd, min(READ_CHUNK, size), 0) if read_first else None
+            state = self._native_file_state(fd, size)
+            if state == before:
+                return first
+            before = state
+        for _ in range(2):
+            first = verify_native_image(fd, key, scope, profile, mime, size)
+            after = self._native_file_state(fd, size)
+            if before == after:
+                with self.lease_lock:
+                    self.verified_images[key] = after
+                    self.verified_images.move_to_end(key)
+                    if len(self.verified_images) > MAX_VERIFIED_IMAGES:
+                        self.verified_images.popitem(last=False)
+                return first
+            if before[:-1] != after[:-1]:
+                break
+            # A hard link can change only ctime. Retry once, but never accept
+            # the digest unless file state held still throughout the check.
+            before = after
+        raise OSError('native image changed during verification')
+
     @staticmethod
     def _read_first(lease):
         # Validate the first read before an HTTP 200 is committed.
-        size = min(READ_CHUNK, lease.size)
-        first = os.pread(lease.file.fileno(), size, 0)
-        if len(first) != size:
+        return MediaCache._read_block(lease.file.fileno(), min(READ_CHUNK, lease.size), 0)
+
+    @staticmethod
+    def _read_block(fd, size, offset):
+        data = os.pread(fd, size, offset)
+        if len(data) != size:
             raise OSError('truncated media cache result')
-        return first
+        return data
 
     def _get(self, key, scope, profile, source_mime, kind):
         try:
@@ -285,6 +369,7 @@ class MediaCache:
     def invalidate(self, key, created):
         # Mark the precise generation unreadable even when a response pins it.
         with self.lease_lock:
+            self.verified_images.pop(key, None)
             if len(self.invalid) < MAX_LEASES * 2 or key in self.invalid:
                 self.invalid[key] = created
 
@@ -362,6 +447,7 @@ class MediaCache:
             with self.lease_lock:
                 for key, _ in removed:
                     self.invalid.pop(key, None)
+                    self.verified_images.pop(key, None)
             self.counters[counter] += len(removed)
             if counter == 'disk_cache_evicted':
                 self.counters['disk_cache_evicted_bytes'] += freed

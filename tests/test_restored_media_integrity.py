@@ -2,6 +2,7 @@
 import asyncio
 import base64
 from contextlib import asynccontextmanager
+from pathlib import Path
 import time
 from types import SimpleNamespace
 
@@ -127,7 +128,16 @@ def test_truncate_during_restored_result_stream_retires_job(tmp_path, monkeypatc
     async def run():
         async with worker(tmp_path) as (client, svc, cache):
             job_id = await post(client)
+            out = svc.jobs[job_id].path/'out'
             write = web.StreamResponse.write
+            open_path = Path.open
+
+            def open_with_read_ahead(path, mode='r', buffering=-1, *args, **kwargs):
+                # Model runtimes/filesystems where the default file buffer can
+                # consume the whole result before the first HTTP write.
+                if path == out and mode == 'rb' and buffering == -1:
+                    buffering = 2 * len(OUTPUT)
+                return open_path(path, mode, buffering, *args, **kwargs)
 
             async def truncate_after_first_write(response, data):
                 await write(response, data)
@@ -135,6 +145,7 @@ def test_truncate_during_restored_result_stream_retires_job(tmp_path, monkeypatc
                     f.truncate(1)
 
             with monkeypatch.context() as patch:
+                patch.setattr(Path, 'open', open_with_read_ahead)
                 patch.setattr(web.StreamResponse, 'write', truncate_after_first_write)
                 async with client.get('/jobs/' + job_id, headers=HEADERS) as response:
                     assert response.status == 200 and response.content_length == len(OUTPUT)

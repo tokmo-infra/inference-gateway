@@ -215,7 +215,7 @@ class Service:
             self.reap()
 
     def persist_media(self, job):
-        if not self.media_cache or not job.lookup_key or (self.args.kind == 'image' and not job.changed):
+        if not self.media_cache or not job.lookup_key:
             return
         created = time.time_ns()
         job.cache_expires = created + self.media_cache.ttl_ns
@@ -248,6 +248,8 @@ class Service:
             return None
         try:
             os.link(lease.path, path/'out')
+            if not os.path.samestat((path/'out').lstat(), os.fstat(lease.file.fileno())):
+                raise OSError('cached result was replaced during restore')
             (path/'src').unlink()
         except OSError:
             with suppress(FileNotFoundError):
@@ -388,6 +390,38 @@ class Service:
             else:
                 self.complete(job, status, value)
 
+    def native_image_result(self, job):
+        return (self.args.kind == 'image' and not job.changed
+                and self.media_cache is not None and bool(job.lookup_key))
+
+    async def verify_native_result(self, job, file):
+        if job.value != job.mime:
+            raise OSError('invalid native image result type')
+        await self.media_cache.read('image', self.media_cache.check_native_image, file, job.lookup_key,
+                                    job.scope, job.profile, job.mime, job.charged)
+
+    async def reuse_upload(self, key, lookup_key):
+        while (job := self.find_job(key)) is not None:
+            if job.status in (429, 502, 503, 504):
+                break
+            if job.status == 200 and self.native_image_result(job):
+                # A small image may POST without a lookup. Revalidate a retained
+                # hard link here so a damaged result falls through to the codec.
+                job.readers += 1
+                try:
+                    with (job.path/'out').open('rb') as file:
+                        await self.verify_native_result(job, file)
+                except OSError:
+                    self.invalidate_result(job)
+                finally:
+                    self.end_read(job)
+                if job is not self.find_job(key):
+                    continue
+            self.index(job, lookup_key)
+            self.counters['reused'] += 1
+            return web.json_response({'id': key}, status=202)
+        return None
+
     async def submit(self, request):
         mime = request.headers.get('Content-Type', '').lower()
         scope = request.headers.get('X-Media-Scope', '')
@@ -445,8 +479,8 @@ class Service:
         owned = False
         digest = job_digest(self.args.kind, profile, scope, mime)
         # Old adapters skip the lookup for small inline media. Compute the
-        # same wire key after upload so these can reuse persistent conversions.
-        cache_candidate = self.media_cache is not None and not (kimi_image and mime in NATIVE_IMAGES)
+        # same wire key after upload so these can reuse persistent results.
+        cache_candidate = self.media_cache is not None
         wire_digest = upload_digest(self.args.kind, profile, scope, mime) if expected or cache_candidate else None
         carry = b''
         try:
@@ -479,11 +513,8 @@ class Service:
                 lookup_key = wire_digest.hexdigest()
                 if expected and not hmac.compare_digest(lookup_key, expected):
                     return error('invalid_media_digest', 400)
-            old = self.find_job(key)
-            if old is not None and old.status not in (429, 502, 503, 504):
-                self.index(old, lookup_key)
-                self.counters['reused'] += 1
-                return web.json_response({'id': key}, status=202)
+            if (response := await self.reuse_upload(key, lookup_key)) is not None:
+                return response
             if cache_candidate:
                 lease = await self.media_cache.get(lookup_key, scope, profile, mime, kind=self.args.kind)
                 if lease:
@@ -494,11 +525,8 @@ class Service:
                             return web.json_response({'id': key}, status=202)
                     finally:
                         lease.close()
-                old = self.find_job(key)
-                if old is not None and old.status not in (429, 502, 503, 504):
-                    self.index(old, lookup_key)
-                    self.counters['reused'] += 1
-                    return web.json_response({'id': key}, status=202)
+                if (response := await self.reuse_upload(key, lookup_key)) is not None:
+                    return response
             decode_bytes = 0
             if deepseek:
                 try:
@@ -510,11 +538,9 @@ class Service:
                     return error('invalid_media', 400)
             # Final deduplication and all admission/ownership changes must be
             # atomic with respect to other uploads, including header probes.
+            if (response := await self.reuse_upload(key, lookup_key)) is not None:
+                return response
             old = self.find_job(key)
-            if old is not None and old.status not in (429, 502, 503, 504):
-                self.index(old,lookup_key)
-                self.counters['reused'] += 1
-                return web.json_response({'id': key}, status=202)
             if old is not None:
                 if old.readers:
                     return self.busy('jobs', busy_status)
@@ -666,8 +692,9 @@ class Service:
         finally:
             self.end_read(job)
 
-    def invalidate_restored(self, job):
-        self.media_cache.invalidate(job.lookup_key, job.cache_created)
+    def invalidate_result(self, job):
+        if job.cache_created is not None:
+            self.media_cache.invalidate(job.lookup_key, job.cache_created)
         if not job.retired:
             self.forget(job)
 
@@ -677,18 +704,22 @@ class Service:
         if job.status != 200:
             return error(job.value, job.status)
         skip = not job.changed and request.query.get('skip_unchanged') == '1'
-        expected_size = job.restored_size
+        native = self.native_image_result(job)
+        expected_size = job.charged if native else job.restored_size
         with ExitStack() as stack:
             if not skip or expected_size is not None:
                 try:
-                    f = stack.enter_context((job.path/'out').open('rb'))
+                    # Read-ahead can hide a truncation that occurs between HTTP writes.
+                    f = stack.enter_context((job.path/'out').open('rb', buffering=0 if expected_size is not None else -1))
                     size = os.fstat(f.fileno()).st_size
                     if expected_size is not None and size != expected_size:
                         raise OSError('invalid restored media result size')
+                    if native:
+                        await self.verify_native_result(job, f)
                 except OSError:
                     if expected_size is None:
                         raise
-                    self.invalidate_restored(job)
+                    self.invalidate_result(job)
                     return error('media_job_not_found', 404)
             if skip:
                 return web.Response(status=204, headers={'X-Media-Type':job.value})
@@ -708,7 +739,7 @@ class Service:
                 except OSError:
                     if expected_size is None:
                         raise
-                    self.invalidate_restored(job)
+                    self.invalidate_result(job)
                     # The status is already on the wire; fail the incomplete body.
                     if request.transport:
                         request.transport.close()

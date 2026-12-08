@@ -1,7 +1,7 @@
 # Failure reasons in the production Rust core
 
 The Rust core emits one JSON record for a failed request,
-including local validation, upstream HTTP errors, stream failures and cancelled
+including public non-200 responses, local validation, upstream HTTP errors, stream failures and cancelled
 requests. This is enabled at startup and does not change public error responses.
 It is separate from any optional full-body capture in the unified ingress.
 
@@ -57,17 +57,17 @@ directory uses 0700. An exclusive process lock prevents two writers sharing it.
 When this variable is unset, development runs retain the previous stderr form
 `[shim failure] {json}`; its retention is managed by the caller.
 
-Production retention is **24 hours with a 1 GiB total limit per node**. Segments
+Production retention is **7 days with a 1 GiB total limit per node**. Segments
 rotate hourly or at 16 MiB. Cleanup runs at startup, before writes and every 30
 seconds while idle; it removes expired segments and then the oldest segments
 until the next record fits. Expiry uses segment creation time, so the normal
-time window is approximately 23–24 hours, with up to 30 seconds cleanup latency.
+time window is approximately 6 days 23 hours to 7 days, with up to 30 seconds cleanup latency.
 The capacity limit can shorten retention further. Cleanup resumes at startup if
 the process was stopped. Unrecognized files are counted against capacity but
 never deleted; filesystem or lock failures do not fall back to journald.
 
 `shim_failure_reason_persistent` must be 1 in production. The configured bounds
-are exposed as `shim_failure_reason_retention_seconds=86400` and
+are exposed as `shim_failure_reason_retention_seconds=604800` and
 `shim_failure_reason_max_bytes=1073741824`. Writer errors and dropped records
 must be monitored; successful asynchronous submission is not a durability ACK.
 
@@ -89,7 +89,7 @@ Validation: Rust unit tests exercise bounds and scrubbing; actual Rust HTTP test
 in `tests/test_failure_reasons.py` exercise all three protocols, local rejection,
 upstream 400, and an error after SSE HTTP 200. The existing runtime/cancellation
 tests and two-node history fixture check resource release and history continuity.
-File-writer tests advance time to verify the 24-hour boundary without waiting a
-day, and verify segment rotation, oldest-first eviction, private permissions,
+File-writer tests advance time to verify the seven-day boundary without waiting a
+week, and verify segment rotation, oldest-first eviction, private permissions,
 restart persistence and exclusive writer ownership. HTTP tests exercise both
 stderr and private files for each protocol.

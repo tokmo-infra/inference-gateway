@@ -8,8 +8,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub const RETENTION_SECONDS: u64 = 24 * 60 * 60;
-pub const MAX_BYTES: u64 = 1024 * 1024 * 1024;
+pub const RETENTION_SECONDS: u64 = super::super::failure_log::RETENTION.as_secs();
 const SEGMENT_BYTES: u64 = 16 * 1024 * 1024;
 const SEGMENT_SECONDS: u64 = 60 * 60;
 
@@ -51,7 +50,7 @@ fn created(name: &str) -> Option<u64> {
 }
 
 impl Writer {
-    pub fn new(directory: PathBuf) -> io::Result<Self> {
+    pub fn new(directory: PathBuf, max_bytes: u64) -> io::Result<Self> {
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -77,8 +76,8 @@ impl Writer {
             directory,
             _lock: lock,
             active: None,
-            max_bytes: MAX_BYTES,
-            segment_bytes: SEGMENT_BYTES,
+            max_bytes,
+            segment_bytes: SEGMENT_BYTES.min(max_bytes),
         };
         writer.prune(now(), 0)?;
         Ok(writer)
@@ -97,6 +96,13 @@ impl Writer {
             if let Some(time) = entry.file_name().to_str().and_then(created) {
                 entries.push((time, entry.path(), metadata.len()));
             }
+        }
+        // A lowered budget must not silently delete data from an existing store.
+        // Evict segments only to make room for a new record in a compliant store.
+        if bytes > self.max_bytes {
+            return Err(io::Error::other(
+                "existing failure reason files exceed the configured budget; archive or remove them first",
+            ));
         }
         entries.sort();
         for (time, path, length) in entries {
@@ -175,15 +181,16 @@ mod tests {
             .collect()
     }
     #[test]
-    fn expires_at_24h_even_without_new_records_and_survives_restart() {
+    fn expires_after_seven_days_even_without_new_records_and_survives_restart() {
+        assert_eq!(RETENTION_SECONDS, 604800);
         let dir = directory();
-        let mut writer = Writer::new(dir.clone()).unwrap();
+        let mut writer = Writer::new(dir.clone(), super::super::MAX_BYTES).unwrap();
         let time = now();
         writer.append(b"{\"case\":1}\n", time).unwrap();
         writer.prune(time + RETENTION_SECONDS - 1, 0).unwrap();
         assert_eq!(logs(&dir).len(), 1);
         drop(writer);
-        let mut writer = Writer::new(dir.clone()).unwrap();
+        let mut writer = Writer::new(dir.clone(), super::super::MAX_BYTES).unwrap();
         assert_eq!(logs(&dir).len(), 1);
         writer.prune(time + RETENTION_SECONDS, 0).unwrap();
         assert!(logs(&dir).is_empty());
@@ -193,8 +200,7 @@ mod tests {
     #[test]
     fn rotates_and_evicts_oldest_before_reaching_disk_limit() {
         let dir = directory();
-        let mut writer = Writer::new(dir.clone()).unwrap();
-        writer.max_bytes = 60;
+        let mut writer = Writer::new(dir.clone(), 60).unwrap();
         writer.segment_bytes = 20;
         let time = now();
         for i in 0..10 {
@@ -227,11 +233,11 @@ mod tests {
     #[test]
     fn refuses_shared_writers_and_nonprivate_directories() {
         let dir = directory();
-        let writer = Writer::new(dir.clone()).unwrap();
-        assert!(Writer::new(dir.clone()).is_err());
+        let writer = Writer::new(dir.clone(), super::super::MAX_BYTES).unwrap();
+        assert!(Writer::new(dir.clone(), super::super::MAX_BYTES).is_err());
         drop(writer);
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(Writer::new(dir.clone()).is_err());
+        assert!(Writer::new(dir.clone(), super::super::MAX_BYTES).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 }

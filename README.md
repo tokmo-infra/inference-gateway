@@ -1,5 +1,3 @@
-> 2026-12-06 失败结构诊断：A1/A2 已逐台排空更新 Rust 核心到 `144974a3`，二进制 SHA256 `51a7f2192c7dddbcad7829a139aa5c674d4af9f65a6a517c778c252de6d29d23`。失败日志增加处理前后字段路径、JSON 类型与兼容性线索，不保存正文或字段值；保持 24 小时清理和每节点 1 GiB 上限。GitHub 主线同步为 `3fe792ea`，统一 Rust 入口仍未上线。详见 `docs/failure-reasons.md`、`sources.lock.json` 与 prod-config 待审 PR #105。
-
 # inference-gateway · 推理网关
 
 两台 CPU 节点内网 Shim 的替换项目。Rust 核心处理 HTTP 转发、Chat / Responses / Messages、工具、用量、会话历史和 Router / Dynamo 绑定；独立 Python Worker 处理媒体编解码。生产仍按原发布流程逐台切换。
@@ -19,7 +17,7 @@
     python -m pip install -e '.[media,test]'
     python -m pytest -q
 
-本仓只维护 Shim：协议转换、模型兼容策略、会话历史和媒体 Worker。Router、Dynamo 源码分别在 `inference-engine` 的 `router/`、`dynamo/`，镜像构建输入在 `images/`；模型运行参数在 `model-runtime-config`。生产目录中的实际参数、节点、启动命令按模型归档到 `model-runtime-config/models/`，A1/A2 共用部署配置在其 `shared/shim/`。完整验收与历史回执留在本机生产目录，不向 `inference-tests` 推送；实际部署基线另经 `prod-config` PR 交 `wynn-approve` 审批。仓库不保存凭据、客户原始请求或编解码二进制。生产 HTTP 入口已接入新 Shim；原 TLS/认证/账本入口保留。
+本仓只维护 Shim：协议转换、模型兼容策略、会话历史和媒体 Worker。Router、Dynamo 源码分别在 `inference-engine` 的 `router/`、`dynamo/`，镜像构建输入在 `images/`；模型运行参数在 `model-runtime-config`。生产目录中的实际参数、节点、启动命令按模型归档到 `model-runtime-config/models/`，A1/A2 共用部署配置在其 `shared/shim/`。完整验收与历史回执留在本机生产目录，不向 `inference-tests` 推送；实际部署基线另经 `prod-config` PR 交 `wynn-approve` 审批。仓库不保存凭据、客户原始请求或编解码二进制。生产 HTTP/TLS 统一入口已部署；当前固定制品及限制见 docs/tencent-shim-production-20261208.md。
 
 新后端通过显式 `backend_bindings` 接入实际 HTTP 入口，示例见 [本机联调配置](configs/backend-bindings.loopback.json)。此路径只用于已由入口隔离的固定租户，Dynamo / Router 的 Responses 可显式接入持久化 Shim 历史，跨节点续轮由 ID 指定的 shard 处理；`local` 仍只用于单个固定 owner 的本机联调。配置条件、真实 HTTP 回归命令及待验收范围见 [后端对接](docs/backend-contract.md) 和 [2026-12-04 联调记录](docs/backend-integration-20261204.md)。
 
@@ -31,4 +29,4 @@ DeepSeek 内联静态图片先经过媒体 Worker，压缩后再验证模型输�
 
 部署该策略须同时更新 Rust Shim 和 Python Worker，并保持 `SHIM_REQUEST_MEMORY_MIB` 至少为默认的 4096。HTTP JSON 解析按请求字节的 8 倍预留内存；512 MiB 的备用节点配置会在 48 MiB 图片经 base64 编码后提前返回 429。总 HTTP 请求体仍受独立的 256 MiB 上限和并发内存预算约束。回归入口为 `tests/test_deepseek_large_images.py`；设置 `RUST_SHIM_BINARY` 才会执行真实 Rust HTTP 与全新 Worker 的历史重放检查。
 
-内网正式主线为 `main`，GitHub 开发入口为 `tokmo-infra/inference-gateway:main`。本次合并保留内网与 GitHub 完整历史；除本 README 和 `sources.lock.json` 的内网归档信息外，源码与上列 GitHub 提交完全一致。生产 Rust 制品基于原核心单独构建，Python 媒体 Worker 仍用 `72c0214`。本次未新建或移动发布标签，源码同步不代表统一入口已部署。
+内网与 GitHub 主线保留各自历史。除本 README 和 sources.lock.json 的内网归档信息外，本次源码与 GitHub 主线 ab87d72fef2b349a1e7fa879bf30320e7ab4e1c9 完全一致。主线提交不等于线上制品；线上 A1/A2 为固定 32acb4c，59/89 专测 Shim 为 c11fadc。

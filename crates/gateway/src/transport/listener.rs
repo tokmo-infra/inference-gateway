@@ -20,14 +20,23 @@ pub struct Connection {
     _permit: OwnedSemaphorePermit,
     _source: Option<SourcePermit>,
 }
+impl Connection {
+    pub(super) fn plain(inner: TcpStream, permit: OwnedSemaphorePermit) -> Self {
+        Self {
+            inner,
+            _permit: permit,
+            _source: None,
+        }
+    }
+}
 #[derive(Clone, Copy)]
 pub struct Peer(pub SocketAddr);
 impl LimitedListener {
     pub fn new(inner: TcpListener, max: usize) -> Self {
-        Self {
-            inner,
-            slots: Arc::new(Semaphore::new(max)),
-        }
+        Self::shared(inner, Arc::new(Semaphore::new(max)))
+    }
+    pub fn shared(inner: TcpListener, slots: Arc<Semaphore>) -> Self {
+        Self { inner, slots }
     }
 }
 impl axum::serve::Listener for LimitedListener {
@@ -129,6 +138,11 @@ pub struct TlsLimit {
     counts: Sources,
     per_ip: usize,
 }
+pub(super) enum TlsAdmissionError {
+    Global,
+    PerIp,
+    Socket,
+}
 impl TlsLimit {
     pub fn new(max: usize, per_ip: usize) -> Self {
         Self {
@@ -137,38 +151,33 @@ impl TlsLimit {
             per_ip,
         }
     }
-}
-impl<S> axum_server::accept::Accept<TcpStream, S> for TlsLimit {
-    type Stream = Connection;
-    type Service = S;
-    type Future = std::future::Ready<io::Result<(Self::Stream, S)>>;
-    fn accept(&self, inner: TcpStream, service: S) -> Self::Future {
-        std::future::ready((|| {
-            let denied = || io::Error::other("TLS connection limit");
-            let permit = self
-                .slots
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| denied())?;
-            let source = inner.peer_addr()?.ip().to_canonical();
-            inner.set_nodelay(true)?;
-            let mut counts = self.counts.lock().unwrap();
-            let count = counts.entry(source).or_default();
-            if *count >= self.per_ip {
-                return Err(denied());
-            }
-            *count += 1;
-            Ok((
-                Connection {
-                    inner,
-                    _permit: permit,
-                    _source: Some(SourcePermit {
-                        source,
-                        counts: self.counts.clone(),
-                    }),
-                },
-                service,
-            ))
-        })())
+    pub(super) fn admit(
+        &self,
+        inner: TcpStream,
+        address: SocketAddr,
+    ) -> Result<Connection, TlsAdmissionError> {
+        let permit = self
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| TlsAdmissionError::Global)?;
+        let source = address.ip().to_canonical();
+        inner
+            .set_nodelay(true)
+            .map_err(|_| TlsAdmissionError::Socket)?;
+        let mut counts = self.counts.lock().unwrap();
+        let count = counts.entry(source).or_default();
+        if *count >= self.per_ip {
+            return Err(TlsAdmissionError::PerIp);
+        }
+        *count += 1;
+        Ok(Connection {
+            inner,
+            _permit: permit,
+            _source: Some(SourcePermit {
+                source,
+                counts: self.counts.clone(),
+            }),
+        })
     }
 }

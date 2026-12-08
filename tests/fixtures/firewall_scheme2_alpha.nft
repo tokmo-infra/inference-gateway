@@ -1,0 +1,23 @@
+# Synthetic test data. The handle is illustrative; the lab reads its own anchor.
+table inet filter {
+    counter example_tls_deny {
+        packets 0 bytes 0
+    }
+
+    chain input {
+        type filter hook input priority filter; policy drop;
+        ct state established,related accept
+        ct state invalid drop
+        iif "lo" accept
+        ip protocol icmp accept
+        meta l4proto ipv6-icmp accept
+        iifname "ex-lan" ether saddr 02:00:00:00:00:b2 udp dport 30100 accept
+        iifname "ex-lan" ip saddr { 192.0.2.100, 192.0.2.101 } tcp dport 8080 accept # handle 750
+        iifname "ex-tunnel" tcp dport 8080 accept
+        iifname "ex-lan" ip saddr 192.0.2.100 tcp dport { 18443, 18444 } accept
+        iifname "ex-wan" ip saddr 203.0.113.48 tcp dport 18443 ct state new ct count over 512 counter packets 0 bytes 0 drop
+        iifname "ex-wan" ip saddr 203.0.113.48 ip daddr 203.0.113.200 tcp dport 18443 ct state new counter packets 0 bytes 0 accept
+        tcp dport { 18443, 18444 } counter name "example_tls_deny" drop
+        iifname "ex-lan" ip saddr 192.0.2.81 ip daddr 192.0.2.80 tcp dport { 30101, 30102 } accept
+    }
+}

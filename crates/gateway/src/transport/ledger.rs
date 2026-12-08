@@ -1,4 +1,5 @@
 //! V1 usage ledger; the inference path never waits for disk.
+use crate::protocol::Api;
 use serde_json::Value;
 use std::{
     fs::{self, OpenOptions},
@@ -7,7 +8,10 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{
+            AtomicU64,
+            Ordering::{Acquire, Relaxed, Release},
+        },
         mpsc,
     },
 };
@@ -19,9 +23,10 @@ pub struct Usage {
     pub completion: Option<u64>,
     pub reasoning: Option<u64>,
     pub up_id: Option<String>,
+    saw_usage: bool,
 }
 impl Usage {
-    pub fn observe(&mut self, event: &Value) {
+    pub fn observe(&mut self, event: &Value, api: Api) {
         let value = event
             .get("response")
             .or_else(|| event.get("message"))
@@ -35,38 +40,69 @@ impl Usage {
             self.up_id = Some(id.into());
         }
         let u = &value["usage"];
-        let count = |keys: &[&str]| keys.iter().find_map(|key| u[*key].as_u64());
-        let cache_read = count(&["cache_read_input_tokens"]);
-        let cache_created = count(&["cache_creation_input_tokens"]);
-        let prompt = count(&["prompt_tokens", "input_tokens"]).map(|n| {
-            n.saturating_add(cache_read.unwrap_or(0))
-                .saturating_add(cache_created.unwrap_or(0))
+        if !u.is_object() {
+            return;
+        }
+        self.saw_usage = true;
+        let count = |key: &str| u[key].as_u64();
+        let (input, output, details, fallback_input, fallback_output, fallback_details) =
+            if api == Api::Responses {
+                (
+                    "input_tokens",
+                    "output_tokens",
+                    "input_tokens_details",
+                    "prompt_tokens",
+                    "completion_tokens",
+                    "prompt_tokens_details",
+                )
+            } else {
+                (
+                    "prompt_tokens",
+                    "completion_tokens",
+                    "prompt_tokens_details",
+                    "input_tokens",
+                    "output_tokens",
+                    "input_tokens_details",
+                )
+            };
+        let cache_read = count("cache_read_input_tokens");
+        let prompt = count(input).or_else(|| count(fallback_input)).map(|n| {
+            if api == Api::Messages {
+                n.saturating_add(cache_read.unwrap_or(0))
+                    .saturating_add(count("cache_creation_input_tokens").unwrap_or(0))
+            } else {
+                n
+            }
         });
-        self.prompt = prompt.or(self.prompt);
-        self.cached = u
-            .pointer("/prompt_tokens_details/cached_tokens")
-            .or_else(|| u.pointer("/input_tokens_details/cached_tokens"))
-            .and_then(Value::as_u64)
-            .or_else(|| count(&["prompt_cache_hit_tokens", "cached_tokens"]))
-            .or(cache_read)
-            .or(self.cached);
-        self.completion = count(&["completion_tokens", "output_tokens"]).or(self.completion);
-        self.reasoning = u
-            .pointer("/completion_tokens_details/reasoning_tokens")
-            .or_else(|| u.pointer("/output_tokens_details/reasoning_tokens"))
-            .and_then(Value::as_u64)
-            .or_else(|| count(&["reasoning_tokens"]))
-            .or(self.reasoning);
+        // Each usage event is a cumulative snapshot, never an increment.
+        self.prompt = self.prompt.max(prompt);
+        self.cached = self.cached.max(
+            u[details]["cached_tokens"]
+                .as_u64()
+                .or_else(|| u[fallback_details]["cached_tokens"].as_u64())
+                .or_else(|| count("prompt_cache_hit_tokens"))
+                .or_else(|| count("cached_tokens"))
+                .or(cache_read),
+        );
+        self.completion = self
+            .completion
+            .max(count(output).or_else(|| count(fallback_output)));
+        self.reasoning = self
+            .reasoning
+            .max(u["completion_tokens_details"]["reasoning_tokens"].as_u64())
+            .max(u["output_tokens_details"]["reasoning_tokens"].as_u64())
+            .max(count("reasoning_tokens"));
     }
     pub fn seen(&self) -> bool {
-        [self.prompt, self.cached, self.completion, self.reasoning]
-            .iter()
-            .any(Option::is_some)
+        self.saw_usage
     }
 }
 #[derive(Default)]
 struct Counters {
+    pending: AtomicU64,
     written: AtomicU64,
+    tls_written: AtomicU64,
+    tls_errors: AtomicU64,
     errors: AtomicU64,
     dropped: AtomicU64,
 }
@@ -84,14 +120,22 @@ impl Ledger {
             .name("shim-usage-ledger".into())
             .spawn(move || {
                 while let Ok(v) = receiver.recv() {
+                    let tls = v.get("listener").and_then(Value::as_str) == Some("tls");
                     match append(&dir, &v) {
                         Ok(()) => {
+                            if tls {
+                                worker.tls_written.fetch_add(1, Relaxed);
+                            }
                             worker.written.fetch_add(1, Relaxed);
                         }
                         Err(_) => {
+                            if tls {
+                                worker.tls_errors.fetch_add(1, Relaxed);
+                            }
                             worker.errors.fetch_add(1, Relaxed);
                         }
                     }
+                    worker.pending.fetch_sub(1, Release);
                 }
             })?;
         Ok(Self {
@@ -101,13 +145,22 @@ impl Ledger {
         })
     }
     pub fn submit(&self, v: Value) {
+        self.counters.pending.fetch_add(1, Relaxed);
         if self.sender.as_ref().unwrap().try_send(v).is_err() {
             self.counters.dropped.fetch_add(1, Relaxed);
+            self.counters.pending.fetch_sub(1, Release);
         }
+    }
+    pub fn tls_writes(&self) -> (u64, u64) {
+        (
+            self.counters.tls_written.load(Relaxed),
+            self.counters.tls_errors.load(Relaxed),
+        )
     }
     pub fn metrics(&self) -> String {
         format!(
-            "tokmo_shim_ledger_records_total {}\ntokmo_shim_ledger_write_errors_total {}\nshim_ledger_dropped_total {}\n",
+            "shim_ledger_pending_records {}\ntokmo_shim_ledger_records_total {}\ntokmo_shim_ledger_write_errors_total {}\nshim_ledger_dropped_total {}\n",
+            self.counters.pending.load(Acquire),
             self.counters.written.load(Relaxed),
             self.counters.errors.load(Relaxed),
             self.counters.dropped.load(Relaxed)
@@ -148,7 +201,20 @@ fn append(dir: &Path, v: &Value) -> io::Result<()> {
     {
         return Err(io::Error::other("unsafe ledger file"));
     }
-    fs2::FileExt::try_lock_exclusive(&file)?;
+    // Compatible ingress generations append to the same local daily ledger during
+    // drain. Only the dedicated ledger thread waits; an abandoned lock cannot
+    // stall shutdown indefinitely. Do not retry a write once it has started.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => break,
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted)
+                && std::time::Instant::now() < until => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            Err(e) => return Err(e),
+        }
+    }
     let end = file.metadata()?.len();
     let mut line = serde_json::to_vec(v)?;
     line.push(b'\n');
@@ -157,4 +223,142 @@ fn append(dir: &Path, v: &Value) -> io::Result<()> {
         return Err(e);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod drain_tests {
+    use super::*;
+
+    #[test]
+    fn overlapping_generations_append_once_to_the_same_daily_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        append(tmp.path(), &Value::from(0)).unwrap();
+        let path = fs::read_dir(tmp.path()).unwrap().next().unwrap().unwrap().path();
+        let held = fs::File::open(&path).unwrap();
+        fs2::FileExt::lock_exclusive(&held).unwrap();
+        let a = Ledger::start(tmp.path().into()).unwrap();
+        let b = Ledger::start(tmp.path().into()).unwrap();
+        for n in 1..=300 {
+            (if n % 2 == 0 { &a } else { &b }).submit(Value::from(n));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        drop(held);
+        drop((a, b));
+        let mut rows: Vec<u64> = fs::read_to_string(path).unwrap().lines()
+            .map(|line| serde_json::from_str(line).unwrap()).collect();
+        rows.sort_unstable();
+        assert_eq!(rows, (0..=300).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn pending_includes_queued_rows_and_excludes_rejected_submissions() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let counters = Arc::new(Counters::default());
+        let ledger = Ledger {
+            sender: Some(sender),
+            counters: counters.clone(),
+            thread: None,
+        };
+        ledger.submit(Value::Null);
+        ledger.submit(Value::Null);
+        assert_eq!(counters.pending.load(Acquire), 1);
+        assert_eq!(counters.dropped.load(Relaxed), 1);
+        drop(receiver);
+        ledger.submit(Value::Null);
+        assert_eq!(counters.pending.load(Acquire), 1);
+        assert_eq!(counters.dropped.load(Relaxed), 2);
+    }
+
+    #[test]
+    fn joined_writer_accounts_for_every_accepted_record_even_on_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        for (path, expect_ok) in [
+            (tmp.path().to_owned(), true),
+            (tmp.path().join("missing"), false),
+        ] {
+            let ledger = Ledger::start(path).unwrap();
+            let counters = ledger.counters.clone();
+            for n in 0..64 {
+                ledger.submit(Value::from(n));
+            }
+            drop(ledger);
+            assert_eq!(counters.pending.load(Acquire), 0);
+            assert_eq!(
+                counters.written.load(Relaxed),
+                if expect_ok { 64 } else { 0 }
+            );
+            assert_eq!(
+                counters.errors.load(Relaxed),
+                if expect_ok { 0 } else { 64 }
+            );
+            assert_eq!(counters.dropped.load(Relaxed), 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tls_monitor_tests {
+    use super::*;
+    #[test]
+    fn count_actual_writes_and_errors_for_tls_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("ledger");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let ledger = Ledger::start(dir.clone()).unwrap();
+        let until = |expected| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while ledger.counters.pending.load(Acquire) != 0 || ledger.tls_writes() != expected {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let send = || {
+            for listener in ["plain", "tls"] {
+                ledger.submit(serde_json::json!({"listener":listener}));
+            }
+        };
+        send();
+        until((1, 0));
+        fs::rename(&dir, tmp.path().join("detached")).unwrap();
+        send();
+        until((1, 1));
+        assert!(
+            ledger
+                .metrics()
+                .contains("tokmo_shim_ledger_write_errors_total 2\n")
+        );
+    }
+}
+
+#[cfg(test)]
+mod observed_usage_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn cumulative_usage_is_neither_summed_nor_overwritten_by_a_partial_tail() {
+        let mut usage = Usage::default();
+        usage.observe(&json!({"usage":null}), Api::Chat);
+        assert!(!usage.seen());
+        usage.observe(
+            &json!({"usage":{"prompt_tokens":10,"completion_tokens":4,
+            "completion_tokens_details":{"reasoning_tokens":1},"reasoning_tokens":2}}),
+            Api::Chat,
+        );
+        for _ in 0..2 {
+            usage.observe(
+                &json!({"usage":{"completion_tokens":1,"reasoning_tokens":1}}),
+                Api::Chat,
+            );
+        }
+        assert!(usage.seen());
+        assert_eq!(
+            (usage.prompt, usage.completion, usage.reasoning),
+            (Some(10), Some(4), Some(2))
+        );
+        assert_eq!(usage.cached, None);
+    }
 }

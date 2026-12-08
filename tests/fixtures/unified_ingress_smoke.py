@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Standalone loopback regression; no dependencies, routes or credentials from host."""
 import argparse
+import base64
 import hashlib
 from http.client import HTTPConnection, HTTPSConnection
 import json
 import os
+import re
 from pathlib import Path
 import socket
 import ssl
@@ -13,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 CHAT = "/v1/chat/completions"
@@ -70,6 +73,7 @@ class Mock(BaseHTTPRequestHandler):
         data = json.dumps(value).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
+        self.send_header("X-Shim-Route", "synthetic-internal-route")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -102,6 +106,42 @@ def row(d, name, rid):
     return None
 
 
+def worker_environment(binary, cwd):
+    """Bind both the Worker and its -m shim_media.codec child to the same code."""
+    version = subprocess.check_output([str(binary), "--version"], text=True).strip().split()
+    if len(version) != 3 or version[0] != "tokmo-gateway":
+        raise ValueError("unrecognized gateway version")
+    if version[-1] == "development":
+        source = Path(__file__).resolve().parents[2] / "src"
+        if not all((source / "shim_media" / name).is_file() for name in ("__init__.py", "media_service.py", "codec.py")):
+            raise ValueError("development smoke needs the checkout's src/shim_media")
+    else:
+        source = binary.parent / "smoke-media-worker.zip"
+        if not source.is_file():
+            raise ValueError("missing smoke-media-worker.zip: package the Worker at the gateway revision")
+        checksum = source.with_suffix(".sha256")
+        expected = hashlib.sha256(source.read_bytes()).hexdigest() + "  " + source.name
+        if not checksum.is_file() or checksum.read_text().strip() != expected:
+            raise ValueError("missing or mismatched Worker archive checksum")
+        with zipfile.ZipFile(source) as z:
+            manifest = json.loads(z.read("release.json"))
+        if (not re.fullmatch(r"[0-9a-f]{40}", version[-1]) or manifest.get("revision") != version[-1]
+                or manifest.get("gateway_sha256") != hashlib.sha256(binary.read_bytes()).hexdigest()):
+            raise ValueError("gateway and bundled Worker do not match")
+    env = dict(PATH=os.environ["PATH"], TMPDIR=str(cwd), PYTHONPATH=str(source),
+               PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1")
+    # Probe using the very interpreter, cwd and import path used for both children.
+    probe = """import importlib.util, sys
+from pathlib import Path
+root = Path(sys.argv[1]) / 'shim_media'
+for name in ('media_service', 'codec', 'media_formats'):
+    if Path(importlib.util.find_spec('shim_media.' + name).origin) != root / (name + '.py'):
+        raise SystemExit('unexpected media module origin: ' + name)
+"""
+    subprocess.run([sys.executable, "-B", "-c", probe, str(source)], env=env, cwd=cwd, check=True)
+    return env
+
+
 def suite(binary, migrate, large=False, drain=0, log_failure=False, media_worker=False):
     with tempfile.TemporaryDirectory(prefix="shim-unified-") as tmp:
         root = Path(tmp)
@@ -124,6 +164,8 @@ def suite(binary, migrate, large=False, drain=0, log_failure=False, media_worker
         failure_dir, ledger_dir = root / "failures", root / "usage"
         failure_dir.mkdir(mode=0o700) if not log_failure else failure_dir.touch()
         ledger_dir.mkdir(mode=0o750)
+        reasons = root / "reasons"
+        reasons.mkdir(mode=0o700)
         (root / "binding.key").write_bytes(b"b" * 32)
         (root / "cluster.key").write_bytes(b"c" * 32)
         url = f"http://127.0.0.1:{upstream.server_port}"
@@ -143,7 +185,8 @@ def suite(binary, migrate, large=False, drain=0, log_failure=False, media_worker
         env = {"PATH":os.environ["PATH"], "SHIM_REQUIRE_UNIFIED_INGRESS":"1", "SHIM_HOST":"127.0.0.1", "SHIM_PORT":str(plain), "SHIM_TLS_PORT":str(tls), "SHIM_MANAGEMENT_PORT":str(mgmt),
                "SHIM_RULES_PATH":str(root / "rules.json"),"SHIM_TLS_CERT":str(cert), "SHIM_TLS_KEY":str(key),"SHIM_INGRESS_CALLERS_PATH":str(root / "callers.json"),
                "SHIM_BINDING_KEY_FILE":str(root / "binding.key"),"SHIM_BINDING_TENANT":"offline-smoke","SHIM_HISTORY_ENABLE":"1","SHIM_HISTORY_IDENTITY":"bearer","SHIM_HISTORY_CLUSTER_KEY_FILE":str(root / "cluster.key"),
-               "SHIM_FAILURE_LOG_DIR":str(failure_dir), "SHIM_LEDGER_DIR":str(ledger_dir), "SHIM_RUNTIME_THREADS":"2", "SHIM_MAX_INFLIGHT":"8", "SHIM_SHUTDOWN_SECONDS":"1", "SHIM_REQUEST_MEMORY_MIB":"768"}
+               "SHIM_FAILURE_LOG_DIR":str(failure_dir), "SHIM_FAILURE_REASON_DIR":str(reasons),
+               "SHIM_FAILURE_LOG_NODE":os.environ.get("SHIM_TEST_NODE", "offline"), "SHIM_LEDGER_DIR":str(ledger_dir), "SHIM_RUNTIME_THREADS":"2", "SHIM_MAX_INFLIGHT":"8", "SHIM_SHUTDOWN_SECONDS":"1", "SHIM_REQUEST_MEMORY_MIB":"768"}
         logfile = (root / "gateway.log").open("w+")
         proc = None
         worker = None
@@ -178,15 +221,55 @@ def suite(binary, migrate, large=False, drain=0, log_failure=False, media_worker
             if media_worker:
                 worker_root = tempfile.TemporaryDirectory(prefix="shim-media-", dir="/tmp")
                 media_sock = Path(worker_root.name) / "m.sock"
-                worker = subprocess.Popen([sys.executable, "-B", "-m", "shim_media.media_service", "--socket", str(media_sock), "--spool", str(root / "media-spool"), "--image-workers", "1", "--video-workers", "1"], stdout=logfile, stderr=subprocess.STDOUT)
+                worker_env = worker_environment(binary, root)
+                worker = subprocess.Popen([sys.executable, "-B", "-m", "shim_media.media_service", "--socket", str(media_sock), "--spool", str(root / "media-spool"), "--image-workers", "1", "--video-workers", "1"], env=worker_env, cwd=root, stdout=logfile, stderr=subprocess.STDOUT)
                 until(media_sock.exists)
                 env.update(SHIM_MEDIA_ENABLE="1", SHIM_MEDIA_SOCKET=str(media_sock), SHIM_REQUEST_MEMORY_MIB="2048")
             proc = start("test61", root / "old")
-            assert http(CHAT, None, chat())[0] == 403
+            status, rejected_id, rejected_body = http(CHAT, None, chat())
+            assert status == 403
+            if not log_failure:
+                denied = until(lambda: row(failure_dir, "failures.jsonl*", rejected_id))
+                assert denied["request_body_capture"] == "not_read"
+                assert base64.b64decode(denied["response_body_b64"]) == rejected_body
+                metrics = dict(line.split() for line in http("/metrics", port=mgmt)[2].decode().splitlines()
+                               if line.startswith(("shim_failure_log_", "shim_failure_reason_")))
+                assert int(metrics["shim_failure_log_max_bytes"]) + int(metrics["shim_failure_reason_max_bytes"]) == 8 << 30
+                assert metrics["shim_failure_log_retention_seconds"] == metrics["shim_failure_reason_retention_seconds"] == "604800"
+            status, rid, body = http("/v1/models", "wrong")
+            assert status == 403
+            if not log_failure:
+                denied = until(lambda: row(failure_dir, "failures.jsonl*", rid))
+                assert base64.b64decode(denied["response_body_b64"]) == body
+            client, wrong_method = http(CHAT, opened=True)
+            try:
+                assert wrong_method.status == 405 and wrong_method.getheader("Allow") == "POST"
+                rid = wrong_method.getheader("X-Tokmo-Request-Id")
+                assert json.loads(wrong_method.read())["error"]["code"] == "method_not_allowed"
+            finally:
+                client.close()
+            if not log_failure:
+                logged = until(lambda: row(failure_dir, "failures.jsonl*", rid))
+                assert logged["status"] == 405
+                assert list(map(base64.b64decode, logged["response_headers_b64"]["allow"])) == [b"POST"]
+            status, rid, body = http("/missing?literal=1")
+            assert status == 404 and json.loads(body)["error"]["code"] == "path_not_allowed"
+            if not log_failure:
+                unmatched = until(lambda: row(failure_dir, "failures.jsonl*", rid))
+                assert unmatched["request_uri"] == "/missing?literal=1" and unmatched["path"] == "(unmatched)"
             assert http(CHAT,"wrong",chat())[0] == 403
             assert http(CHAT,"plain",chat())[0] == 403
             assert http(CHAT,"blocked",chat(),headers={"X-Forwarded-For":"127.0.0.2"})[0] == 403
             assert http(CHAT,"plain",chat(),port=plain)[0] == 200
+            client, tls_response = http(CHAT, "a", chat(), headers={"X-Data-Parallel-Rank":"999"}, opened=True)
+            try:
+                assert tls_response.status == 200
+                assert tls_response.getheader("X-Shim-Route") is None
+                assert tls_response.getheader("X-Shim-Applied") is None
+                tls_response.read()
+                assert "x-data-parallel-rank" not in upstream.calls[-1][1]
+            finally:
+                client.close()
             assert http("/metrics",port=plain)[0] == 404
             assert http("/v1/messages", body=chat())[0] == 404
             assert http("/v1/%63hat/completions",body=chat())[0] == 404
@@ -209,6 +292,7 @@ def suite(binary, migrate, large=False, drain=0, log_failure=False, media_worker
             status, rid, body = http(CHAT, "a", chat(stream=True))
             assert status == 200 and b"[DONE]" in body
             assert upstream.calls[-1][2]["stream_options"]["include_usage"] is True
+            ok_rid = rid
             account = until(lambda: row(ledger_dir, "usage-*.jsonl", rid))
             assert (account["caller"], account["listener"], account["usage_src"], account["prompt"], account["cached"], account["completion"], account["reasoning"]) == ("a", "tls", "upstream", 9, 3, 2, 1), account
             status,rid,body = http(CHAT,"a",chat(stream=True,metadata={"case":"interrupted"}))
@@ -216,13 +300,51 @@ def suite(binary, migrate, large=False, drain=0, log_failure=False, media_worker
             if not log_failure:
                 logged = until(lambda: row(failure_dir, "failures.jsonl*", rid))
                 assert (logged["http_status"], logged["status"]) == (200,502), logged
+                assert base64.b64decode(logged["response_body_b64"]) == body
+                assert b"first" in base64.b64decode(logged["upstream_body_b64"])
+                assert row(failure_dir, "failures.jsonl*", ok_rid) is None
+                assert row(reasons, "failure-*.jsonl", ok_rid) is None
             else:
                 assert b"shim_failure_log_unavailable 1" in http("/metrics", port=mgmt)[2]
-            status,rid,body = http(CHAT,"a",chat(metadata={"case":"upstream-error","api_key":"scrub","url":"https://test.invalid/file?sig=scrub"}))
+            raw = json.dumps(chat(metadata={"case":"upstream-error","api_key":"raw-key",
+                                            "url":"https://test.invalid/file?sig=raw"}), indent=2).encode()
+            client = conn(tls)
+            try:
+                client.putrequest("POST", CHAT + "?raw=1")
+                client.putheader("Authorization", "Bearer " + KEYS["a"])
+                client.putheader("Cookie", "raw-cookie")
+                client.putheader("X-Duplicate", "first")
+                client.putheader("X-Duplicate", b"\xff")
+                client.putheader("X-New-Api-Request-Id", "outer-offline-1")
+                client.putheader("Content-Type", "application/json")
+                client.putheader("Content-Length", str(len(raw)))
+                client.endheaders(raw)
+                response = client.getresponse()
+                status, rid, body = response.status, response.getheader("X-Tokmo-Request-Id"), response.read()
+            finally:
+                client.close()
             assert status == 400 and b"credential" not in body
             if not log_failure:
                 logged = until(lambda: row(failure_dir, "failures.jsonl*", rid))
-                assert logged["request_body"]["metadata"] == {"case":"upstream-error","api_key":"[redacted]","url":"https://test.invalid/file"}
+                assert logged["node"] == os.environ.get("SHIM_TEST_NODE", "offline")
+                assert logged["request_uri"] == CHAT + "?raw=1"
+                assert base64.b64decode(logged["request_body_b64"]) == raw
+                assert base64.b64decode(logged["response_body_b64"]) == body
+                assert base64.b64decode(logged["upstream_body_b64"]) == json.dumps(
+                    {"error":{"message":"private upstream credential should never be echoed"}}).encode()
+                h = logged["request_headers_b64"]
+                assert list(map(base64.b64decode, h["x-duplicate"])) == [b"first", b"\xff"]
+                assert base64.b64decode(h["cookie"][0]) == b"raw-cookie"
+                assert base64.b64decode(h["authorization"][0]) == ("Bearer " + KEYS["a"]).encode()
+                summary = until(lambda: row(reasons, "failure-*.jsonl", rid))
+                assert summary["correlation_ids"]["x-new-api-request-id"] == "outer-offline-1"
+                assert (failure_dir / "failures.jsonl").stat().st_mode & 0o777 == 0o600
+                malformed = b'{ "key" : "\xff"'
+                status, malformed_id, malformed_body = http(CHAT, "a", malformed)
+                assert status == 400
+                bad = until(lambda: row(failure_dir, "failures.jsonl*", malformed_id))
+                assert base64.b64decode(bad["request_body_b64"]) == malformed
+                assert base64.b64decode(bad["response_body_b64"]) == malformed_body
             if large:
                 too_large = str(16 * 1024**2 + 1)
                 assert http(CHAT,"b",b"",headers={"Content-Length":too_large})[0] == 413
@@ -230,24 +352,45 @@ def suite(binary, migrate, large=False, drain=0, log_failure=False, media_worker
                 status,rid,_ = http(CHAT,"a",request)
                 assert status != 200
                 logged = until(lambda: row(failure_dir, "failures.jsonl*", rid), 25)
-                assert logged["request_body_capture"] == "captured" and logged["request_body"]["messages"] == request["messages"]
+                assert logged["request_body_capture"] == "captured"
+                assert hashlib.sha256(base64.b64decode(logged["request_body_b64"])).hexdigest() == hashlib.sha256(json.dumps(request).encode()).hexdigest()
             if media_worker:
-                import base64
                 from io import BytesIO
                 from PIL import Image
                 with BytesIO() as png:
                     Image.new("L", (8192, 8192), 128).save(png, format="PNG", compress_level=0)
                     assert 40 * 1024**2 < png.tell() < 128 * 1024**2
+                    source_bytes = png.tell()
                     data_url = "data:image/png;base64," + base64.b64encode(png.getbuffer()).decode("ascii")
                 message = [{"role":"user","content":[{"type":"image_url","image_url":{"url":data_url}}]}]
+                # An ordinary TLS caller is rejected at admission; don't upload a
+                # large body after the server has already rejected its length.
+                # Also exercise the ordinary source cap on the actual Unix worker.
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as uds:
+                    uds.settimeout(5)
+                    uds.connect(str(media_sock))
+                    uds.sendall(("POST /image/v1/jobs HTTP/1.1\r\nHost: localhost\r\n"
+                                 "Content-Type: image/png\r\nX-Media-Profile: default\r\n"
+                                 f"X-Media-Scope: {'0' * 64}\r\nContent-Length: {40 * 1024**2 + 1}\r\n\r\n").encode())
+                    from http.client import HTTPResponse
+                    reply = HTTPResponse(uds); reply.begin()
+                    assert reply.status == 413 and json.loads(reply.read())["error"] == "media_too_large"
+                print("ordinary Worker image: 40 MiB + 1 byte declared, rejected (413 media_too_large)", flush=True)
+                count = len(upstream.calls)
+                status,_,body = http(CHAT,"b",b"",headers={"Content-Length": str(16 * 1024**2 + 1)})
+                assert status == 413 and json.loads(body)["error"]["code"] == "request_too_large" and len(upstream.calls) == count
+                print("ordinary TLS caller: 16 MiB + 1 byte declared, rejected (413 request_too_large), no upstream dispatch", flush=True)
                 for port in (tls, plain):
+                    before = len(upstream.calls)
                     status,_,body = http(CHAT,"a",chat(messages=message),port=port)
-                    assert status == 200, body
+                    assert status == 200, (status, json.loads(body)["error"]["code"])
+                    assert len(upstream.calls) == before + 1
                     wire = upstream.calls[-1][2]["messages"][0]["content"][0]["image_url"]["url"]
                     compressed = base64.b64decode(wire.split(",",1)[1], validate=True)
                     assert wire != data_url and len(compressed) <= 4 * 1024**2
                     with Image.open(BytesIO(compressed)) as img:
                         assert 0 < img.width < 8192 and 0 < img.height < 8192
+                        print(f"DeepSeek {'TLS' if port == tls else 'HTTP'}: 200; input={source_bytes} bytes 8192x8192; normalized={len(compressed)} bytes {img.width}x{img.height}; one upstream dispatch", flush=True)
             status,rid,body = http(RESPONSES,"a",{"model":DS,"input":"offline history"})
             assert status == 200, body
             old_id = json.loads(body)["id"]

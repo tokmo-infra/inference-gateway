@@ -7,6 +7,9 @@ use anyhow::Result;
 use dynamo_llm::http::service::service_v2::HttpService;
 use dynamo_llm::model_card::ModelDeploymentCard;
 use dynamo_llm::protocols::Annotated;
+use dynamo_llm::protocols::common::extensions::{
+    AGENT_CONTEXT_CONTEXT_KEY, AgentContext, SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId,
+};
 use dynamo_llm::protocols::openai::chat_completions::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
 };
@@ -35,8 +38,22 @@ impl AsyncEngine<SingleIn<NvCreateChatCompletionRequest>,
         let (request, context) = request.transfer(());
         let ctx = context.context();
         let case: Value = serde_json::from_slice(&std::fs::read(self.0.join("case.json"))?)?;
+        // HttpService has parsed/converted the HTTP request before this AsyncEngine boundary.
+        let affinity = context.get_optional::<SessionAffinityId>(SESSION_AFFINITY_CONTEXT_KEY)
+            .map_err(anyhow::Error::msg)?;
+        let agent = context.get_optional::<AgentContext>(AGENT_CONTEXT_CONTEXT_KEY)
+            .map_err(anyhow::Error::msg)?;
+        let nvext = request.nvext.as_ref();
         append(self.0.join("requests.jsonl"), serde_json::to_value(&request)?);
         append(self.0.join("effective.jsonl"), json!({
+            "route_context": {
+                "affinity": affinity.as_ref().map(|id| id.as_str()),
+                "agent_session": agent.as_ref().map(|a| a.session_id.as_str()),
+                "agent_parent": agent.as_ref().and_then(|a| a.parent_session_id.as_deref()),
+                "cache_salt": nvext.and_then(|n| n.cache_salt.as_deref()),
+                "prefill_worker": nvext.and_then(|n| n.prefill_worker_id),
+                "decode_worker": nvext.and_then(|n| n.decode_worker_id),
+            },
             "guided_json": request.get_guided_json(),
             "stop": request.extract_stop_conditions()?,
         }));
@@ -52,9 +69,14 @@ impl AsyncEngine<SingleIn<NvCreateChatCompletionRequest>,
         let cached = case.get("cached").cloned().unwrap_or(json!(3));
         let usage = json!({"prompt_tokens":10,"completion_tokens":2,"total_tokens":12,
             "prompt_tokens_details":{"cached_tokens":cached}});
-        let matched_stop = case.get("stop_reason").cloned().unwrap_or(Value::Null);
+        let matched_stop = request.nvext.as_ref().and_then(|ext| ext.extra_fields.as_ref())
+            .filter(|fields| fields.iter().any(|field| field == "stop_reason"))
+            .and_then(|_| case.get("stop_reason"))
+            .filter(|reason| !reason.is_null()).cloned();
         let frame = move |delta: Value, finish: Value, usage: Value, empty: bool| {
-            let metadata = if finish.is_null() {Value::Null} else {json!({"stop_reason": matched_stop})};
+            let metadata = if finish.is_null() { None } else {
+                matched_stop.as_ref().map(|reason| json!({"stop_reason": reason}))
+            };
             Annotated::from_data(serde_json::from_value(json!({
                 "id":"chatcmpl-fixture","object":"chat.completion.chunk","created":1,
                 "model":MODEL,"choices":if empty {json!([])} else {json!([

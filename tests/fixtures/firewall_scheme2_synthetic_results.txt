@@ -1,0 +1,23 @@
+SYNTHETIC example alpha; isolated TCP/netfilter regression
+PASS: 68 interface/source/destination/port cases, phase=native
+PASS: 68 interface/source/destination/port cases, phase=staged
+PASS: drain barrier closed with pre-stage flow, then namespace conntrack count reached zero
+PASS: one-test single new connection, withdrawal preserved open sockets
+PASS: one-primary single new connection, withdrawal preserved open sockets
+PASS: 68 interface/source/destination/port cases, phase=cut
+PASS: 5 deliberately mismatched DNATs hit input guard drop
+PASS: 256 native + 256 translated; #513 hit shared drop; LAN TLS independent
+PASS: rollback at cap; both old sockets live; released Rust slot refilled by legacy; #513 dropped
+PASS: 68 interface/source/destination/port cases, phase=rollback
+
+SYNTHETIC example beta; isolated TCP/netfilter regression
+PASS: 68 interface/source/destination/port cases, phase=native
+PASS: 68 interface/source/destination/port cases, phase=staged
+PASS: drain barrier closed with pre-stage flow, then namespace conntrack count reached zero
+PASS: one-test single new connection, withdrawal preserved open sockets
+PASS: one-primary single new connection, withdrawal preserved open sockets
+PASS: 68 interface/source/destination/port cases, phase=cut
+PASS: 5 deliberately mismatched DNATs hit input guard drop
+PASS: 256 native + 256 translated; #513 hit shared drop; LAN TLS independent
+PASS: rollback at cap; both old sockets live; released Rust slot refilled by legacy; #513 dropped
+PASS: 68 interface/source/destination/port cases, phase=rollback

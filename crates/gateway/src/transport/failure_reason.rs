@@ -1,5 +1,6 @@
-//! Bounded asynchronous diagnostic records with optional private 24-hour files.
+//! Bounded asynchronous diagnostic records with optional private seven-day files.
 mod files;
+pub const MAX_BYTES: u64 = 1 << 30;
 use crate::{
     error::ApiError,
     protocol::{Api, failure_reason as summary},
@@ -7,7 +8,7 @@ use crate::{
 use http::HeaderMap;
 use serde_json::{Value, json};
 use std::{
-    io::Write,
+    io::{self, Write},
     sync::{
         LazyLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -23,6 +24,18 @@ static PRUNED_FILES: AtomicU64 = AtomicU64::new(0);
 static PRUNED_BYTES: AtomicU64 = AtomicU64::new(0);
 static PERSISTENT: AtomicBool = AtomicBool::new(false);
 static AVAILABLE: AtomicBool = AtomicBool::new(false);
+const MAX_MIB_ENV: &str = "SHIM_FAILURE_REASON_MAX_MIB";
+const MIB: u64 = 1 << 20;
+static DISK_BUDGET: LazyLock<Option<u64>> = LazyLock::new(|| {
+    std::env::var_os(MAX_MIB_ENV).map_or(Some(MAX_BYTES), |value| {
+        let value = value.to_str()?;
+        if !value.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let mib: u64 = value.parse().ok()?;
+        (1..=MAX_BYTES / MIB).contains(&mib).then(|| mib * MIB)
+    })
+});
 static QUEUE: LazyLock<mpsc::SyncSender<Value>> = LazyLock::new(|| {
     let (sender, receiver) = mpsc::sync_channel::<Value>(256);
     let directory = std::env::var_os("SHIM_FAILURE_REASON_DIR");
@@ -30,10 +43,21 @@ static QUEUE: LazyLock<mpsc::SyncSender<Value>> = LazyLock::new(|| {
     let _ = std::thread::Builder::new()
         .name("shim-failure-reasons".into())
         .spawn(move || {
-            let mut writer = directory.map(|d| files::Writer::new(d.into())).transpose();
+            let mut writer = match *DISK_BUDGET {
+                Some(max_bytes) => directory
+                    .map(|d| files::Writer::new(d.into(), max_bytes))
+                    .transpose(),
+                None => Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "{MAX_MIB_ENV} must be a decimal integer from 1 to {}",
+                        MAX_BYTES / MIB
+                    ),
+                )),
+            };
             AVAILABLE.store(writer.is_ok(), Ordering::Relaxed);
-            if writer.is_err() {
-                eprintln!("Shim failure reason file writer unavailable; inspect directory permissions and exclusive ownership.");
+            if let Err(error) = &writer {
+                eprintln!("Shim failure reason writer unavailable: {error}");
             }
             loop {
                 let value = match receiver.recv_timeout(Duration::from_secs(30)) {
@@ -52,15 +76,16 @@ static QUEUE: LazyLock<mpsc::SyncSender<Value>> = LazyLock::new(|| {
                 let mut line = Vec::new();
                 let encoded = serde_json::to_writer(&mut line, &value);
                 line.push(b'\n');
-                let success = encoded.is_ok() && match &mut writer {
-                    Ok(Some(writer)) => writer.append(&line, files::now()).is_ok(),
-                    Ok(None) => {
-                        let mut output = b"[shim failure] ".to_vec();
-                        output.extend(line);
-                        std::io::stderr().lock().write_all(&output).is_ok()
-                    }
-                    Err(_) => false,
-                };
+                let success = encoded.is_ok()
+                    && match &mut writer {
+                        Ok(Some(writer)) => writer.append(&line, files::now()).is_ok(),
+                        Ok(None) => {
+                            let mut output = b"[shim failure] ".to_vec();
+                            output.extend(line);
+                            std::io::stderr().lock().write_all(&output).is_ok()
+                        }
+                        Err(_) => false,
+                    };
                 AVAILABLE.store(success, Ordering::Relaxed);
                 if success {
                     WRITTEN.fetch_add(1, Ordering::Relaxed);
@@ -87,7 +112,7 @@ pub fn metrics() -> String {
         u8::from(PERSISTENT.load(Ordering::Relaxed)),
         u8::from(AVAILABLE.load(Ordering::Relaxed)),
         files::RETENTION_SECONDS,
-        files::MAX_BYTES,
+        DISK_BUDGET.unwrap_or(0),
     )
 }
 pub struct Context {

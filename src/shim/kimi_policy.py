@@ -15,6 +15,11 @@ IMAGE_DETAILS = ('auto', 'low', 'high', 'original')
 
 def apply(body, endpoint, stream_usage):
     rewrites = []
+    allowed = endpoint == 'chat/completions' and normalize_allowed_tools(body)
+    if endpoint == 'chat/completions' and normalize_partial(body):
+        rewrites.append('partial->continue_final_message')
+    if allowed:
+        rewrites.append('tool_choice:allowed_tools->subset')
     if 'stream' in body and type(body['stream']) is not bool:
         raise ProtocolError('stream', 'Expected a boolean.')
     stop_key = {'chat/completions': 'stop', 'messages': 'stop_sequences'}.get(endpoint)
@@ -116,6 +121,68 @@ def apply(body, endpoint, stream_usage):
         elif isinstance(opts, dict) and 'include_usage' not in opts:
             opts['include_usage'] = stream_usage
     return rewrites
+
+
+def normalize_partial(body):
+    messages = body.get('messages')
+    if not isinstance(messages, list):
+        return False
+    partial = False
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict) or 'partial' not in message:
+            continue
+        flag = message['partial']
+        if type(flag) is not bool:
+            raise ProtocolError(f'messages.{index}.partial', 'Expected a boolean.')
+        if not flag:
+            continue
+        if index != len(messages)-1 or message.get('role') != 'assistant' or message.get('tool_calls'):
+            raise ProtocolError(f'messages.{index}.partial', 'Partial requires a final assistant text message without tool calls.')
+        content = message.get('content')
+        if isinstance(content, list):
+            if any(not isinstance(p, dict) or p.get('type') != 'text' or not isinstance(p.get('text'), str) for p in content):
+                raise ProtocolError(f'messages.{index}.content', 'Partial requires text content.')
+            content = ''.join(p['text'] for p in content)
+            message['content'] = content
+        if not isinstance(content, str):
+            raise ProtocolError(f'messages.{index}.content', 'Partial requires text content.')
+        partial = True
+    if not partial:
+        return False
+    if body.get('tool_choice', 'auto') not in ('auto', 'none'):
+        raise ProtocolError('tool_choice', 'Partial text continuation cannot require a tool call.')
+    body.update(continue_final_message=True, add_generation_prompt=False, echo=False)
+    if body.get('tools') or any(isinstance(m, dict) and 'tools' in m for m in messages):
+        body['tool_choice'] = 'none'
+    return True
+
+
+def normalize_allowed_tools(body):
+    choice = body.get('tool_choice')
+    if not isinstance(choice, dict) or choice.get('type') != 'allowed_tools':
+        return False
+    def invalid():
+        return ProtocolError('tool_choice.allowed_tools',
+            'Expected auto or required and a nonempty list of uniquely declared function tools.')
+    allowed = choice.get('allowed_tools')
+    if not isinstance(allowed, dict) or allowed.get('mode') not in ('auto', 'required'):
+        raise invalid()
+    selectors, declared = allowed.get('tools'), body.get('tools')
+    if not isinstance(selectors, list) or not 1 <= len(selectors) <= 128 or not isinstance(declared, list):
+        raise invalid()
+    def name(tool):
+        if isinstance(tool, dict) and tool.get('type') == 'function' and isinstance(tool.get('function'), dict):
+            value = tool['function'].get('name')
+            return value if isinstance(value, str) and value else None
+    names = set()
+    for selector in selectors:
+        key = name(selector)
+        if key is None or key in names or sum(name(tool) == key for tool in declared) != 1:
+            raise invalid()
+        names.add(key)
+    body['tools'] = [tool for tool in declared if name(tool) in names]
+    body['tool_choice'] = allowed['mode']
+    return True
 
 
 def image_detail(part, path):

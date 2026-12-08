@@ -2,10 +2,14 @@ pub mod bandwidth;
 pub mod budget;
 pub mod failure_log;
 pub mod failure_reason;
+pub mod http_accept;
 pub mod ingress;
 pub mod ledger;
 pub mod listener;
 pub mod metrics;
+mod plain_compat;
+pub mod tls;
+pub mod tls_callers;
 use crate::{
     backends,
     config::{Rules, Target},
@@ -24,7 +28,7 @@ use axum::{
     body::{Body, Bytes},
     extract::{ConnectInfo, Request, State},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{any, get, post},
 };
 use budget::{Budget, Reservation};
 use futures_util::StreamExt;
@@ -32,7 +36,10 @@ use http::{HeaderValue, StatusCode};
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -41,6 +48,7 @@ use tokio::{
 };
 type Result<T> = std::result::Result<T, ApiError>;
 pub struct App {
+    pub tls_callers: Option<Arc<tls_callers::Metrics>>,
     pub ledger: Option<Arc<ledger::Ledger>>,
     pub node: String,
     pub callers: Option<arc_swap::ArcSwap<ingress::Registry>>,
@@ -53,16 +61,77 @@ pub struct App {
     pub history_models: std::collections::HashSet<String>,
     pub tenant: String,
     pub key: Vec<u8>,
+    pub legacy_cache: Option<backends::LegacyBindingCache>,
     pub body_budget: Arc<Budget>,
     pub stream_budget: Arc<Budget>,
-    pub slots: Arc<Semaphore>,
+    pub inflight: Inflight,
     pub cpu: Arc<Semaphore>,
     pub metrics: Arc<metrics::Metrics>,
     pub workers: usize,
-    pub max_inflight: usize,
     pub rules_path: PathBuf,
     pub bandwidth: Option<Arc<bandwidth::Bandwidth>>,
 }
+
+pub struct Inflight(InflightMode);
+
+enum InflightMode {
+    Limited { limit: usize, slots: Arc<Semaphore> },
+    Unlimited(Arc<AtomicUsize>),
+}
+
+impl Inflight {
+    pub fn new(limit: usize) -> Self {
+        Self(if limit == 0 {
+            InflightMode::Unlimited(Arc::new(AtomicUsize::new(0)))
+        } else {
+            InflightMode::Limited {
+                limit,
+                slots: Arc::new(Semaphore::new(limit)),
+            }
+        })
+    }
+
+    fn limit(&self) -> usize {
+        match &self.0 {
+            InflightMode::Limited { limit, .. } => *limit,
+            InflightMode::Unlimited(_) => 0,
+        }
+    }
+
+    fn active(&self) -> usize {
+        match &self.0 {
+            InflightMode::Limited { limit, slots } => limit - slots.available_permits(),
+            InflightMode::Unlimited(active) => active.load(Ordering::Relaxed),
+        }
+    }
+
+    fn try_admit(&self) -> Option<InflightGuard> {
+        match &self.0 {
+            InflightMode::Limited { slots, .. } => {
+                let permit = slots.clone().try_acquire_owned().ok()?;
+                Some(InflightGuard::Limited { _permit: permit })
+            }
+            InflightMode::Unlimited(active) => {
+                active.fetch_add(1, Ordering::Relaxed);
+                Some(InflightGuard::Unlimited(active.clone()))
+            }
+        }
+    }
+}
+
+enum InflightGuard {
+    Limited { _permit: OwnedSemaphorePermit },
+    Unlimited(Arc<AtomicUsize>),
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if let Self::Unlimited(active) = self {
+            active.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
 fn timeout() -> ApiError {
     ApiError {
         status: 504,
@@ -179,12 +248,17 @@ fn hop(name: &str) -> bool {
             | "content-encoding"
     )
 }
-pub fn error_response(error: ApiError, api: Api, id: &str) -> Response {
-    let mut response = (
-        StatusCode::from_u16(error.status).unwrap_or(StatusCode::BAD_GATEWAY),
-        Json(error.envelope(matches!(api, Api::Messages | Api::CountTokens))),
-    )
-        .into_response();
+// Build the HTTP entity once so the archive and caller see the same bytes.
+fn error_response(
+    error: ApiError,
+    api: Api,
+    id: &str,
+    record: Option<&mut failure_log::Record>,
+) -> Response {
+    let status = StatusCode::from_u16(error.status).unwrap_or(StatusCode::BAD_GATEWAY);
+    let data = json_bytes(error.envelope(matches!(api, Api::Messages | Api::CountTokens)));
+    let mut response =
+        (status, [("content-type", "application/json")], data.clone()).into_response();
     response.headers_mut().insert("x-request-id", header(id));
     response
         .headers_mut()
@@ -197,9 +271,28 @@ pub fn error_response(error: ApiError, api: Api, id: &str) -> Response {
             .headers_mut()
             .insert("retry-after", HeaderValue::from_static("1"));
     }
+    capture_response(record, &response, &data);
     response
 }
+fn json_bytes(value: Value) -> Bytes {
+    Bytes::from(serde_json::to_vec(&value).expect("serializing a JSON value to Vec"))
+}
+fn capture_response(record: Option<&mut failure_log::Record>, response: &Response, data: &Bytes) {
+    if let Some(record) = record {
+        record.response_headers(response.headers());
+        record.response_body(data);
+    }
+}
+impl App {
+    fn caller_metrics(&self, listener: ingress::Listener) -> Option<&Arc<tls_callers::Metrics>> {
+        self.tls_callers
+            .as_ref()
+            .filter(|_| listener == ingress::Listener::Tls)
+    }
+}
 struct Observation {
+    tls_request: Option<tls_callers::Request>,
+    tls_error: Option<&'static str>,
     diagnostic: failure_reason::Context,
     start: Instant,
     stats: Arc<metrics::Metrics>,
@@ -215,7 +308,8 @@ struct Observation {
     inbytes: usize,
     status: u16,
     complete: bool,
-    permit: OwnedSemaphorePermit,
+    // The observation moves into the SSE body and is dropped on EOF or cancellation.
+    _inflight: InflightGuard,
     caller: Option<ingress::VerifiedCaller>,
     _pending: Option<OwnedSemaphorePermit>,
     caller_permit: Option<OwnedSemaphorePermit>,
@@ -236,6 +330,7 @@ impl Observation {
         }
     }
     fn failure_error(&mut self, error: &ApiError) {
+        self.tls_error = Some(tls_callers::reason(error, self.diagnostic.stage));
         self.error_code = Some(error.code.clone());
         if let Some((_, record)) = &mut self.failure {
             record.error(error);
@@ -245,13 +340,29 @@ impl Observation {
 impl Drop for Observation {
     fn drop(&mut self) {
         let status = if !self.complete { 499 } else { self.status };
-        if status >= 400 {
+        if status != 200 {
             self.diagnostic.emit(
                 &self.id,
                 &self.path,
                 &self.model,
                 status,
                 self.start.elapsed().as_millis(),
+            );
+        }
+        let api = match self.api {
+            Api::Chat => "chat",
+            Api::Responses => "responses",
+            Api::Messages => "messages",
+            Api::CountTokens => "count_tokens",
+        };
+        if let Some(tx) = &self.tls_request {
+            tx.finish(
+                &self.model,
+                api,
+                status,
+                self.complete,
+                self.tls_error,
+                &self.usage,
             );
         }
         if let (Some(ledger), Some(caller)) = (&self.ledger, &self.caller) {
@@ -275,16 +386,10 @@ impl Drop for Observation {
             } else {
                 self.error_code.as_deref()
             };
-            let api = match self.api {
-                Api::Chat => "chat",
-                Api::Responses => "responses",
-                Api::Messages => "messages",
-                Api::CountTokens => "count_tokens",
-            };
             ledger.submit(json!({"v": 1, "ts":self.wall_start, "end":ledger::timestamp(), "node":self.node,
                 "rid": self.id,"caller":caller.name(),"auth":caller.auth,"listener":caller.listener.label(),"api":api,
                 "model":self.model,"upstream":failure_log::safe_route(&self.upstream),"stream":self.stream,"status":status,"err":err,
-                "prompt":self.usage.prompt.unwrap_or(0),"cached":self.usage.cached.unwrap_or(0),"completion":self.usage.completion.unwrap_or(0),
+                "prompt":self.usage.prompt.unwrap_or(0),"cached":self.usage.cached.unwrap_or(0),"cached_measured":self.usage.cached,"completion":self.usage.completion.unwrap_or(0),
                 "reasoning":self.usage.reasoning.unwrap_or(0),"usage_src":src,"up_id":self.usage.up_id,"inbytes":self.inbytes,"outbytes":self.outbytes}));
         }
         if status != 200 {
@@ -327,7 +432,6 @@ impl Drop for Observation {
             self.id,
             self.inbytes
         );
-        let _ = &self.permit;
     }
 }
 pub fn router(app: Arc<App>) -> Router {
@@ -336,6 +440,16 @@ pub fn router(app: Arc<App>) -> Router {
         router
     } else {
         router.merge(management_router(app))
+    }
+}
+pub fn with_owner_probe(router: Router) -> Router {
+    router.route("/shim_health", get(owner_probe))
+}
+async fn owner_probe(ConnectInfo(listener::Peer(peer)): ConnectInfo<listener::Peer>) -> Response {
+    if peer.ip().is_loopback() {
+        Json(json!({"ok": true})).into_response()
+    } else {
+        StatusCode::NOT_FOUND.into_response()
     }
 }
 pub fn management_router(app: Arc<App>) -> Router {
@@ -347,18 +461,204 @@ pub fn management_router(app: Arc<App>) -> Router {
 }
 pub fn public_router(app: Arc<App>, listener: ingress::Listener) -> Router {
     failure_reason::initialize();
-    let mut router = Router::new()
-        .route("/v1/models", get(models))
-        .route("/v1/chat/completions", post(handle))
-        .route("/v1/responses", post(handle));
-    if listener == ingress::Listener::Plain {
-        router = router
-            .route("/v1/messages", post(handle))
-            .route("/v1/messages/count_tokens", post(handle));
+    let router = if listener == ingress::Listener::Tls {
+        // any() suppresses Axum's automatic Allow, which can disclose a path
+        // before the caller ACL. Register HEAD explicitly to avoid GET fallback.
+        let models = any(tls_route_rejection)
+            .get(models)
+            .head(tls_route_rejection);
+        let post = any(tls_route_rejection).post(handle);
+        let hidden = any(tls_hidden).post(handle);
+        Router::new()
+            .route(
+                "/shim_health",
+                any(tls_route_rejection)
+                    .get(tls_health)
+                    .head(tls_route_rejection),
+            )
+            .route("/v1/models", models)
+            .route("/v1/chat/completions", post.clone())
+            .route("/v1/responses", post)
+            .route("/v1/messages", hidden.clone())
+            .route("/v1/messages/count_tokens", hidden)
+            .fallback(tls_route_rejection)
     } else {
-        router = router.route("/shim_health", get(|| async { Json(json!({"ok":true})) }));
-    }
+        Router::new()
+            .route("/v1/models", get(models))
+            .route("/v1/chat/completions", post(handle))
+            .route("/v1/responses", post(handle))
+            .route("/v1/messages", post(handle))
+            .route("/v1/messages/count_tokens", post(handle))
+            .fallback(unmatched)
+            .method_not_allowed_fallback(wrong_method)
+    };
     router.layer(Extension(listener)).with_state(app)
+}
+#[derive(Clone)]
+pub struct TlsReadiness(pub Arc<dyn Fn() -> bool + Send + Sync>);
+
+async fn tls_health(
+    State(app): State<Arc<App>>,
+    peer: ConnectInfo<listener::Peer>,
+    request: Request,
+) -> Response {
+    if request.uri().authority().is_some() && request.version() != http::Version::HTTP_2 {
+        return tls_route_rejection(State(app), peer, request).await;
+    }
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let ok = request
+        .extensions()
+        .get::<TlsReadiness>()
+        .is_none_or(|readiness| (readiness.0)());
+    (
+        if ok {
+            StatusCode::OK
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        },
+        [("x-request-id", id.clone()), ("x-tokmo-request-id", id)],
+        Json(json!({"ok":ok})),
+    )
+        .into_response()
+}
+async fn tls_hidden(
+    State(app): State<Arc<App>>,
+    ConnectInfo(listener::Peer(source)): ConnectInfo<listener::Peer>,
+    request: Request,
+) -> Response {
+    // Preserve the opaque 404. Attribute an authenticated method denial only internally.
+    if let Some(m) = &app.tls_callers
+        && let Ok(Some(c)) = authorized(&app, &request, source, ingress::Listener::Tls)
+    {
+        m.reject(c.name(), "method_not_allowed");
+    }
+    unmatched(State(app), request).await
+}
+async fn tls_route_rejection(
+    State(app): State<Arc<App>>,
+    ConnectInfo(listener::Peer(source)): ConnectInfo<listener::Peer>,
+    request: Request,
+) -> Response {
+    let path = routing_label(&request);
+    let (error, allow) = match authorized(&app, &request, source, ingress::Listener::Tls) {
+        Err(e) => (e, None),
+        Ok(Some(c)) => {
+            if let Some(m) = &app.tls_callers {
+                m.reject(c.name(), "method_not_allowed");
+            }
+            // authorized() only admits exact business paths. The two Messages
+            // routes have their own hidden fallback and never reach this arm.
+            let method = if path == "/v1/models" { "GET" } else { "POST" };
+            (
+                ApiError {
+                    status: 405,
+                    code: "method_not_allowed".into(),
+                    message: "Method is not allowed.".into(),
+                    param: None,
+                },
+                Some(method),
+            )
+        }
+        Ok(None) => (
+            ApiError {
+                status: 503,
+                code: "caller_config_unavailable".into(),
+                message: "Caller configuration is unavailable.".into(),
+                param: None,
+            },
+            None,
+        ),
+    };
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let status = error.status;
+    let mut record = rejected(&app, &request, &id, path, "routing", &error);
+    let mut response = error_response(error, Api::Chat, &id, record.as_mut());
+    if let Some(method) = allow {
+        response
+            .headers_mut()
+            .insert(http::header::ALLOW, HeaderValue::from_static(method));
+        if let Some(record) = &mut record {
+            record.response_headers(response.headers());
+        }
+    }
+    submit_rejection(&app, record, status);
+    response
+}
+// Routing rejections have no accepted request body. Keep the wire response
+// unchanged and never persist arbitrary URI text, which may contain secrets.
+async fn unmatched(State(app): State<Arc<App>>, request: Request) -> Response {
+    routing_rejection(&app, request, StatusCode::NOT_FOUND, "path_not_found")
+}
+async fn wrong_method(State(app): State<Arc<App>>, request: Request) -> Response {
+    routing_rejection(
+        &app,
+        request,
+        StatusCode::METHOD_NOT_ALLOWED,
+        "method_not_allowed",
+    )
+}
+fn routing_label(request: &Request) -> &str {
+    match request.uri().path() {
+        path @ ("/v1/models"
+        | "/v1/chat/completions"
+        | "/v1/responses"
+        | "/v1/messages"
+        | "/v1/messages/count_tokens"
+        | "/shim_health") => path,
+        _ => "(unmatched)",
+    }
+}
+fn routing_rejection(
+    app: &App,
+    request: Request,
+    status: StatusCode,
+    code: &'static str,
+) -> Response {
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let path = routing_label(&request);
+    let error = ApiError {
+        status: status.as_u16(),
+        code: code.into(),
+        message: status
+            .canonical_reason()
+            .unwrap_or("Request rejected")
+            .into(),
+        param: None,
+    };
+    let mut response = status.into_response();
+    response.headers_mut().insert("x-request-id", header(&id));
+    response
+        .headers_mut()
+        .insert("x-tokmo-request-id", header(&id));
+    let mut failure = rejected(app, &request, &id, path, "routing", &error);
+    capture_response(failure.as_mut(), &response, &Bytes::new());
+    submit_rejection(app, failure, status.as_u16());
+    response
+}
+fn rejected(
+    app: &App,
+    request: &Request,
+    id: &str,
+    path: &str,
+    stage: &'static str,
+    error: &ApiError,
+) -> Option<failure_log::Record> {
+    let mut diagnostic = failure_reason::Context::new(request.headers());
+    diagnostic.stage = stage;
+    diagnostic.http_status = Some(error.status);
+    diagnostic.local(error);
+    diagnostic.emit(id, path, "-", error.status, 0);
+    app.failure_log.as_ref().map(|log| {
+        let mut record = log.record(id, path, "-", request);
+        record.stage(stage);
+        record.error(error);
+        record
+    })
+}
+fn submit_rejection(app: &App, record: Option<failure_log::Record>, status: u16) {
+    if let (Some(log), Some(record)) = (&app.failure_log, record) {
+        log.submit(record, status, Some(status));
+    }
 }
 fn authorized(
     app: &App,
@@ -369,12 +669,21 @@ fn authorized(
     let Some(registry) = &app.callers else {
         return Ok(None);
     };
+    let registry = registry.load();
+    let mut identified = None;
     let caller = registry
-        .load()
-        .authenticate(request.headers(), source.ip(), listener)?;
+        .authenticate_identified(request.headers(), source.ip(), listener, &mut identified)
+        .inspect_err(|e| {
+            if let Some(m) = app.caller_metrics(listener) {
+                m.reject(identified.unwrap_or("-"), &e.code);
+            }
+        })?;
     if !caller.path_allowed(request.uri().path())
         || request.uri().authority().is_some() && request.version() != http::Version::HTTP_2
     {
+        if let Some(m) = app.caller_metrics(listener) {
+            m.reject(caller.name(), "path_not_allowed");
+        }
         return Err(ApiError {
             status: 404,
             code: "path_not_allowed".into(),
@@ -387,14 +696,14 @@ fn authorized(
 async fn health(State(app): State<Arc<App>>) -> Json<Value> {
     let rules = app.rules.load();
     Json(
-        json!({"ok":true,"runtime":"rust","pid":std::process::id(),"workers":app.workers,"model_routes":rules.model_routes,"max_inflight":app.max_inflight,"inflight":app.max_inflight-app.slots.available_permits(),"request_memory_bytes":app.body_budget.used(),"stream_memory_bytes":app.stream_budget.used()}),
+        json!({"ok":true,"runtime":"rust","pid":std::process::id(),"workers":app.workers,"model_routes":rules.model_routes,"max_inflight":app.inflight.limit(),"inflight":app.inflight.active(),"request_memory_bytes":app.body_budget.used(),"stream_memory_bytes":app.stream_budget.used()}),
     )
 }
 async fn metrics(State(app): State<Arc<App>>) -> String {
     let mut text = format!(
         "{}shim_inflight {}\nshim_request_memory_bytes {}\nshim_stream_memory_bytes {}\n",
         app.metrics.render(),
-        app.max_inflight - app.slots.available_permits(),
+        app.inflight.active(),
         app.body_budget.used(),
         app.stream_budget.used()
     );
@@ -423,8 +732,17 @@ async fn models(
     let id = uuid::Uuid::new_v4().simple().to_string();
     let caller = match authorized(&app, &request, source, listener) {
         Ok(c) => c,
-        Err(e) => return error_response(e, Api::Chat, &id),
+        Err(e) => {
+            let status = e.status;
+            let mut record = rejected(&app, &request, &id, "/v1/models", "authentication", &e);
+            let response = error_response(e, Api::Chat, &id, record.as_mut());
+            submit_rejection(&app, record, status);
+            return response;
+        }
     };
+    if let (Some(m), Some(c)) = (app.caller_metrics(listener), &caller) {
+        m.models(c.name());
+    }
     let rules = app.rules.load();
     let mut names: Vec<_> = if caller.is_some() {
         rules
@@ -464,27 +782,36 @@ async fn handle(
     request: Request,
 ) -> Response {
     let start = Instant::now();
-    let id = uuid::Uuid::new_v4().simple().to_string();
     let api = Api::from_endpoint(request.uri().path()).unwrap();
+    let authorization = authorized(&app, &request, source, listener);
+    if listener == ingress::Listener::Tls
+        && matches!(api, Api::Messages | Api::CountTokens)
+        && !matches!(authorization, Ok(Some(_)))
+    {
+        return unmatched(State(app), request).await;
+    }
+    let id = uuid::Uuid::new_v4().simple().to_string();
     let mut diagnostic = failure_reason::Context::new(request.headers());
-    let mut failure = app.failure_log.as_ref().map(|_| {
-        failure_log::Record::new(
+    let mut failure = app.failure_log.as_ref().map(|log| {
+        log.record(
             &id,
             request.uri().path(),
             &source.ip().to_string(),
-            request.headers(),
+            &request,
         )
     });
-    let caller = match authorized(&app, &request, source, listener) {
+    let caller = match authorization {
         Ok(caller) => caller,
         Err(error) => {
             diagnostic.stage = "authentication";
-            if let (Some(log), Some(mut record)) = (&app.failure_log, failure.take()) {
+            let status = error.status;
+            if let Some(record) = &mut failure {
                 record.stage("authentication");
-                record.put("body_unavailable_reason", json!("authentication_or_policy"));
                 record.error(&error);
-                log.submit(record, error.status, Some(error.status));
             }
+            let response = error_response(error.clone(), api, &id, failure.as_mut());
+            submit_rejection(&app, failure.take(), status);
+            diagnostic.http_status = Some(status);
             diagnostic.local(&error);
             diagnostic.emit(
                 &id,
@@ -493,21 +820,35 @@ async fn handle(
                 error.status,
                 start.elapsed().as_millis(),
             );
-            return error_response(error, api, &id);
+            return response;
         }
     };
+    let monitor = app.caller_metrics(listener);
     let pending = match caller
         .as_ref()
-        .map(ingress::VerifiedCaller::pending)
+        .map(|c| {
+            if monitor
+                .is_some_and(|m| content_length(request.headers()).is_some_and(|n| m.too_large(n)))
+            {
+                return Err(body_too_large());
+            }
+            c.pending()
+        })
         .transpose()
     {
         Ok(p) => p.flatten(),
         Err(error) => {
-            if let (Some(log), Some(mut record)) = (&app.failure_log, failure.take()) {
+            let status = error.status;
+            if let (Some(m), Some(c)) = (monitor, &caller) {
+                m.reject(c.name(), tls_callers::reason(&error, "admission"));
+            }
+            if let Some(record) = &mut failure {
                 record.stage("admission");
                 record.error(&error);
-                log.submit(record, error.status, Some(error.status));
             }
+            let response = error_response(error.clone(), api, &id, failure.as_mut());
+            submit_rejection(&app, failure.take(), status);
+            diagnostic.http_status = Some(status);
             diagnostic.local(&error);
             diagnostic.emit(
                 &id,
@@ -516,23 +857,29 @@ async fn handle(
                 error.status,
                 start.elapsed().as_millis(),
             );
-            return error_response(error, api, &id);
+            return response;
         }
     };
     if let (Some(caller), Some(record)) = (&caller, &mut failure) {
         record.put("caller", json!(caller.name()));
         record.put("listener", json!(listener.label()));
     }
-    let permit = match app.slots.clone().try_acquire_owned() {
-        Ok(p) => p,
-        Err(_) => {
+    let inflight = match app.inflight.try_admit() {
+        Some(guard) => guard,
+        None => {
             app.metrics.rejected.fetch_add(1, Ordering::Relaxed);
             let error = budget::overloaded();
-            if let (Some(log), Some(mut record)) = (&app.failure_log, failure) {
+            if let (Some(m), Some(c)) = (monitor, &caller) {
+                m.reject(c.name(), "gateway_capacity_exceeded");
+            }
+            let status = error.status;
+            if let Some(record) = &mut failure {
                 record.stage("admission");
                 record.error(&error);
-                log.submit(record, error.status, Some(error.status));
             }
+            let response = error_response(error.clone(), api, &id, failure.as_mut());
+            submit_rejection(&app, failure.take(), status);
+            diagnostic.http_status = Some(status);
             diagnostic.local(&error);
             diagnostic.emit(
                 &id,
@@ -541,11 +888,13 @@ async fn handle(
                 error.status,
                 start.elapsed().as_millis(),
             );
-            return error_response(error, api, &id);
+            return response;
         }
     };
     app.metrics.started.fetch_add(1, Ordering::Relaxed);
     let observation = Observation {
+        tls_request: monitor.zip(caller.as_ref()).map(|(m, c)| m.admit(c.name())),
+        tls_error: None,
         diagnostic,
         start,
         stats: app.metrics.clone(),
@@ -574,7 +923,7 @@ async fn handle(
         inbytes: 0,
         status: 502,
         complete: false,
-        permit,
+        _inflight: inflight,
         caller,
         _pending: pending,
         caller_permit: None,
@@ -588,10 +937,7 @@ async fn handle(
         http_status: None,
         failure: failure.map(|record| (app.clone(), record)),
     };
-    match process(app, request, api, observation).await {
-        Ok(r) => r,
-        Err(error) => error_response(error, api, &id),
-    }
+    process(app, request, api, observation).await
 }
 async fn wait<F, T>(deadline: Option<Instant>, future: F) -> Result<T>
 where
@@ -633,48 +979,55 @@ fn body_too_large() -> ApiError {
         param: None,
     }
 }
-async fn read_request(body: Body, reservation: &mut Reservation, cap: usize) -> Result<Vec<u8>> {
+fn content_length(headers: &http::HeaderMap) -> Option<u64> {
+    headers.get("content-length")?.to_str().ok()?.parse().ok()
+}
+async fn read_request(
+    body: Body,
+    reservation: &mut Reservation,
+    cap: usize,
+    bytes: &mut Vec<u8>,
+    mut tx: Option<&mut tls_callers::Request>,
+) -> Result<()> {
     let mut stream = body.into_data_stream();
-    let mut bytes = Vec::new();
     while let Some(part) = stream.next().await {
         let part = part.map_err(|_| ApiError::invalid("", "Invalid request body."))?;
         let len = bytes.len() + part.len();
         if len > cap {
             return Err(body_too_large());
         }
+        if let Some(tx) = tx.as_deref_mut() {
+            tx.read_bytes(len)?;
+        }
         reservation.resize(len.saturating_mul(8) + 65536)?;
         bytes.extend_from_slice(&part);
     }
-    Ok(bytes)
+    Ok(())
 }
-async fn process(
-    app: Arc<App>,
-    request: Request,
-    api: Api,
-    mut obs: Observation,
-) -> Result<Response> {
+async fn process(app: Arc<App>, request: Request, api: Api, mut obs: Observation) -> Response {
     let result = process_inner(app, request, api, &mut obs).await;
     match result {
         Ok((response, Some(stream_state))) => {
             obs.diagnostic.http_status = Some(response.status().as_u16());
-            Ok(stream_response(response, stream_state, obs))
+            stream_response(response, stream_state, obs)
         }
         Ok((response, None)) => {
             obs.status = response.status().as_u16();
             obs.http_status = Some(obs.status);
             obs.diagnostic.http_status = Some(obs.status);
             obs.complete = true;
-            Ok(response)
+            response
         }
         Err(error) => {
             obs.failure_error(&error);
             obs.status = error.status;
             obs.http_status = Some(error.status);
+            obs.diagnostic.http_status = obs.http_status;
             if obs.diagnostic.reason.is_none() {
                 obs.diagnostic.local(&error);
             }
             obs.complete = true;
-            Err(error)
+            error_response(error, api, &obs.id, obs.failure.as_mut().map(|(_, r)| r))
         }
     }
 }
@@ -702,14 +1055,13 @@ async fn process_inner(
     let cap = caller
         .as_ref()
         .map_or(256 * 1024 * 1024, ingress::VerifiedCaller::body_limit);
-    if parts
-        .headers
-        .get("content-length")
-        .and_then(|h| h.to_str().ok())
-        .and_then(|h| h.parse::<u64>().ok())
-        .is_some_and(|n| n > cap as u64)
-    {
-        return Err(body_too_large());
+    if let Some(n) = content_length(&parts.headers) {
+        if n > cap as u64 {
+            return Err(body_too_large());
+        }
+        if let Some(tx) = &mut obs.tls_request {
+            tx.read_bytes(n as usize)?;
+        }
     }
     let listener_upload_seconds = if caller
         .as_ref()
@@ -719,17 +1071,26 @@ async fn process_inner(
     } else {
         900
     };
-    let raw = Bytes::from(
-        wait(
-            Some(obs.start + Duration::from_secs(listener_upload_seconds)),
-            read_request(body, &mut reservation, cap),
-        )
-        .await?,
-    );
+    let mut read = Vec::new();
+    let received = wait(
+        Some(obs.start + Duration::from_secs(listener_upload_seconds)),
+        read_request(
+            body,
+            &mut reservation,
+            cap,
+            &mut read,
+            obs.tls_request.as_mut(),
+        ),
+    )
+    .await;
+    let raw = Bytes::from(read);
     obs.inbytes = raw.len();
     if let Some((_, record)) = &mut obs.failure {
-        app.failure_log.as_ref().unwrap().capture(record, &raw);
+        if received.is_ok() || !raw.is_empty() {
+            record.request_body(&raw, received.is_err());
+        }
     }
+    received?;
     app.metrics
         .input_bytes
         .fetch_add(raw.len() as u64, Ordering::Relaxed);
@@ -745,6 +1106,10 @@ async fn process_inner(
     if !body.is_object() {
         return Err(ApiError::invalid("", "Request body must be an object."));
     }
+    let anonymous = caller
+        .as_ref()
+        .is_some_and(ingress::VerifiedCaller::ephemeral);
+
     let model = rules.resolve(
         body["model"]
             .as_str()
@@ -773,8 +1138,67 @@ async fn process_inner(
             param: None,
         });
     }
+    // Authenticate and authorize the method/path, model and binding first. A
+    // query is an upstream protocol option, never an input to route selection.
+    let path = if anonymous {
+        plain_compat::inference_target(&parts.uri)?
+    } else if caller.is_some() {
+        parts.uri.path()
+    } else {
+        parts
+            .uri
+            .path_and_query()
+            .map_or(parts.uri.path(), |v| v.as_str())
+    };
     let family = Family::resolve(&model, binding.model_family.as_deref());
-    obs.diagnostic.received(&body, api, binding.target == Target::Router);
+    let wg_channel = caller
+        .as_ref()
+        .and_then(|c| c.history_channel())
+        .filter(|_| {
+            api == Api::Responses
+                && matches!(
+                    (model.as_str(), binding.target),
+                    ("deepseek-v4.1-flash-1017", Target::Dynamo)
+                        | ("kimi-k3.1-pro", Target::Router)
+                )
+        });
+    let anonymous_response = anonymous && api == Api::Responses && wg_channel.is_none();
+    if wg_channel.is_some() && binding.history_owner(&model) != "shim" {
+        // A reviewed channel must never silently lose a requested or default store.
+        return Err(
+            if body
+                .get("previous_response_id")
+                .is_some_and(|v| !v.is_null())
+            {
+                history::missing()
+            } else {
+                history::unavailable()
+            },
+        );
+    }
+    let legacy_cache = caller
+        .as_ref()
+        .is_some_and(ingress::VerifiedCaller::legacy_binding_cache)
+        && backends::LegacyBindingCache::supports(&model, binding.target);
+    let chat_store_noop = anonymous
+        && api == Api::Chat
+        && plain_compat::normalize_chat_store(&mut body, &model, binding);
+    if legacy_cache || wg_channel.is_some() || chat_store_noop {
+        plain_compat::cache_only_input(&mut body, api)?;
+    }
+    if wg_channel.is_some() {
+        plain_compat::responses_input(&mut body, true)?;
+    } else if anonymous_response {
+        plain_compat::stateless_input(&mut body)?;
+    } else if anonymous && api == Api::Chat && body.get("store").is_some_and(|v| v != false) {
+        // Chat backends need not support store. Validate it only when supplied.
+        return Err(ApiError::invalid(
+            "store",
+            "Anonymous Chat requests cannot request storage.",
+        ));
+    }
+    obs.diagnostic
+        .received(&body, api, binding.target == Target::Router);
     if family == Family::Kimi && obs.inbytes > crate::models::kimi::MAX_BODY_BYTES {
         return Err(ApiError {
             status: 413,
@@ -792,7 +1216,16 @@ async fn process_inner(
             return Err(body_too_large());
         }
         obs.stage("caller_admission");
-        obs.caller_permit = c.run().await?;
+        obs.caller_permit = c
+            .run(|| {
+                if let Some(tx) = &mut obs.tls_request {
+                    tx.queued();
+                }
+            })
+            .await?;
+        if let Some(tx) = &mut obs.tls_request {
+            tx.running();
+        }
         if api == Api::Chat && body["stream"] == true && c.include_usage() {
             if !body["stream_options"].is_object() {
                 body["stream_options"] = json!({});
@@ -811,7 +1244,48 @@ async fn process_inner(
         (None, Some(idle)) => Some(obs.start + idle),
         (d, _) => d,
     };
-    let bound = backends::bind(binding, &model, tenant, &app.key, &obs.id, &parts.headers)?;
+    let mut scope = backends::BindingScope::new(tenant, &app.key);
+    if legacy_cache {
+        scope.legacy_cache = Some(app.legacy_cache.as_ref().ok_or_else(ApiError::backend)?);
+    }
+    let mut bound = backends::bind_scoped(binding, &model, scope, &obs.id, &parts.headers)?;
+    if anonymous
+        && !legacy_cache
+        && binding.target == Target::Dynamo
+        && binding.session_affinity_header.is_some()
+    {
+        // A configured session route gets one request's lifetime, even if the
+        // caller sent no session header. Never use the source as a session ID.
+        let session = backends::opaque_id(
+            &app.key,
+            "plain-request-session/v1",
+            &[tenant, &binding.namespace],
+        );
+        bound
+            .headers
+            .insert("x-dynamo-session-id", header(&session));
+        bound.session = Some(session);
+    }
+    let public_tls = caller
+        .as_ref()
+        .is_some_and(|c| c.listener == ingress::Listener::Tls);
+    if public_tls || anonymous {
+        // Unverified source clients also get only these known protocol headers.
+        // bind has already rebuilt upstream auth and the scoped identity headers.
+        bound.headers.retain(|name, _| {
+            matches!(
+                name.as_str(),
+                "accept"
+                    | "user-agent"
+                    | "accept-encoding"
+                    | "authorization"
+                    | "x-request-id"
+                    | "x-tenant-id"
+                    | "x-dynamo-session-id"
+            ) || matches!(api, Api::Messages | Api::CountTokens)
+                && matches!(name.as_str(), "anthropic-version" | "anthropic-beta")
+        });
+    }
     obs.diagnostic.stage = "request_prepare";
     let (mut body, labels, restore, turn, up) = wait(preparation_deadline, async {
         // Media type is known only after JSON parsing. Charge its received payload
@@ -823,7 +1297,7 @@ async fn process_inner(
             }
         }
         let mut turn = None;
-        if api == Api::Responses {
+        if api == Api::Responses && !anonymous_response {
             // Native backends may use a shared history. Only public Shim-owned
             // history has a verified per-channel authorization boundary.
             if caller.is_some() && binding.history_owner(&model) == "backend" {
@@ -857,7 +1331,46 @@ async fn process_inner(
                 }) {
                     // Unified ingress already includes its authenticated caller
                     // in bound.scope; legacy delegation supplies a signed proof.
-                    let scope = if binding.history_require_identity
+                    let scope = if let Some(channel) = wg_channel {
+                        if body
+                            .get("previous_response_id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|id| {
+                                history::parse_id(id).is_none_or(|(owner, _)| owner != cluster.node)
+                            })
+                        {
+                            return Err(history::missing());
+                        }
+                        let mut parts = vec![app.tenant.as_str()];
+                        let purpose = match channel {
+                            ingress::HistoryChannel::PythonCredential(digest) => {
+                                parts.push(digest);
+                                "wg-python-credential-history/v1"
+                            }
+                            ingress::HistoryChannel::PythonPeer(peer) => {
+                                parts.push(peer);
+                                "wg-python-peer-history/v1"
+                            }
+                            ingress::HistoryChannel::Local(label) => {
+                                // Preserve the original row-local partition byte for byte.
+                                parts.extend([caller.as_ref().unwrap().name(), label.as_str()]);
+                                "wg-local-history/v1"
+                            }
+                            ingress::HistoryChannel::Shared(label) => {
+                                parts.push(label);
+                                "wg-shared-history/v1"
+                            }
+                        };
+                        parts.extend([
+                            model.as_str(),
+                            &binding.namespace,
+                            &binding.profile,
+                            &binding.version,
+                            binding.id.as_deref().unwrap_or(&model),
+                        ]);
+                        let partition = backends::opaque_id(&app.key, purpose, &parts);
+                        cluster.contract_scope(&partition)
+                    } else if binding.history_require_identity
                         && caller.is_none()
                         && (body["store"] != false || !body["previous_response_id"].is_null())
                     {
@@ -882,25 +1395,49 @@ async fn process_inner(
                     .remove("previous_input_messages");
             }
         }
-        let mut labels = backends::prepare::request(
+        // Shim-owned history has already been authorized and expanded. A shared prefix
+        // never authorizes a native backend to resolve stored items, prompts or async jobs.
+        if legacy_cache && public_tls && api == Api::Responses {
+            plain_compat::reject_backend_references(&body["input"])?;
+            for field in ["prompt", "background"] {
+                if body
+                    .get(field)
+                    .is_some_and(|v| !v.is_null() && (field != "background" || v != false))
+                {
+                    return Err(ApiError::invalid(
+                        field,
+                        "Backend stored prompts and background jobs are not enabled.",
+                    ));
+                }
+            }
+        }
+        let mut labels = backends::prepare::request_scoped(
             &mut body,
             &model,
             api,
             binding,
-            tenant,
-            &app.key,
+            scope,
             &app.media,
             binding.history_owner(&model) == "shim",
         )
         .await?;
-        if caller.is_some() && binding.target == Target::Legacy {
+        if caller.is_some() && binding.target == Target::Legacy && !legacy_cache {
             // The operator must verify the native backend consumes this salt,
             // or disable shared prefix caching before opening this binding.
-            body["cache_salt"] = json!(backends::opaque_id(
-                &app.key,
-                "legacy-cache/v1",
-                &[tenant, &binding.namespace]
-            ));
+            let salt = if !anonymous
+                && crate::models::glm::supports(&model)
+                && let Some(client) = body["cache_salt"].as_str().filter(|s| !s.is_empty())
+            {
+                // Preserve a narrower string partition inside the authenticated channel.
+                backends::opaque_id(
+                    &app.key,
+                    "legacy-cache/v1",
+                    &[tenant, &binding.namespace, "client-salt", client],
+                )
+            } else {
+                backends::opaque_id(&app.key, "legacy-cache/v1", &[tenant, &binding.namespace])
+            };
+            body["cache_salt"] = json!(salt);
         }
         let restore = if api == Api::Responses && binding.responses_tools_compat.unwrap_or(true) {
             let (r, tool_labels) = tools::prepare(&mut body)?;
@@ -909,6 +1446,14 @@ async fn process_inner(
         } else {
             None
         };
+        if anonymous || legacy_cache {
+            plain_compat::finish_wire(
+                &mut body,
+                api,
+                binding.target,
+                (!legacy_cache).then_some(tenant),
+            );
+        }
         let up = rules
             .route(&model, bound.session.as_deref().unwrap_or(""), "")
             .to_owned();
@@ -916,6 +1461,9 @@ async fn process_inner(
     })
     .await?;
     obs.stream = body["stream"] == true;
+    let kimi_summary = api == Api::Responses
+        && family == Family::Kimi
+        && crate::protocol::kimi_summary::requested(&body);
     obs.max_tokens = ["max_tokens", "max_completion_tokens", "max_output_tokens"]
         .into_iter()
         .find_map(|k| body.get(k).filter(|v| !v.is_null()))
@@ -932,7 +1480,8 @@ async fn process_inner(
         }
         body["stream_options"]["include_usage"] = json!(true);
     }
-    obs.diagnostic.prepared(&body, api, binding.target == Target::Router);
+    obs.diagnostic
+        .prepared(&body, api, binding.target == Target::Router);
     let include = body["stream_options"]["include_usage"] == true;
     let has_media = !media::slots(&body, api).is_empty();
     let payload = cpu(&app, move || {
@@ -942,16 +1491,11 @@ async fn process_inner(
     reservation.resize(payload.len() * 2 + 65536)?;
     app.metrics.observe(2, obs.start.elapsed());
     let sent = Instant::now();
-    let path = if caller.is_some() {
-        parts.uri.path()
-    } else {
-        parts
-            .uri
-            .path_and_query()
-            .map_or(parts.uri.path(), |v| v.as_str())
-    };
     let url = format!("{}{path}", up.trim_end_matches('/'));
     let length = payload.len();
+    if let Some(tx) = &mut obs.tls_request {
+        tx.prepared_bytes(length);
+    }
     let payload = if let Some(bandwidth) = app.bandwidth.clone().filter(|_| has_media) {
         let payload = Bytes::from(payload);
         let stream = async_stream::stream! {for offset in (0..payload.len()).step_by(16384){let end=(offset+16384).min(payload.len());bandwidth.take(end-offset).await;yield Ok::<Bytes,std::io::Error>(payload.slice(offset..end));}};
@@ -961,6 +1505,9 @@ async fn process_inner(
     };
     obs.diagnostic.stage = "upstream_send";
     obs.stage("upstream_send");
+    if let Some(tx) = &mut obs.tls_request {
+        tx.upstream();
+    }
     let mut upstream = wait(preparation_deadline, async {
         app.client
             .post(url)
@@ -976,6 +1523,9 @@ async fn process_inner(
     drop(reservation);
     app.metrics.observe(3, sent.elapsed());
     let status = upstream.status();
+    if let Some(tx) = &mut obs.tls_request {
+        tx.response_status(status.as_u16());
+    }
     obs.diagnostic
         .upstream_headers(status.as_u16(), upstream.headers());
     obs.usage.up_id = upstream
@@ -990,6 +1540,7 @@ async fn process_inner(
         .map(str::to_owned);
     obs.stage("upstream_response");
     if let Some((_, record)) = &mut obs.failure {
+        record.upstream_headers(upstream.headers());
         record.put("upstream_status", json!(status.as_u16()));
         for name in ["x-request-id", "x-tokmo-request-id"] {
             if let Some(v) = upstream.headers().get(name).and_then(|v| v.to_str().ok()) {
@@ -1009,13 +1560,18 @@ async fn process_inner(
         .map(|s| s.trim().to_ascii_lowercase())
         .collect();
     for (name, value) in upstream.headers() {
-        if !hop(name.as_str()) && !nominated.iter().any(|s| s == name.as_str()) {
+        if !hop(name.as_str())
+            && !nominated.iter().any(|s| s == name.as_str())
+            && !(public_tls && name.as_str().replace('_', "-").starts_with("x-shim-"))
+        {
             headers.append(name, value.clone());
         }
     }
     headers.insert("x-request-id", header(&obs.id));
     headers.insert("x-tokmo-request-id", header(&obs.id));
-    headers.insert("x-shim-applied", header(&labels.join(",")));
+    if !public_tls {
+        headers.insert("x-shim-applied", header(&labels.join(",")));
+    }
     headers.insert("server", HeaderValue::from_static("tokmo"));
     if caller.is_none()
         && obs
@@ -1030,7 +1586,7 @@ async fn process_inner(
     }
     if !status.is_success() {
         obs.diagnostic.stage = "upstream_http_error";
-        let raw = read_response(
+        let (raw, clipped) = read_response(
             &mut upstream,
             &obs.id,
             65536,
@@ -1040,11 +1596,13 @@ async fn process_inner(
         )
         .await?;
         obs.diagnostic.upstream_body(&raw, api);
+        let raw = Bytes::from(raw);
         let error = errors::from_body(status.as_u16(), &raw).error;
         obs.error_code = Some(error.code.clone());
         if let Some((_, record)) = &mut obs.failure {
             record.stage("upstream_http");
             record.error(&error);
+            record.upstream_body(&raw, clipped);
         }
         if status == 400 {
             let mut envelope = error.envelope(matches!(api, Api::Messages | Api::CountTokens));
@@ -1052,24 +1610,24 @@ async fn process_inner(
             envelope["error"]["param"] =
                 json!(crate::protocol::diagnostics::parameter(&parsed, api));
             envelope["error"]["request_id"] = json!(obs.id);
-            if let Some((_, record)) = &mut obs.failure {
-                record.put("response_error", envelope["error"].clone());
-                let clipped = raw.len() >= 65536;
-                record.upstream_body(raw, clipped);
-            }
-            let mut output =
-                (StatusCode::from_u16(error.status).unwrap(), Json(envelope)).into_response();
+            let data = json_bytes(envelope);
+            let mut output = (
+                StatusCode::from_u16(error.status).unwrap(),
+                [("content-type", "application/json")],
+                data.clone(),
+            )
+                .into_response();
             output.headers_mut().insert("x-request-id", header(&obs.id));
             output
                 .headers_mut()
                 .insert("x-tokmo-request-id", header(&obs.id));
+            capture_response(obs.failure.as_mut().map(|(_, r)| r), &output, &data);
             return Ok((output, None));
         }
-        if let Some((_, record)) = &mut obs.failure {
-            let clipped = raw.len() >= 65536;
-            record.upstream_body(raw, clipped);
-        }
-        return Ok((error_response(error, api, &obs.id), None));
+        return Ok((
+            error_response(error, api, &obs.id, obs.failure.as_mut().map(|(_, r)| r)),
+            None,
+        ));
     }
     let cache_writes = if family == Family::Kimi && api == Api::Chat {
         crate::protocol::cache_usage::CacheWrites::from_headers(upstream.headers())
@@ -1084,6 +1642,8 @@ async fn process_inner(
     let kimi_stateless = api == Api::Responses
         && family == Family::Kimi
         && binding.history_owner(&model) == "stateless";
+    let kimi_router_chat =
+        api == Api::Chat && family == Family::Kimi && binding.target == Target::Router;
     if sse {
         if api == Api::CountTokens {
             return Err(ApiError::backend());
@@ -1096,9 +1656,14 @@ async fn process_inner(
             family == Family::DeepSeek,
             include,
         );
+        projector.kimi_router_chat = kimi_router_chat;
+        projector.kimi_summary = kimi_summary;
         projector.cache_writes = cache_writes;
         if kimi_stateless {
             projector.response_metadata = crate::models::kimi::stateless_response_metadata();
+        }
+        if anonymous_response {
+            plain_compat::stateless_metadata(&mut projector.response_metadata);
         }
         return Ok((
             response
@@ -1117,7 +1682,7 @@ async fn process_inner(
     }
     let mut reservation = app.stream_budget.reservation();
     obs.diagnostic.stage = "upstream_read";
-    let raw = read_response(
+    let (raw, _) = read_response(
         &mut upstream,
         &obs.id,
         64 * 1024 * 1024,
@@ -1126,14 +1691,28 @@ async fn process_inner(
         Some(&mut reservation),
     )
     .await?;
+    let raw = Bytes::from(raw);
+    if let Some((_, record)) = &mut obs.failure {
+        record.upstream_body(&raw, false);
+    }
     let dynamo = binding.target == Target::Dynamo;
     let shim_history = binding.history_owner(&model) == "shim";
     obs.diagnostic.stage = "response_projection";
-    let mut value: Value = cpu(&app, move || {
+    let (mut value, measured) = cpu(&app, move || {
         let mut value: Value = serde_json::from_slice(&raw).map_err(|_| ApiError::backend())?;
+        let mut measured = ledger::Usage::default();
+        measured.observe(&value, api);
         if dynamo {
             project_response(&mut value, api, family == Family::DeepSeek)
                 .map_err(|_| ApiError::backend())?;
+        } else if kimi_router_chat {
+            crate::protocol::stream::kimi_chat_cache(&mut value);
+        }
+        if api == Api::Responses {
+            crate::protocol::stream::responses_usage(&mut value);
+            if kimi_summary {
+                crate::protocol::kimi_summary::response(&mut value);
+            }
         }
         if let Some(writes) = cache_writes {
             writes.project_chat(&mut value);
@@ -1147,10 +1726,15 @@ async fn process_inner(
                 .ok_or_else(ApiError::backend)?
                 .extend(crate::models::kimi::stateless_response_metadata());
         }
-        Ok(value)
+        if anonymous_response {
+            plain_compat::stateless_metadata(value.as_object_mut().ok_or_else(ApiError::backend)?);
+        }
+        Ok((value, measured))
     })
     .await?;
-    obs.usage.observe(&value);
+    let old_id = obs.usage.up_id.take();
+    obs.usage = measured;
+    obs.usage.up_id = obs.usage.up_id.take().or(old_id);
     if let Some(turn) = turn {
         turn.project(&mut value)?;
         wait(deadline, turn.persist(&value)).await?;
@@ -1171,13 +1755,16 @@ async fn process_inner(
         .fetch_add(data.len() as u64, Ordering::Relaxed);
     obs.outbytes = data.len();
     // Hold the response reservation until Hyper consumes or drops the payload.
-    let stream = async_stream::stream! {let _reservation=reservation;yield Ok::<Bytes,std::io::Error>(Bytes::from(data));};
-    Ok((
-        response
-            .body(Body::from_stream(stream))
-            .map_err(|_| ApiError::backend())?,
-        None,
-    ))
+    let data = Bytes::from(data);
+    let payload = data.clone();
+    let stream = async_stream::stream! {let _reservation=reservation;yield Ok::<Bytes,std::io::Error>(payload);};
+    let response = response
+        .body(Body::from_stream(stream))
+        .map_err(|_| ApiError::backend())?;
+    if status != StatusCode::OK {
+        capture_response(obs.failure.as_mut().map(|(_, r)| r), &response, &data);
+    }
+    Ok((response, None))
 }
 async fn read_response(
     up: &mut reqwest::Response,
@@ -1186,13 +1773,13 @@ async fn read_response(
     deadline: Option<Instant>,
     idle: Option<Duration>,
     mut reservation: Option<&mut Reservation>,
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, bool)> {
     let mut out = Vec::new();
     while let Some(chunk) = next_chunk(up, request_id, deadline, idle).await? {
         if out.len() + chunk.len() > limit {
             if limit == 65536 {
                 out.extend_from_slice(&chunk[..limit - out.len()]);
-                break;
+                return Ok((out, true));
             } else {
                 return Err(ApiError::backend());
             }
@@ -1202,7 +1789,7 @@ async fn read_response(
         }
         out.extend(chunk);
     }
-    Ok(out)
+    Ok((out, false))
 }
 async fn next_chunk(
     up: &mut reqwest::Response,
@@ -1228,6 +1815,9 @@ fn stream_response(
     mut obs: Observation,
 ) -> Response {
     obs.diagnostic.stage = "stream";
+    if let Some(tx) = &mut obs.tls_request {
+        tx.streaming();
+    }
     let http_status = response.status().as_u16();
     obs.http_status = Some(http_status);
     response
@@ -1236,12 +1826,18 @@ fn stream_response(
     response
         .headers_mut()
         .insert("x-accel-buffering", HeaderValue::from_static("no"));
+    if let Some((_, record)) = &mut obs.failure {
+        record.response_headers(response.headers());
+        record.response_body(&Bytes::new());
+        record.upstream_body(&Bytes::new(), false);
+    }
     let stream = async_stream::stream! {
         obs.stage("stream");
         let mut first_byte=false;let mut content=false;let mut failure=None;
         loop {
             let chunk=match next_chunk(&mut state.upstream,&obs.id,state.deadline,state.idle).await {Ok(v)=>v,Err(e)=>{failure=Some(e);break}};
             let final_chunk=chunk.is_none();let chunk=chunk.unwrap_or_default();
+            if let Some((_, record)) = &mut obs.failure { record.upstream_body(&chunk, false); }
             if !first_byte&&!chunk.is_empty(){first_byte=true;obs.stats.observe(4,obs.start.elapsed());}
             let process=(||->Result<Vec<u8>>{
                 let buffered=state.projector.buffered()+state.tools.as_ref().map_or(0,ToolStream::buffered)+state.history.as_ref().map_or(0,history::events::Events::buffered);
@@ -1257,16 +1853,16 @@ fn stream_response(
                 state.reservation.resize((buffered+data.len()).saturating_mul(8)+65536)?;Ok(data)
             })();
             let data=match process {Ok(v)=>v,Err(e)=>{failure=Some(e);break}};
-            if !data.is_empty(){if !content&&state.projector.has_content{content=true;obs.stats.observe(5,obs.start.elapsed());}obs.outbytes += data.len();obs.stats.output_bytes.fetch_add(data.len()as u64,Ordering::Relaxed);yield Ok::<Bytes,std::io::Error>(Bytes::from(data));}
+            if !data.is_empty(){if !content&&state.projector.has_content{content=true;obs.stats.observe(5,obs.start.elapsed());}obs.outbytes += data.len();obs.stats.output_bytes.fetch_add(data.len()as u64,Ordering::Relaxed);let data=Bytes::from(data); if let Some((_,record))=&mut obs.failure {record.response_body(&data);} yield Ok::<Bytes,std::io::Error>(data);}
             if final_chunk{
-                if let Some(history)=&mut state.history{match wait(state.deadline,history.finish()).await{Ok(tail)=>{if !tail.is_empty(){obs.outbytes += tail.len();yield Ok(Bytes::from(tail));}},Err(e)=>failure=Some(e)}}
+                if let Some(history)=&mut state.history{match wait(state.deadline,history.finish()).await{Ok(tail)=>{if !tail.is_empty(){obs.outbytes += tail.len();let tail=Bytes::from(tail);if let Some((_,record))=&mut obs.failure {record.response_body(&tail);}yield Ok(tail);}},Err(e)=>failure=Some(e)}}
                 break;
             }
             tokio::task::yield_now().await;
         }
         if let Some(error)=failure {
             if obs.diagnostic.reason.is_none(){obs.diagnostic.local(&error);}
-            obs.status=error.status;obs.failure_error(&error);obs.complete=true;let api=state.projector.api;let data=crate::protocol::stream::encode_event(if api==Api::Chat{""}else{"error"},&errors::neutral_stream_error(api));yield Ok(Bytes::from(data));
+            obs.status=error.status;obs.failure_error(&error);obs.complete=true;let api=state.projector.api;let data=crate::protocol::stream::encode_event(if api==Api::Chat{""}else{"error"},&errors::neutral_stream_error(api));let data=Bytes::from(data);if let Some((_,record))=&mut obs.failure {record.response_body(&data);}yield Ok(data);
         }else if state.projector.failed {
             obs.diagnostic.reason=state.projector.failure_reason.take();
             obs.status=502;obs.stage("upstream_sse_error");obs.failure_error(&ApiError::backend());

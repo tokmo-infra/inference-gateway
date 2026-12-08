@@ -2,10 +2,14 @@
 
 Rust 核心使用一个进程和多线程 Tokio 运行时。模型配置选择策略，后端绑定选择 Router / Dynamo 契约；HTTP 连接池和资源控制由传输层统一提供。媒体编解码仍在独立 Python Worker，历史 SQLite 在阻塞工作线程执行。
 
+普通 HTTP 入口的所有监听 socket 由一个 `shim-accept` 线程接收连接，避免接入任务与高频 SSE 任务竞争同一个 Tokio 调度队列。接收到的 socket 先从接入运行时注销，再交给原业务运行时注册；HTTP/1、HTTP/2、请求处理和 SSE 都在业务线程执行。不会增加中间转发节点，也不改变端口、来源身份、主备归属、TLS 策略或历史存储。接入线程仍受原服务的 CPU 配额和绑核约束。
+
+`SHIM_MAX_CONNECTIONS` 同时覆盖所有普通 HTTP 监听地址上的空闲连接、等待业务线程调度的连接和正在服务的连接。交接任务直接占用这份额度，没有额外无界队列。关闭服务时先关闭监听 socket，再让已开始的 HTTP/SSE 请求完成；主备入口继续使用既有的 drain gate 和排空策略。
+
 | 参数 | 初始值 | 含义 |
 |---|---|---|
 | `SHIM_RUNTIME_THREADS` | `SHIM_WORKERS`，默认 32 | Tokio 线程与 JSON / SQLite 阻塞线程的各自上限；应与 CPU 配额一起配置 |
-| `SHIM_MAX_INFLIGHT` | 12000 | 活跃推理请求上限；达到时返回 429，不进入无限队列 |
+| `SHIM_MAX_INFLIGHT` | 12000 | 正数为进程活跃推理请求上限，达到时返回 429；0 关闭此项限制，在途请求与 SSE 仍计数。调用方、连接和内存额度独立生效 |
 | `SHIM_MAX_CONNECTIONS` | 24000 | 已接入客户端连接上限，包含空闲 keep-alive；超额连接关闭 |
 | `SHIM_REQUEST_MEMORY_MIB` | 4096 | 读取、解析和准备请求的共享内存预算 |
 | `SHIM_STREAM_MEMORY_MIB` | 4096 | 响应及流式事件缓冲的共享预算 |
@@ -26,6 +30,8 @@ Rust 核心使用一个进程和多线程 Tokio 运行时。模型配置选择�
 ## 验证与观测
 
 `/shim_health` 显示运行时、线程数、路由、活跃请求和预算占用。`/metrics` 提供请求读取、解析排队、准备、上游响应头、首字节、首内容及完整请求耗时，以及拒绝、取消、带宽等待和输入输出字节数。首内容时间不以 HTTP 200、SSE 心跳或角色事件代替。
+
+接入观测增加 `shim_http_connections_accepted_total`、`shim_http_dispatch_pending`、连接额度拒绝、socket 注册失败、任务异常，以及按 transient/backoff/fatal 分类的 `shim_http_accept_errors_total`。accept 错误日志按计数的 2 次幂采样，包含 errno；暂时性网络错误不会一律停顿 100 ms。`shim_phase_seconds` 的 `http_accept_dispatch` 测量 accept 到业务任务首次运行，`http_accept_first_request` 测量 accept 到该连接第一个完整 HTTP 请求头进入服务。它们不含客户端到 accept 的时间，也不替代客户端 TTFT；keep-alive 后续请求不重复计入接入直方图。
 
 `capacity-probe` 仅允许 loopback 地址与固定合成模型。后端默认尝试每 50 ms 发送一个内容事件，结果需同时记录实际事件率，客户端测量完整的一万条活动 SSE、首内容延迟、终态、错误数及峰值连接；它不能直接指向生产模型。使用独立 CPU 和内存配额，并在测试前后核对生产进程状态。
 

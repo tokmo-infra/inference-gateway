@@ -44,11 +44,9 @@ pub struct Slot {
 pub fn slots(body: &Value, api: Api) -> Vec<Slot> {
     fn parts(
         content: &Value,
-        pointer: &str,
-        location: &str,
-        user: bool,
         api: Api,
-        tool_result: bool,
+        nested_in: Option<usize>,
+        slot: &impl Fn(usize, Option<usize>) -> Slot,
         out: &mut Vec<Slot>,
     ) {
         let Some(items) = content.as_array() else {
@@ -56,47 +54,34 @@ pub fn slots(body: &Value, api: Api) -> Vec<Slot> {
         };
         for (i, part) in items.iter().enumerate() {
             let mode = part.get("type").and_then(Value::as_str).unwrap_or("");
-            let pointer = format!("{pointer}/{i}");
-            let location = format!("{location}[{i}]");
             let allowed = match api {
                 Api::Responses => matches!(mode, "input_image" | "input_video" | "video_url"),
                 Api::Messages | Api::CountTokens => matches!(mode, "image" | "video"),
                 Api::Chat => matches!(mode, "image_url" | "video_url"),
             };
             if allowed {
-                out.push(Slot {
-                    pointer,
-                    location,
-                    user,
-                });
-            } else if tool_result && mode == "tool_result" {
-                parts(
-                    &part["content"],
-                    &format!("{pointer}/content"),
-                    &format!("{location}.content"),
-                    user,
-                    api,
-                    false,
-                    out,
-                );
+                out.push(slot(i, nested_in));
+            } else if nested_in.is_none()
+                && matches!(api, Api::Messages | Api::CountTokens)
+                && mode == "tool_result"
+            {
+                parts(&part["content"], api, Some(i), slot, out);
             }
         }
     }
     let mut out = Vec::new();
-    let mut roots = vec![if api == Api::Responses {
+    let root = if api == Api::Responses {
         "input"
     } else {
         "messages"
-    }];
-    if api == Api::Responses
+    };
+    let previous = (api == Api::Responses
         && matches!(
             body["model"].as_str(),
             Some("deepseek-v4.1-flash" | "deepseek-v4.1-flash-1017" | "deepseek-4.1-flash")
-        )
-    {
-        roots.push("previous_input_messages")
-    }
-    for root in roots {
+        ))
+    .then_some("previous_input_messages");
+    for root in std::iter::once(root).chain(previous) {
         if let Some(nodes) = body[root].as_array() {
             for (i, msg) in nodes.iter().enumerate() {
                 let field = if api == Api::Responses && msg["type"] == "function_call_output" {
@@ -107,13 +92,29 @@ pub fn slots(body: &Value, api: Api) -> Vec<Slot> {
                 } else {
                     continue;
                 };
+                let user = msg["role"] == "user";
                 parts(
                     &msg[field],
-                    &format!("/{root}/{i}/{field}"),
-                    &format!("{root}[{i}].{field}"),
-                    msg["role"] == "user",
                     api,
-                    matches!(api, Api::Messages | Api::CountTokens),
+                    None,
+                    // Build paths only for media. Text history needs no path allocations.
+                    &|part, nested_in| {
+                        let (pointer, location) = match nested_in {
+                            Some(tool) => (
+                                format!("/{root}/{i}/{field}/{tool}/content/{part}"),
+                                format!("{root}[{i}].{field}[{tool}].content[{part}]"),
+                            ),
+                            None => (
+                                format!("/{root}/{i}/{field}/{part}"),
+                                format!("{root}[{i}].{field}[{part}]"),
+                            ),
+                        };
+                        Slot {
+                            pointer,
+                            location,
+                            user,
+                        }
+                    },
                     &mut out,
                 );
             }
@@ -205,10 +206,45 @@ pub fn inline_key(
     Ok(hex::encode(digest.finalize()))
 }
 
+// One speculative image per process, or four with the expanded image profile.
+static EXTRA_IMAGE_LANE: Semaphore = Semaphore::const_new(1);
+static EXPANDED_IMAGE_LANES: Semaphore = Semaphore::const_new(4);
+struct Candidate {
+    slot: Slot,
+    mode: String,
+    kind: &'static str,
+    bare: bool,
+    field: &'static str,
+    mime: String,
+    offset: usize,
+    declared: String,
+}
+impl Candidate {
+    fn url<'a>(&self, body: &'a Value) -> &'a str {
+        let media = &body.pointer(&self.slot.pointer).unwrap()[self.field];
+        (if self.bare {
+            &media["data"]
+        } else if media.is_object() {
+            &media["url"]
+        } else {
+            media
+        })
+        .as_str()
+        .unwrap()
+    }
+    fn small_jpeg(&self, body: &Value) -> bool {
+        self.kind == "image" && self.mime == "image/jpeg" && {
+            let encoded = &self.url(body)[self.offset..];
+            encoded.len() <= 1024 * 1024 && encoded.starts_with("/9j/")
+        }
+    }
+}
 pub struct Adapter {
     client: Option<reqwest::Client>,
     video: bool,
     tokens: Arc<Semaphore>,
+    video_tokens: Arc<Semaphore>,
+    expanded: bool,
 }
 impl Adapter {
     pub fn new(enabled: bool, video: bool, socket: &str) -> Result<Self> {
@@ -226,10 +262,29 @@ impl Adapter {
         } else {
             None
         };
+        let expanded = match std::env::var("SHIM_MEDIA_IMAGE_CAPACITY").as_deref() {
+            Ok("64") => true,
+            Err(&std::env::VarError::NotPresent) | Ok("16") => false,
+            _ => {
+                return Err(error(
+                    "invalid_media_capacity",
+                    500,
+                    "SHIM_MEDIA_IMAGE_CAPACITY",
+                ));
+            }
+        };
+        let tokens = Arc::new(Semaphore::new(if expanded { 64 } else { 30 }));
+        let video_tokens = if expanded {
+            Arc::new(Semaphore::new(30))
+        } else {
+            tokens.clone()
+        };
         Ok(Self {
             client,
             video,
-            tokens: Arc::new(Semaphore::new(30)),
+            tokens,
+            video_tokens,
+            expanded,
         })
     }
     async fn read_result(
@@ -343,19 +398,21 @@ impl Adapter {
         if url.len() - offset > ((limit + 2) / 3) * 4 {
             return Err(error("media_too_large", 413, path));
         }
+        let tokens = if kind == "video" {
+            &self.video_tokens
+        } else {
+            &self.tokens
+        };
         let _permit = if kimi {
-            self.tokens
+            tokens
                 .clone()
                 .try_acquire_owned()
                 .map_err(|_| error("media_queue_full", 429, path))?
         } else {
-            tokio::time::timeout(
-                Duration::from_millis(200),
-                self.tokens.clone().acquire_owned(),
-            )
-            .await
-            .map_err(|_| error("media_queue_full", 503, path))?
-            .map_err(|_| error("media_worker_unavailable", 503, path))?
+            tokio::time::timeout(Duration::from_millis(200), tokens.clone().acquire_owned())
+                .await
+                .map_err(|_| error("media_queue_full", 503, path))?
+                .map_err(|_| error("media_worker_unavailable", 503, path))?
         };
         let mut headers = http::HeaderMap::new();
         for (name, value) in [
@@ -633,20 +690,47 @@ impl Adapter {
             ) {
                 return Err(error("unsupported_media_type", 400, &slot.location));
             }
-            candidates.push((slot, mode, kind, bare, field, mime, offset, declared));
+            candidates.push(Candidate {
+                slot,
+                mode,
+                kind,
+                bare,
+                field,
+                mime,
+                offset,
+                declared,
+            });
         }
         let mut rewrites = std::collections::BTreeMap::<(String, String), usize>::new();
-        for (slot, mode, kind, bare, field, mime, offset, declared) in candidates {
-            let media = &body.pointer(&slot.pointer).unwrap()[field];
-            let url = if bare {
-                media["data"].as_str()
-            } else if media.is_object() {
-                media["url"].as_str()
+        let mut candidates = candidates.into_iter().peekable();
+        let mut prefetched = None;
+        while let Some(current) = candidates.next() {
+            let lane = if prefetched.is_none()
+                && self.tokens.available_permits() >= 16
+                && current.small_jpeg(body)
+                && candidates.peek().is_some_and(|next| next.small_jpeg(body))
+            {
+                (if self.expanded {
+                    &EXPANDED_IMAGE_LANES
+                } else {
+                    &EXTRA_IMAGE_LANE
+                })
+                .try_acquire()
+                .ok()
             } else {
-                media.as_str()
-            }
-            .unwrap()
-            .to_owned();
+                None
+            };
+            let url = current.url(body).to_owned();
+            let Candidate {
+                slot,
+                mode,
+                kind,
+                bare,
+                field,
+                mime,
+                offset,
+                declared,
+            } = current;
             let profile = if kimi {
                 "kimi-live-v1"
             } else if glm {
@@ -660,18 +744,50 @@ impl Adapter {
             } else {
                 "default"
             };
-            let result = self
-                .convert(
-                    kind,
-                    &mime,
-                    &url,
-                    offset,
+            let primary = self.convert(
+                kind,
+                &mime,
+                &url,
+                offset,
+                scope,
+                &slot.location,
+                profile,
+                bare,
+            );
+            let result = if let Some(saved) = prefetched.take() {
+                // A refused optional upload gets its original, serial turn. Other errors
+                // are reported at the original slot and are never retried.
+                match saved {
+                    Err(ApiError {
+                        ref code,
+                        status: 429 | 503,
+                        ..
+                    }) if code == "media_queue_full" => primary.await,
+                    result => result,
+                }
+            } else if let Some(_lane) = lane {
+                let next = candidates.peek().unwrap();
+                let secondary = self.convert(
+                    next.kind,
+                    &next.mime,
+                    next.url(body),
+                    next.offset,
                     scope,
-                    &slot.location,
+                    &next.slot.location,
                     profile,
-                    bare,
-                )
-                .await;
+                    next.bare,
+                );
+                // Only the first error may short-circuit. Dropping the parent drops both futures.
+                match tokio::try_join!(biased; primary, async { Ok(secondary.await) }) {
+                    Ok((first, second)) => {
+                        prefetched = Some(second);
+                        Ok(first)
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                primary.await
+            };
             let animated = result
                 .as_ref()
                 .is_err_and(|e| e.code == "media_is_animated")

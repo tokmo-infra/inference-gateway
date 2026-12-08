@@ -73,10 +73,38 @@ pub async fn request(
     media: &media::Adapter,
     history_expanded: bool,
 ) -> Result<Vec<String>> {
+    request_scoped(
+        body,
+        model,
+        api,
+        binding,
+        super::BindingScope::new(tenant, key),
+        media,
+        history_expanded,
+    )
+    .await
+}
+
+pub async fn request_scoped(
+    body: &mut Value,
+    model: &str,
+    api: Api,
+    binding: &Binding,
+    scope: super::BindingScope<'_>,
+    media: &media::Adapter,
+    history_expanded: bool,
+) -> Result<Vec<String>> {
     body["model"] = json!(model);
     let mut labels = vec!["backend-contract".into()];
     let dynamo = binding.target == Target::Dynamo;
     let glm = models::glm::supports(model) && binding.profile == "official-first-v1";
+    if api == Api::Chat && models::kimi_k3_chat::selected(model, binding) {
+        models::kimi_k3_chat::apply(
+            body.as_object_mut()
+                .ok_or_else(|| ApiError::invalid("", "Expected an object."))?,
+        )?;
+        labels.push("kimi-k3-legacy-chat".into());
+    }
     if models::effort::normalize(
         body,
         model,
@@ -187,6 +215,16 @@ pub async fn request(
         if binding.measured_usage {
             body["nvext"] = json!({"require_measured_usage":true});
         }
+        if api == Api::Messages
+            && Family::resolve(model, binding.model_family.as_deref()) == Family::DeepSeek
+            && body["stop_sequences"]
+                .as_array()
+                .is_some_and(|stops| !stops.is_empty())
+        {
+            // Stop strings are enforced by Dynamo. Ask it for the matched string
+            // so its Messages converter can distinguish it from an ordinary EOS.
+            body["nvext"]["extra_fields"] = json!(["stop_reason"]);
+        }
         if api == Api::Responses
             && Family::resolve(model, binding.model_family.as_deref()) == Family::DeepSeek
         {
@@ -206,8 +244,11 @@ pub async fn request(
         }
         media_wire(body, api, true, binding.dynamo_chat_video)?;
     }
-    let scope = opaque_id(key, "media-worker", &[tenant, &binding.namespace]);
-    let transform = media.transform(body, api, binding.media_owner(), Some(&scope[3..]));
+    // Conversions depend on the submitted bytes and codec policy, not the caller.
+    // The Worker includes kind, profile, policy version and MIME in its digest.
+    // Keep this deployment-local domain separate from history and model routing.
+    let worker_scope = opaque_id(scope.key, "shared-media-conversions/v1", &[]);
+    let transform = media.transform(body, api, binding.media_owner(), Some(&worker_scope[3..]));
     let rewrites = if model == "kimi-k3.1-pro" {
         tokio::time::timeout(std::time::Duration::from_secs(210), transform)
             .await
@@ -225,6 +266,7 @@ pub async fn request(
     }
     labels.extend(rewrites);
     if binding.target == Target::Router {
+        let (tenant, key) = scope.cache();
         let mut parts = vec![tenant, binding.namespace.as_str()];
         if !body["cache_salt"].is_null() {
             let salt = body["cache_salt"]

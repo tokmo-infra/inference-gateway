@@ -2,14 +2,11 @@
 
 import asyncio
 import base64
-import importlib.util
 import io
-import os
 from pathlib import Path
 import subprocess
 import tempfile
 
-import pytest
 from PIL import Image
 from imageio_ffmpeg import get_ffmpeg_exe
 
@@ -18,19 +15,10 @@ from shim.shim_media_adapter import MediaAdapter
 from test_backend_handoff import config, IDENTITY, worker
 
 
-@pytest.mark.skipif(not (os.getenv('VLLM_ROUTER_BINARY') and os.getenv('VLLM_ROUTER_SOURCE')),
-                    reason='requires pinned Router build and source')
-def test_shim_to_router_loopback(monkeypatch):
-    monkeypatch.setenv('VLLM_ROUTER_K31_MEDIA_WORKERS', '0')
-    monkeypatch.setenv('VLLM_ROUTER_DS41_IMAGE_WORKERS', '0')
+def test_shim_to_router_loopback(monkeypatch, router_http):
     ffmpeg = get_ffmpeg_exe()
     monkeypatch.setenv('SHIM_MEDIA_FFMPEG', ffmpeg)
-    path = Path(os.environ['VLLM_ROUTER_SOURCE']) / 'tests/mooncake_dialogue_test.py'
-    spec = importlib.util.spec_from_file_location('pinned_mooncake', path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    cls = module.MooncakeDialogueTest
-    harness = cls()
+    harness = router_http()
 
     async def prepared():
         kimi = {'stream': False, 'temperature': 1.0, 'max_tokens': 32, 'messages': [
@@ -68,28 +56,24 @@ def test_shim_to_router_loopback(monkeypatch):
     Image.new('RGB', (32, 32), 'blue').save(image, 'BMP')
     inline = 'data:image/bmp;base64,' + base64.b64encode(image.getvalue()).decode()
     chat, resp, video = asyncio.run(prepared())
-    try:
-        cls.setUpClass()
-        for req in (chat, resp, video):
-            start = len(cls.calls)
-            status, data = harness.post('/v1/' + req.endpoint, req.body)
-            assert status == 200, data
-            calls = cls.calls[start:]
-            assert [c[0] for c in calls] == ['P', 'D']
-            wire = calls[-1][3]
-            assert wire['model'] == req.body['model']
-            if req is chat:
-                assert wire['temperature'] == 1.0
-                part = wire['messages'][0]['content'][0]
-                assert part['image_url']['url'] == req.body['messages'][0]['content'][0]['image_url']['url']
-                assert part['image_url']['url'].startswith('data:image/png;base64,')
-            elif req is resp:
-                assert wire['temperature'] == 1.0
-                assert wire['input'][0]['type'] == 'message'
-                assert wire['tool_choice'] == {'type': 'function', 'name': 'lookup'}
-            else:
-                part = wire['messages'][0]['content'][0]
-                assert part['video_url']['url'] == req.body['messages'][0]['content'][0]['video_url']['url']
-                assert part['video_url']['url'].startswith('data:video/mp4;base64,')
-    finally:
-        cls.doClassCleanups()
+    for req in (chat, resp, video):
+        start = len(router_http.calls)
+        status, data = harness.post('/v1/' + req.endpoint, req.body)
+        assert status == 200, data
+        calls = router_http.calls[start:]
+        assert [c[0] for c in calls] == ['P', 'D']
+        wire = calls[-1][3]
+        assert wire['model'] == req.body['model']
+        if req is chat:
+            assert wire['temperature'] == 1.0
+            part = wire['messages'][0]['content'][0]
+            assert part['image_url']['url'] == req.body['messages'][0]['content'][0]['image_url']['url']
+            assert part['image_url']['url'].startswith('data:image/png;base64,')
+        elif req is resp:
+            assert wire['temperature'] == 1.0
+            assert wire['input'][0]['type'] == 'message'
+            assert wire['tool_choice'] == {'type': 'function', 'name': 'lookup'}
+        else:
+            part = wire['messages'][0]['content'][0]
+            assert part['video_url']['url'] == req.body['messages'][0]['content'][0]['video_url']['url']
+            assert part['video_url']['url'].startswith('data:video/mp4;base64,')

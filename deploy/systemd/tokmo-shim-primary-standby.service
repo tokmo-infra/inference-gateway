@@ -1,0 +1,31 @@
+[Unit]
+Description=Reviewed primary/standby Rust HTTP and TLS ingress
+After=network.target
+
+[Service]
+Type=simple
+User=shim
+Group=shim
+WorkingDirectory=/opt/shim-ingress
+Environment=SHIM_HOME=/opt/shim-ingress/current
+Environment=SHIM_INGRESS_IMPLEMENTATION=primary-standby
+Environment=SHIM_FAILURE_LOG_DIR=/var/log/shim-ps-ingress/failure-requests
+Environment=SHIM_FAILURE_REASON_DIR=/var/log/shim-ps-ingress/failure-reasons
+Environment=SHIM_LEDGER_DIR=/var/log/shim-ps-ingress/usage
+# Preserve the incumbent TLS budget across concurrent bodies; site overrides remain possible.
+Environment=SHIM_BODY_BUDGET_MB=512
+EnvironmentFile=/etc/shim/primary-standby-ingress.env
+ExecStart=/opt/shim-ingress/current/scripts/start-shim --primary-standby
+Restart=on-failure
+TimeoutStopSec=infinity
+KillMode=control-group
+LimitNOFILE=131072
+NoNewPrivileges=true
+PrivateTmp=true
+StateDirectory=shim-ps-ingress-history
+StateDirectoryMode=0700
+LogsDirectory=shim-ps-ingress/failure-requests shim-ps-ingress/failure-reasons shim-ps-ingress/usage
+LogsDirectoryMode=0700
+
+[Install]
+WantedBy=multi-user.target

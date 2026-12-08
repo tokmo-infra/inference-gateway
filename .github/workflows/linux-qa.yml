@@ -1,0 +1,17 @@
+name: Build pinned Linux gateway for media rollout
+on: [push]
+permissions: {contents: read}
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 6d6764d0fdbf359c3349e79b2432da2372d00da5
+      - run: rustup toolchain install 1.95.0 --profile minimal
+      - run: SHIM_GIT_COMMIT=6d6764d0fdbf359c3349e79b2432da2372d00da5 cargo +1.95.0 build --release --locked --bin tokmo-gateway && target/release/tokmo-gateway --version && sha256sum target/release/tokmo-gateway
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gateway-media-live
+          path: target/release/tokmo-gateway
+          retention-days: 3

@@ -206,6 +206,38 @@ pub fn inline_key(
     Ok(hex::encode(digest.finalize()))
 }
 
+// At most one speculative image per process, independent of the worker's global limits.
+static EXTRA_IMAGE_LANE: Semaphore = Semaphore::const_new(1);
+struct Candidate {
+    slot: Slot,
+    mode: String,
+    kind: &'static str,
+    bare: bool,
+    field: &'static str,
+    mime: String,
+    offset: usize,
+    declared: String,
+}
+impl Candidate {
+    fn url<'a>(&self, body: &'a Value) -> &'a str {
+        let media = &body.pointer(&self.slot.pointer).unwrap()[self.field];
+        (if self.bare {
+            &media["data"]
+        } else if media.is_object() {
+            &media["url"]
+        } else {
+            media
+        })
+        .as_str()
+        .unwrap()
+    }
+    fn small_jpeg(&self, body: &Value) -> bool {
+        self.kind == "image" && self.mime == "image/jpeg" && {
+            let encoded = &self.url(body)[self.offset..];
+            encoded.len() <= 1024 * 1024 && encoded.starts_with("/9j/")
+        }
+    }
+}
 pub struct Adapter {
     client: Option<reqwest::Client>,
     video: bool,
@@ -634,20 +666,41 @@ impl Adapter {
             ) {
                 return Err(error("unsupported_media_type", 400, &slot.location));
             }
-            candidates.push((slot, mode, kind, bare, field, mime, offset, declared));
+            candidates.push(Candidate {
+                slot,
+                mode,
+                kind,
+                bare,
+                field,
+                mime,
+                offset,
+                declared,
+            });
         }
         let mut rewrites = std::collections::BTreeMap::<(String, String), usize>::new();
-        for (slot, mode, kind, bare, field, mime, offset, declared) in candidates {
-            let media = &body.pointer(&slot.pointer).unwrap()[field];
-            let url = if bare {
-                media["data"].as_str()
-            } else if media.is_object() {
-                media["url"].as_str()
+        let mut candidates = candidates.into_iter().peekable();
+        let mut prefetched = None;
+        while let Some(current) = candidates.next() {
+            let lane = if prefetched.is_none()
+                && self.tokens.available_permits() >= 16
+                && current.small_jpeg(body)
+                && candidates.peek().is_some_and(|next| next.small_jpeg(body))
+            {
+                EXTRA_IMAGE_LANE.try_acquire().ok()
             } else {
-                media.as_str()
-            }
-            .unwrap()
-            .to_owned();
+                None
+            };
+            let url = current.url(body).to_owned();
+            let Candidate {
+                slot,
+                mode,
+                kind,
+                bare,
+                field,
+                mime,
+                offset,
+                declared,
+            } = current;
             let profile = if kimi {
                 "kimi-live-v1"
             } else if glm {
@@ -661,18 +714,50 @@ impl Adapter {
             } else {
                 "default"
             };
-            let result = self
-                .convert(
-                    kind,
-                    &mime,
-                    &url,
-                    offset,
+            let primary = self.convert(
+                kind,
+                &mime,
+                &url,
+                offset,
+                scope,
+                &slot.location,
+                profile,
+                bare,
+            );
+            let result = if let Some(saved) = prefetched.take() {
+                // A refused optional upload gets its original, serial turn. Other errors
+                // are reported at the original slot and are never retried.
+                match saved {
+                    Err(ApiError {
+                        ref code,
+                        status: 429 | 503,
+                        ..
+                    }) if code == "media_queue_full" => primary.await,
+                    result => result,
+                }
+            } else if let Some(_lane) = lane {
+                let next = candidates.peek().unwrap();
+                let secondary = self.convert(
+                    next.kind,
+                    &next.mime,
+                    next.url(body),
+                    next.offset,
                     scope,
-                    &slot.location,
+                    &next.slot.location,
                     profile,
-                    bare,
-                )
-                .await;
+                    next.bare,
+                );
+                // Only the first error may short-circuit. Dropping the parent drops both futures.
+                match tokio::try_join!(biased; primary, async { Ok(secondary.await) }) {
+                    Ok((first, second)) => {
+                        prefetched = Some(second);
+                        Ok(first)
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                primary.await
+            };
             let animated = result
                 .as_ref()
                 .is_err_and(|e| e.code == "media_is_animated")

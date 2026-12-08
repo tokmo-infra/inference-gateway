@@ -286,7 +286,7 @@ def test_glm_pair_waits_for_shared_decode_memory_then_completes(tmp_path, monkey
             w.svc.decode_budget = charge
             jobs = [await post(w, png(i), profile='glm-image-v1') for i in (7, 8)]
             assert [s for s, _ in jobs] == [202, 202]
-            await until(w, running=1, queued=1, decode_reserved_bytes=charge)
+            await until(w, running=1, waiting_for_decode_budget=1, decode_reserved_bytes=charge)
             w.gate.set()
             for _, job in jobs:
                 async with w.http.get(f"{JOBS}/{job['id']}?wait=1", headers={'X-Media-Scope': SCOPE}) as res:

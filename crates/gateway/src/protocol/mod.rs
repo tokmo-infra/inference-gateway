@@ -2,6 +2,8 @@ pub mod cache_usage;
 pub mod diagnostics;
 pub mod errors;
 pub mod failure_reason;
+pub mod kimi_summary;
+mod message_blocks;
 pub mod request_shape;
 pub mod responses;
 pub mod stream;

@@ -168,6 +168,36 @@ pub fn fix_created(value: &mut Value) {
     }
 }
 
+/// Empty per-turn vectors carry no measured token counts. Omit the placeholders
+/// while preserving populated backend statistics and user-owned JSON.
+pub fn responses_usage(value: &mut Value) {
+    let Some(usage) = value.get_mut("usage").and_then(Value::as_object_mut) else {
+        return;
+    };
+    for (detail, fields) in [
+        (
+            "input_tokens_details",
+            ["input_tokens_per_turn", "cached_tokens_per_turn"],
+        ),
+        (
+            "output_tokens_details",
+            ["output_tokens_per_turn", "tool_output_tokens_per_turn"],
+        ),
+    ] {
+        if let Some(details) = usage.get_mut(detail).and_then(Value::as_object_mut) {
+            for field in fields {
+                if details
+                    .get(field)
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty)
+                {
+                    details.remove(field);
+                }
+            }
+        }
+    }
+}
+
 pub fn project_response(value: &mut Value, api: Api, deepseek: bool) -> Result<()> {
     if !value.is_object() || value.get("error").is_some_and(truthy) {
         return fail("invalid backend response");
@@ -181,7 +211,10 @@ pub fn project_response(value: &mut Value, api: Api, deepseek: bool) -> Result<(
                 }
             }
         }
-        Api::Responses => fix_created(value),
+        Api::Responses => {
+            responses_usage(value);
+            fix_created(value);
+        }
         Api::Messages if deepseek => stop_fields(value)?,
         _ => (),
     }
@@ -213,6 +246,7 @@ pub struct Projector {
     pub native: bool,
     pub cache_writes: Option<super::cache_usage::CacheWrites>,
     pub kimi_router_chat: bool,
+    pub kimi_summary: bool,
     pub max_bytes: usize,
     pub response_metadata: Map<String, Value>,
     pub completed_response: Option<Value>,
@@ -230,6 +264,7 @@ pub struct Projector {
     active_choices: HashSet<u64>,
     finished_choices: HashSet<u64>,
     message_stopped: bool,
+    message_blocks: super::message_blocks::MessageBlocks,
 }
 
 impl Projector {
@@ -238,6 +273,7 @@ impl Projector {
             api,
             native,
             kimi_router_chat: false,
+            kimi_summary: false,
             deepseek,
             include_usage,
             require_measured_usage: !native,
@@ -259,11 +295,13 @@ impl Projector {
             active_choices: HashSet::new(),
             finished_choices: HashSet::new(),
             message_stopped: false,
+            message_blocks: Default::default(),
         }
     }
     pub fn buffered(&self) -> usize {
         self.pending.len()
             + self.held_bytes
+            + self.message_blocks.buffered()
             + self
                 .completed_response
                 .as_ref()
@@ -364,10 +402,42 @@ impl Projector {
                 self.has_content = true;
             }
             self.accounting.observe(&value, self.api);
-            if self.native {
-                self.native_event(event, value)?
+            if self.api == Api::Messages {
+                let frames =
+                    self.message_blocks
+                        .push(event, value, metadata.join("\n"), self.max_bytes)?;
+                let mut output = Vec::new();
+                for (name, value, prefix) in frames {
+                    let result = if self.native {
+                        self.native_event(&name, value)?
+                    } else {
+                        self.event(&name, value)?
+                    };
+                    if self.native && !prefix.is_empty() && !result.is_empty() {
+                        output.extend_from_slice(prefix.as_bytes());
+                        output.push(b'\n');
+                    }
+                    output.extend(result);
+                }
+                return Ok(output);
+            }
+            if self.api == Api::Responses {
+                if let Some(response) = value.get_mut("response") {
+                    responses_usage(response);
+                }
+                if self.kimi_summary {
+                    super::kimi_summary::event(&mut value);
+                }
+            }
+            let projected_event = if self.kimi_summary && !event.is_empty() {
+                value["type"].as_str().unwrap_or(event).to_owned()
             } else {
-                self.event(event, value)?
+                event.to_owned()
+            };
+            if self.native {
+                self.native_event(&projected_event, value)?
+            } else {
+                self.event(&projected_event, value)?
             }
         } else {
             Vec::new()
@@ -415,6 +485,7 @@ impl Projector {
                 result.extend(encode_event("", &terminal));
             }
             self.held.clear();
+            self.held_bytes = 0;
             self.terminal = true;
             result.extend(encode_event("", &json!("[DONE]")));
             return Ok(result);
@@ -527,6 +598,7 @@ impl Projector {
             self.held[0].1["message"]["usage"] = usage.clone();
             self.started = true;
             let mut result = Vec::new();
+            self.held_bytes = 0;
             for (name, mut item) in std::mem::take(&mut self.held) {
                 if field(&item, "type") == "content_block_delta" {
                     item.as_object_mut().unwrap().remove("usage");

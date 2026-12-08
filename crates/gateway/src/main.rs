@@ -507,6 +507,7 @@ async fn run(
         None
     };
     let mut app = App {
+        moonshot_messages_path: env("SHIM_MOONSHOT_MESSAGES_PATH", "0") == "1",
         tls_callers,
         ledger,
         node: env("SHIM_LEDGER_NODE", &env("HOSTNAME", "unconfigured")),

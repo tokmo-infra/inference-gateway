@@ -48,6 +48,7 @@ use tokio::{
 };
 type Result<T> = std::result::Result<T, ApiError>;
 pub struct App {
+    pub moonshot_messages_path: bool,
     pub tls_callers: Option<Arc<tls_callers::Metrics>>,
     pub ledger: Option<Arc<ledger::Ledger>>,
     pub node: String,
@@ -461,7 +462,7 @@ pub fn management_router(app: Arc<App>) -> Router {
 }
 pub fn public_router(app: Arc<App>, listener: ingress::Listener) -> Router {
     failure_reason::initialize();
-    let router = if listener == ingress::Listener::Tls {
+    let mut router = if listener == ingress::Listener::Tls {
         // any() suppresses Axum's automatic Allow, which can disclose a path
         // before the caller ACL. Register HEAD explicitly to avoid GET fallback.
         let models = any(tls_route_rejection)
@@ -492,7 +493,34 @@ pub fn public_router(app: Arc<App>, listener: ingress::Listener) -> Router {
             .fallback(unmatched)
             .method_not_allowed_fallback(wrong_method)
     };
+    if app.moonshot_messages_path {
+        let messages = if listener == ingress::Listener::Tls {
+            any(tls_hidden).post(moonshot_messages)
+        } else {
+            post(moonshot_messages)
+        };
+        router = router.route("/anthropic/v1/messages", messages);
+    }
     router.layer(Extension(listener)).with_state(app)
+}
+
+// New API's Moonshot adapter preserves native Messages but prefixes its path.
+// Resolve only that exact alias; reuse the canonical endpoint's authentication,
+// caller/path/model ACLs, policy, streaming and accounting unchanged.
+async fn moonshot_messages(
+    app: State<Arc<App>>,
+    peer: ConnectInfo<listener::Peer>,
+    listener: Extension<ingress::Listener>,
+    mut request: Request,
+) -> Response {
+    let mut parts = request.uri().clone().into_parts();
+    let path = match request.uri().query() {
+        Some(query) => format!("/v1/messages?{query}"),
+        None => "/v1/messages".to_owned(),
+    };
+    parts.path_and_query = Some(path.parse().expect("valid canonical Messages path"));
+    *request.uri_mut() = http::Uri::from_parts(parts).expect("valid canonical Messages URI");
+    handle(app, peer, listener, request).await
 }
 #[derive(Clone)]
 pub struct TlsReadiness(pub Arc<dyn Fn() -> bool + Send + Sync>);

@@ -109,6 +109,9 @@ class Service:
         self.args = cfg
         self.spool = spool
         _, _, self.wait, self.timeout, self.max_input, self.reservation, self.max_spool = DEFAULT[cfg.kind]
+        scale = getattr(cfg, 'image_capacity', 16) // 16 if cfg.kind == 'image' else 1
+        self.decode_budget = 16 * 1024 * MIB if scale == 4 else DEEPSEEK_DECODE_MEMORY
+        self.max_spool *= scale
         self.queue = deque()
         self.available = asyncio.Event()
         self.jobs = {}
@@ -380,7 +383,7 @@ class Service:
         while True:
             while True:
                 job = next((job for job in self.queue
-                            if self.decode_bytes + job.decode_bytes <= DEEPSEEK_DECODE_MEMORY), None)
+                            if self.decode_bytes + job.decode_bytes <= self.decode_budget), None)
                 if job is not None:
                     self.queue.remove(job)
                     break
@@ -600,6 +603,14 @@ class Service:
                                  413 if str(exc) == 'media_source_pixels_exceeded' else 400)
                 except Exception:
                     return error('invalid_media', 400)
+            elif self.args.kind == 'image' and not kimi_image and self.decode_budget > DEEPSEEK_DECODE_MEMORY:
+                # Charge generic and GLM codecs to the same pool, including resize and
+                # format conversion. Keep authoritative format checks in the codec.
+                try:
+                    decode_bytes = await asyncio.to_thread(deepseek_decode_bytes, path/'src', mime)
+                except Exception:
+                    # Generic codec enforces its 12 MP cap before full decode.
+                    decode_bytes = 256 * MIB
             # Final deduplication and all admission/ownership changes must be
             # atomic with respect to other uploads, including header probes.
             if (response := self.reuse_upload(key, lookup_key)) is not None:
@@ -831,7 +842,7 @@ class Service:
             'cleanup_pending':len(self.pending_cleanup), 'running':self.running,'queued':max(0,self.running+len(self.queue)-self.args.workers),'uploading':self.uploading,
             'max_running':self.max_running,'max_queued':self.max_queued,'reserved_bytes':self.reserved,
             'decode_reserved_bytes':self.decode_bytes,'max_decode_reserved_bytes':self.max_decode_bytes,
-            'decode_budget_bytes':DEEPSEEK_DECODE_MEMORY,
+            'decode_budget_bytes':self.decode_budget,
             **self.counters, **(self.media_cache.health() if self.media_cache else {})})
 
 
@@ -882,7 +893,12 @@ def main():
     arg.add_argument('--image-cache-max-bytes', type=int, default=os.getenv('SHIM_MEDIA_IMAGE_CACHE_MAX_BYTES', str(DEFAULT_MAX_BYTES)))
     arg.add_argument('--image-cache-ttl-seconds', type=int, default=os.getenv('SHIM_MEDIA_IMAGE_CACHE_TTL_SECONDS', str(DEFAULT_TTL)))
     arg.add_argument('--reference-video', action='store_true', help='Enable offline GLM artifact jobs on this socket')
-    for kind,(workers,queue,*_) in DEFAULT.items():
+    capacity = os.environ.get('SHIM_MEDIA_IMAGE_CAPACITY', '16')
+    if capacity not in ('16', '64'):
+        arg.error('SHIM_MEDIA_IMAGE_CAPACITY must be 16 or 64')
+    capacity = int(capacity)
+    limits = {'image': (capacity, capacity // 2), 'video': DEFAULT['video'][:2]}
+    for kind,(workers,queue) in limits.items():
         arg.add_argument('--'+kind+'-workers',type=int,default=workers)
         arg.add_argument('--'+kind+'-queue',type=int,default=queue)
     a = arg.parse_args()
@@ -904,7 +920,7 @@ def main():
         os.umask(0o007)
         app = web.Application(client_max_size=VIDEO_INPUT, handler_args={'auto_decompress':False})
         services = []
-        for kind,(max_workers,max_queue,*_) in DEFAULT.items():
+        for kind,(max_workers,max_queue) in limits.items():
             workers,queue=getattr(a,kind+'_workers'),getattr(a,kind+'_queue')
             if not 1<=workers<=max_workers or not 1<=queue<=max_queue:
                 arg.error('worker or queue limit exceeds the validated design cap')
@@ -913,7 +929,7 @@ def main():
             for old in spool.glob('job-*'):
                 if old.is_dir() and not old.is_symlink():shutil.rmtree(old)
             svc=Service(argparse.Namespace(kind=kind,workers=workers,queue=queue,
-                                           reference_video=a.reference_video),spool)
+                                           reference_video=a.reference_video, image_capacity=capacity),spool)
             services.append(svc)
             app.on_startup.append(svc.start)
             app.on_cleanup.append(svc.stop)

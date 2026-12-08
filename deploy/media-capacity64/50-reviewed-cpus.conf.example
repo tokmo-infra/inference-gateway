@@ -1,0 +1,7 @@
+# Copy only a separately reviewed, node-specific mask into this drop-in.
+# The mask includes neither protected gateway cores nor their SMT siblings.
+# Do not copy the isolated 61 test mask to 62.
+[Service]
+# AllowedCPUs=<reviewed-logical-cpu-mask>
+# CPUAffinity=<the-same-reviewed-mask>
+# Environment=SHIM_MEDIA_CAP64_CPU_REVIEWED=1

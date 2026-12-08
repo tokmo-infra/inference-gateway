@@ -1,0 +1,39 @@
+[Unit]
+Description=Tokmo isolated 64-slot media Worker candidate
+After=local-fs.target
+# No fallback to the host-wide cpuset. Require a reviewed per-node drop-in.
+ConditionFileNotEmpty=/etc/systemd/system/shim-media-cap64.service.d/50-reviewed-cpus.conf
+
+[Service]
+Type=exec
+User=shim
+Group=shim
+WorkingDirectory=/opt/shim-media-cap64/current
+EnvironmentFile=/etc/shim-media/image-capacity64.env
+Environment=PYTHONPATH=/opt/shim-media-cap64/current/src
+ExecStartPre=/usr/bin/test "${SHIM_MEDIA_CAP64_CPU_REVIEWED}" = 1
+# This path must be pinned to a verified capacity-aware release before use.
+# Do not pass the previous service's explicit --image-workers 16/--image-queue 8.
+ExecStart=/opt/shim-media-cap64/current/venv/bin/python -B -m shim_media.media_service --socket ${SHIM_MEDIA_SOCKET} --spool /var/cache/shim-media-cap64/spool --image-cache-dir /var/cache/shim-media-cap64/cache --image-cache-max-bytes 137438953472 --image-cache-ttl-seconds 86400 --video-workers 4 --video-queue 2
+RuntimeDirectory=shim-media-cap64
+RuntimeDirectoryMode=0700
+CacheDirectory=shim-media-cap64
+CacheDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=3s
+KillMode=control-group
+TimeoutStopSec=90s
+LimitNOFILE=65536
+TasksMax=4096
+CPUQuota=9600%
+MemoryHigh=12G
+MemoryMax=20G
+MemorySwapMax=0
+NoNewPrivileges=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+RestrictAddressFamilies=AF_UNIX

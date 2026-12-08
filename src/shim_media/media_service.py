@@ -603,6 +603,14 @@ class Service:
                                  413 if str(exc) == 'media_source_pixels_exceeded' else 400)
                 except Exception:
                     return error('invalid_media', 400)
+            elif self.args.kind == 'image' and not kimi_image and self.decode_budget > DEEPSEEK_DECODE_MEMORY:
+                # Charge generic and GLM codecs to the same pool, including resize and
+                # format conversion. Keep authoritative format checks in the codec.
+                try:
+                    decode_bytes = await asyncio.to_thread(deepseek_decode_bytes, path/'src', mime)
+                except Exception:
+                    # Generic codec enforces its 12 MP cap before full decode.
+                    decode_bytes = 256 * MIB
             # Final deduplication and all admission/ownership changes must be
             # atomic with respect to other uploads, including header probes.
             if (response := self.reuse_upload(key, lookup_key)) is not None:

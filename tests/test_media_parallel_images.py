@@ -315,17 +315,21 @@ def test_pair_reports_first_error_in_input_order(rust_binary, tmp_path, first_fa
     ("JPEG", "MP4", "JPEG"),
     ("JPEG", "large JPEG", "JPEG"),
 ], ids=["mixed-image-formats", "bmp", "video", "large-jpeg"])
-def test_media_outside_small_jpeg_pairs_stays_serial(rust_binary, tmp_path, request, formats):
+def test_image_pairs_ignore_format_and_size_but_stop_at_video(rust_binary, tmp_path, request, formats):
     video = request.getfixturevalue("mp4") if "MP4" in formats else None
     jobs = make_jobs(formats, video)
 
     async def run():
         async with exchange(rust_binary, tmp_path, jobs) as (worker, wire, request):
-            for i in range(len(jobs)):
-                await worker.expect_pending(i)
-                if i < len(jobs) - 1:
-                    await worker.expect_no_upload()
-                await worker.finish(i)
+            i = 0
+            while i < len(jobs):
+                pair = i + 1 < len(jobs) and jobs[i].kind == jobs[i + 1].kind == "image"
+                indices = (i, i + 1) if pair else (i,)
+                await worker.expect_pending(*indices)
+                await worker.expect_no_upload()
+                for index in reversed(indices):
+                    await worker.finish(index)
+                i += len(indices)
             status, body = await request
             assert status == 200, body
             assert wire == [content(jobs, converted=True)]

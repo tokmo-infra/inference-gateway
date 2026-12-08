@@ -276,3 +276,21 @@ def test_non_native_image_needs_space_for_output_too(tmp_path, monkeypatch):
                     await until(w, busy_spool=1, busy_admission=0, reserved_bytes=0, uploading=0, running=0)
                     assert not any(p.is_file() for p in w.spool.rglob('*'))
     asyncio.run(run())
+
+
+def test_glm_pair_waits_for_shared_decode_memory_then_completes(tmp_path, monkeypatch):
+    async def run():
+        async with lab(tmp_path, monkeypatch) as w:
+            # Fit exactly one 16x12 image despite two available codec slots.
+            charge = 64 * worker.MIB + 16 * 12 * 16
+            w.svc.decode_budget = charge
+            jobs = [await post(w, png(i), profile='glm-image-v1') for i in (7, 8)]
+            assert [s for s, _ in jobs] == [202, 202]
+            await until(w, running=1, queued=1, decode_reserved_bytes=charge)
+            w.gate.set()
+            for _, job in jobs:
+                async with w.http.get(f"{JOBS}/{job['id']}?wait=1", headers={'X-Media-Scope': SCOPE}) as res:
+                    assert res.status == 200 and await res.read()
+            h = await until(w, running=0, queued=0, decode_reserved_bytes=0)
+            assert h['max_decode_reserved_bytes'] == charge
+    asyncio.run(run())

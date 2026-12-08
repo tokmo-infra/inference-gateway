@@ -23,9 +23,14 @@ not an HTTP/2 cutover result or a guarantee for all failure modes.
 Validation includes the Rust workspace suite, 115 Python tests using the real
 Rust gateway, candidate text/image/video requests, native SSE terminal/usage
 checks, both directions of mixed-version Responses history, cache accounting,
-ledger consumption and post-cutover K31/DeepSeek/GLM HTTP/TLS probes. The
-production public original-case replay and Tencent functionality/performance
-results are recorded in the deployment receipt as they complete.
+ledger consumption and post-cutover K31/DeepSeek/GLM HTTP/TLS probes. All 57
+targeted public original-case and supplemental checks passed through the
+production path. Two non-streaming reasoning cases initially hit the test
+client's 180-second socket read limit; both passed with a longer client window
+in 204.906 and 242.560 seconds. Initial failures remain in the receipt. The
+original 16,384-output-token stream completed in 530.844 seconds. These are
+preflight results; the Tencent platform functionality/performance run is still
+awaiting acceptance of its test authorization notice.
 
 Testing uses the user's `k31-tencent-test` token and canonical model
 `kimi-k3.1-pro`: New API → A2 production Shim → production Router → 3P3D.

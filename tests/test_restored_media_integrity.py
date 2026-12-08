@@ -2,16 +2,21 @@
 import asyncio
 import base64
 from contextlib import asynccontextmanager
+import hashlib
+import io
 from pathlib import Path
+import threading
 import time
 from types import SimpleNamespace
 
 from aiohttp import ClientPayloadError, ClientTimeout, web
 from aiohttp.test_utils import TestClient, TestServer
+from PIL import Image
 import pytest
 
-from shim_media.image_cache import MediaCache
-from shim_media.media_formats import upload_digest
+from shim_media import image_cache
+from shim_media.image_cache import DEFAULT_TTL, MediaCache, receipt_key
+from shim_media.media_formats import KIMI_PROFILE, upload_digest
 from shim_media.media_service import Service
 
 
@@ -101,6 +106,99 @@ def test_truncated_restored_result_is_a_miss_and_post_retries(tmp_path, monkeypa
             async with client.get(result + '?wait=1', headers=HEADERS) as response:
                 assert response.status == 200 and await response.read() == OUTPUT
             assert svc.counters['accepted'] == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('failure', ['slow', 'short_read', 'removed_after_post'])
+def test_native_receipt_fallback_and_post_owns_source(tmp_path, monkeypatch, failure):
+    monkeypatch.setattr(image_cache, 'LOOKUP_TIMEOUT', .1)
+    spool = tmp_path/'spool'
+    spool.mkdir()
+    receipt_headers = {**HEADERS, 'Content-Type': 'image/png', 'X-Media-Type': 'image/png',
+                       'X-Media-Profile': KIMI_PROFILE}
+    src = io.BytesIO()
+    Image.new('RGB', (400, 300), 'blue').save(src, 'PNG', compress_level=0)
+    original = src.getvalue()
+    digest = upload_digest('image', KIMI_PROFILE, SCOPE, 'image/png')
+    digest.update(base64.b64encode(original))
+    wire_key = digest.hexdigest()
+    lookup = '/lookup/' + wire_key
+    release, entered = threading.Event(), threading.Event()
+    pread = image_cache.os.pread
+
+    async def run():
+        cache = MediaCache(tmp_path/'cache', 2 << 20, DEFAULT_TTL, free_floor=0)
+        await cache.start(spool)
+        try:
+            await cache.save_receipt(wire_key, SCOPE, KIMI_PROFILE, 'image/png', time.time_ns(),
+                                     hashlib.sha256(original).hexdigest(), len(original))
+            receipt = cache.path(receipt_key(wire_key))
+            inode = receipt.stat().st_ino
+            await publish(cache, tmp_path/'video', OUTPUT)
+            converted_key = 'b'*64
+            converted = tmp_path/'image'
+            converted.write_bytes(b'converted')
+            await cache.save(converted, converted_key, SCOPE, 'default', 'image/png', 'image/jpeg', time.time_ns())
+
+            def receipt_read(fd, size, offset):
+                if image_cache.os.fstat(fd).st_ino == inode:
+                    assert size < image_cache.MAX_RECEIPT_BYTES
+                    if failure == 'slow':
+                        entered.set()
+                        assert release.wait(5)
+                    elif failure == 'short_read':
+                        return pread(fd, size - 1, offset)
+                return pread(fd, size, offset)
+
+            monkeypatch.setattr(image_cache.os, 'pread', receipt_read)
+            svc = Service(SimpleNamespace(kind='image', workers=1, queue=1), spool, cache)
+            app = web.Application()
+            app.on_startup.append(svc.start)
+            app.on_cleanup.append(svc.stop)
+            app.add_routes([web.post('/jobs', svc.submit), web.get('/jobs/{key}', svc.result),
+                            web.get('/lookup/{key}', svc.lookup)])
+            async with TestClient(TestServer(app), timeout=ClientTimeout(total=5)) as client:
+                if failure == 'slow':
+                    probe = asyncio.create_task(client.get(lookup+'?skip_unchanged=1', headers=receipt_headers))
+                    try:
+                        assert await asyncio.to_thread(entered.wait, 3)
+                        for hit in await asyncio.gather(
+                            cache.get(KEY, SCOPE, PROFILE, MIME, kind='video'),
+                            cache.get(converted_key, SCOPE, 'default', 'image/png'),
+                        ):
+                            assert hit is not None
+                            hit.close()
+                        async with await probe as response:
+                            assert response.status == 404
+                    finally:
+                        await asyncio.gather(probe, return_exceptions=True)
+                async with client.post('/jobs', data=original, headers=receipt_headers) as response:
+                    assert response.status == 202
+                    jid = (await response.json())['id']
+                if failure == 'removed_after_post':
+                    assert svc.counters['accepted'] == 0
+                    receipt.unlink()
+                else:
+                    assert svc.counters['accepted'] == 1
+                    if failure == 'slow':
+                        assert cache.counters['disk_cache_lookup_timeouts'] == 2
+                        release.set()
+                result = '/jobs/' + jid + '?wait=1'
+                async with client.get(result, headers=receipt_headers) as response:
+                    assert response.status == 200 and await response.read() == original
+                async with client.get(result+'&skip_unchanged=1', headers=receipt_headers) as response:
+                    assert response.status == 204
+                if failure == 'removed_after_post':
+                    async with client.get(lookup+'?skip_unchanged=1', headers=receipt_headers) as response:
+                        assert response.status == 404
+                    # Local transient truncation must not be reported as 204 either.
+                    (svc.jobs[jid].path/'out').write_bytes(b'')
+                    async with client.get(result+'&skip_unchanged=1', headers=receipt_headers) as response:
+                        assert response.status == 404
+        finally:
+            release.set()
+            await cache.close()
 
     asyncio.run(run())
 

@@ -72,8 +72,8 @@ def test_local_and_upstream_reasons_are_preserved_privately(api, persistent, tmp
                         body.update(max_tokens=128, output_config={'effort': 'medium'})
                     else:
                         body['reasoning_effort'] = 'medium'
-                # Unknown effort is normalized; disabling Kimi thinking still fails locally.
-                bad = {**body, 'thinking': {'type': 'disabled'}}
+                # Unknown effort is normalized; an unknown thinking type fails locally.
+                bad = {**body, 'thinking': {'type': 'invalid'}}
                 headers = {'Authorization': 'Bearer private-client-key', 'X-New-Api-Request-Id': 'outer-123'}
                 denied = await client.post('/v1/' + api, json=bad, headers=headers)
                 assert denied.status == 400

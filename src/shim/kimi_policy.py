@@ -9,7 +9,7 @@ MODEL = 'kimi-k3.1-pro'
 # The vendor says 100M without a byte definition. Use decimal MB explicitly.
 MAX_BODY_BYTES = 150_000_000  # 100 MiB video + Base64 expansion and JSON overhead
 IDLE_TIMEOUT = 900.0
-EFFORTS = ('low', 'high', 'max')
+EFFORTS = ('none', 'low', 'high', 'max')
 IMAGE_DETAILS = ('auto', 'low', 'high', 'original')
 
 
@@ -45,12 +45,18 @@ def apply(body, endpoint, stream_usage):
     if endpoint == 'chat/completions':
         fixed['n'] = 1
     for key, value in fixed.items():
+        if endpoint == 'responses' and key == 'top_p' and type(body.get(key)) in (int, float) and body[key] == 0:
+            continue
         if key in body and (type(body[key]) not in (int, float) or body[key] != value):
             # Preserve deployed fixed-parameter compatibility. Omitted fields
             # stay absent, and diagnostics never contain the caller's value.
             body[key] = value
             rewrites.append(f'force_sampling:{key}={value}')
-    if 'thinking' in body:
+    thinking = body.get('thinking')
+    messages_thinking = endpoint == 'messages' and (
+        thinking == {'type':'disabled'} or isinstance(thinking, dict) and thinking.get('type') == 'enabled'
+        and type(thinking.get('budget_tokens')) is int and thinking['budget_tokens'] >= 1024)
+    if 'thinking' in body and not messages_thinking:
         raise ProtocolError('thinking', 'This model always reasons; use reasoning effort low, high or max.')
     kwargs = body.get('chat_template_kwargs')
     template_effort = None
@@ -64,7 +70,7 @@ def apply(body, endpoint, stream_usage):
         for key in ('reasoning_effort', 'thinking_effort'):
             if key not in kwargs:
                 continue
-            if kwargs[key] not in EFFORTS:
+            if kwargs[key] not in EFFORTS or kwargs[key] == 'none':
                 raise ProtocolError('chat_template_kwargs.' + key, 'Expected low, high or max.')
             if template_effort is not None and kwargs[key] != template_effort:
                 raise ProtocolError('chat_template_kwargs.' + key, 'Conflicting reasoning effort controls.')
@@ -86,7 +92,7 @@ def apply(body, endpoint, stream_usage):
         key = 'effort'
         body[name] = parent
     effort = parent.get(key, template_effort or 'max')
-    if not isinstance(effort, str) or effort not in EFFORTS:
+    if not isinstance(effort, str) or effort not in EFFORTS or (endpoint == 'messages' and effort == 'none'):
         raise ProtocolError('reasoning_effort' if endpoint == 'chat/completions' else name + '.effort',
                             'Expected low, high or max.')
     if template_effort is not None and effort != template_effort:

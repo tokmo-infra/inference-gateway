@@ -4,6 +4,7 @@ import base64
 from contextlib import asynccontextmanager
 import hashlib
 import io
+import os
 from pathlib import Path
 import threading
 import time
@@ -110,7 +111,7 @@ def test_truncated_restored_result_is_a_miss_and_post_retries(tmp_path, monkeypa
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('failure', ['slow', 'short_read', 'removed_after_post'])
+@pytest.mark.parametrize('failure', ['slow', 'short_read', 'removed_after_post', 'changed_after_post'])
 def test_native_receipt_fallback_and_post_owns_source(tmp_path, monkeypatch, failure):
     monkeypatch.setattr(image_cache, 'LOOKUP_TIMEOUT', .1)
     spool = tmp_path/'spool'
@@ -176,9 +177,55 @@ def test_native_receipt_fallback_and_post_owns_source(tmp_path, monkeypatch, fai
                 async with client.post('/jobs', data=original, headers=receipt_headers) as response:
                     assert response.status == 202
                     jid = (await response.json())['id']
+                if failure == 'changed_after_post':
+                    out = svc.jobs[jid].path/'out'
+                    assert svc.counters['accepted'] == 0
+                    receipt.unlink()
+                    before = out.stat()
+                    # A same-size rewrite with restored mtime must not be reused.
+                    with out.open('r+b') as file:
+                        file.seek(-8, os.SEEK_END)
+                        file.write(b'XXXX')
+                    os.utime(out, ns=(before.st_atime_ns, before.st_mtime_ns))
+                    started, finish = asyncio.Event(), asyncio.Event()
+
+                    async def fail_revalidation(job):
+                        started.set()
+                        await finish.wait()
+                        svc.complete(job, 502, 'media_worker_failed')
+
+                    async def post_image():
+                        async with client.post('/jobs', data=original, headers=receipt_headers) as response:
+                            assert response.status == 202
+                            return (await response.json())['id']
+
+                    monkeypatch.setattr(svc, 'convert', fail_revalidation)
+                    try:
+                        b, c = await asyncio.gather(post_image(), post_image())
+                        assert b == c and b != jid
+                        assert svc.counters['accepted'] == 1
+                        await asyncio.wait_for(started.wait(), 3)
+                        async with client.get('/jobs/'+jid, headers=receipt_headers) as response:
+                            assert response.status == 404
+                    finally:
+                        finish.set()
+                    async with client.get('/jobs/'+b+'?wait=1', headers=receipt_headers) as response:
+                        assert response.status == 502
+                    async with client.get('/jobs/'+jid, headers=receipt_headers) as response:
+                        assert response.status == 404
+                    return
                 if failure == 'removed_after_post':
                     assert svc.counters['accepted'] == 0
                     receipt.unlink()
+                    svc.jobs[jid].cache_expires = time.time_ns() - 1
+
+                    async def unavailable_codec(job):
+                        svc.complete(job, 502, 'media_worker_failed')
+
+                    monkeypatch.setattr(svc, 'convert', unavailable_codec)
+                    # B must join A's readable job. A has not fetched its result yet.
+                    async with client.post('/jobs', data=original, headers=receipt_headers) as response:
+                        assert response.status == 202 and (await response.json())['id'] == jid
                 else:
                     assert svc.counters['accepted'] == 1
                     if failure == 'slow':
@@ -190,6 +237,7 @@ def test_native_receipt_fallback_and_post_owns_source(tmp_path, monkeypatch, fai
                 async with client.get(result+'&skip_unchanged=1', headers=receipt_headers) as response:
                     assert response.status == 204
                 if failure == 'removed_after_post':
+                    assert svc.counters['accepted'] == 0
                     async with client.get(lookup+'?skip_unchanged=1', headers=receipt_headers) as response:
                         assert response.status == 404
                     # Local transient truncation must not be reported as 204 either.

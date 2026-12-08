@@ -235,7 +235,7 @@ def test_native_screenshot_reuses_validation_across_restart():
             async with session.post(PREFIX+'/v1/jobs', data=bytes(damaged),
                                     headers={**KIMI_PNG_HEADERS, 'X-Media-Key': key}) as reply:
                 assert reply.status == 400 and (await reply.json())['error'] == 'invalid_media_digest'
-            assert await post_job(session, raw, extra=KIMI_PNG_HEADERS) == jid  # legacy POST without a key
+            jid = await post_job(session, raw, extra=KIMI_PNG_HEADERS)  # legacy POST without a key
             await assert_original(session, PREFIX+'/v1/jobs/'+jid, raw)
             out, = (root/'spool'/'image').glob('job-*/out')
             assert not out.samefile(receipt) and out.stat().st_nlink == 1
@@ -293,7 +293,7 @@ def test_damaged_native_screenshot_revalidates_and_repopulates(damage):
             if damage != 'wrong_digest':
                 async with session.get(lookup+'?skip_unchanged=1', headers=KIMI_PNG_HEADERS) as reply:
                     assert reply.status == 404
-            assert await post_job(session, raw, extra=KIMI_PNG_HEADERS) == jid
+            jid = await post_job(session, raw, extra=KIMI_PNG_HEADERS)
             await assert_original(session, PREFIX+'/v1/jobs/'+jid+'?wait=1', raw)
             h = await health(session)
             assert h['disk_cache_invalidated'] == h['accepted'] == 1 and h['converted'] == 0
@@ -355,7 +355,7 @@ def test_only_small_receipt_reads_after_post(tmp_path, monkeypatch):
 
 
 def test_receipts_are_invisible_to_rollback_and_share_the_original_index():
-    repo = Path(image_cache.__file__).resolve().parents[2]
+    repo = Path(__file__).resolve().parents[1]
     old_files = ['__init__.py', 'image_cache.py', 'media_service.py', 'media_formats.py', 'codec.py',
                  'video_preprocess.py', 'kimi_video.py']
 

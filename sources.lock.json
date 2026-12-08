@@ -1,0 +1,114 @@
+{
+  "schema_version": 2,
+  "release": "k31-tencent-shim-20261208",
+  "component": "shim",
+  "repository": "https://github.com/tokmo-infra/inference-gateway.git",
+  "branch": "main",
+  "commit": "ab87d72fef2b349a1e7fa879bf30320e7ab4e1c9",
+  "tree": "fe2fd49cdab56111c2d48c794f3c48b8fb010aef",
+  "history_preserved": true,
+  "archive_only_changes": [
+    "README.md",
+    "sources.lock.json"
+  ],
+  "production": {
+    "source_branch": "ops/k31-tencent-shim-production-20261208",
+    "commit": "32acb4c8f17dfc9224a3fc4317a2641a5167f3b6",
+    "sha256": "c0e7351d52e6ad4d604a257adeee81c94922761460744dc73427822e6c389a6c",
+    "a1": "standby",
+    "a2": "new connections selected; old connections naturally draining",
+    "engine_restarted": false,
+    "prefix_match_unit": 2048
+  },
+  "isolated_tencent": {
+    "source_branch": "fix/tencent-r1-responses-usage-20261207",
+    "commit": "c11fadc83244ee7ba9572ea0746eb8dae210bf24",
+    "nodes": [
+      59,
+      89
+    ],
+    "full_engine_patches_applied": true
+  },
+  "previous_archive_metadata": {
+    "schema_version": 1,
+    "release": "shim-structure-diagnostics-20261206",
+    "component": "shim",
+    "repository": "https://github.com/tokmo-infra/inference-gateway.git",
+    "branch": "main",
+    "commit": "3fe792ea69b1478095904c07708f95fc02971a1d",
+    "tree": "fdc459bc0e336ba6a79ff115e74f8eaa09a3494c",
+    "history_preserved": true,
+    "archive_only_changes": [
+      "README.md",
+      "sources.lock.json"
+    ],
+    "production_binary_sha256": "51a7f2192c7dddbcad7829a139aa5c674d4af9f65a6a517c778c252de6d29d23",
+    "runtime_components": {
+      "rust_gateway": {
+        "source_commit": "144974a3d2c45fc43cc8fb224c75e30bdefa840a",
+        "source_tree": "84629d727606cf073977e9a99755f9af8bf8d6e0",
+        "binary_sha256": "51a7f2192c7dddbcad7829a139aa5c674d4af9f65a6a517c778c252de6d29d23",
+        "build_revision": "144974a3d2c45fc43cc8fb224c75e30bdefa840a",
+        "unified_ingress_deployed": false,
+        "source_attribution": "Bounded before/after request-shape metadata added to the existing production failure logger; A1/A2 drained and rolled. Legacy ingress, models, KV and history retained."
+      },
+      "python_media_worker": {
+        "source_commit": "72c0214c051c3ea490eecd027c20c8b186936ddc",
+        "release_path": "/opt/shim-ds41-run003/releases/all-models-72c0214/source/src",
+        "unchanged": true
+      }
+    },
+    "verification": {
+      "live_rust_tests": 29,
+      "merged_rust_tests": 33,
+      "live_http_tests": 12,
+      "merged_http_tests": 14,
+      "optional_legacy_capture_tests_skipped": 2,
+      "linux_two_node_history_fixture_passed": true,
+      "canary_shape_cases": 8,
+      "production_shape_cases": 16,
+      "canary_header_requests": 36,
+      "production_header_requests": 72,
+      "canary_cross_node_history_pairs": 1,
+      "production_cross_node_history_pairs": 2,
+      "continuity_requests": 128,
+      "all_required_checks_passed": true,
+      "evidence": "prod-config:ops/shim-failure-reasons-20261206/structure-diagnostics/verification.json"
+    },
+    "failure_reason_logs": {
+      "retention_seconds": 86400,
+      "max_bytes_per_node": 1073741824,
+      "segment_seconds": 3600,
+      "segment_bytes": 16777216,
+      "idle_cleanup_seconds": 30,
+      "request_body_recorded": false,
+      "queue_records": 256,
+      "request_structure": {
+        "enabled": true,
+        "snapshots": [
+          "received",
+          "prepared_for_upstream"
+        ],
+        "max_bytes_per_snapshot": 8192,
+        "max_visited_items": 256,
+        "max_entries": 32,
+        "max_findings": 8,
+        "request_values_recorded": false,
+        "truncation_explicit": true
+      }
+    },
+    "previous_release_verification": {
+      "live_rust_tests": 25,
+      "merged_rust_tests": 29,
+      "live_http_tests": 11,
+      "merged_http_tests": 13,
+      "canary_history_cases": 15,
+      "production_history_cases": 15,
+      "production_header_requests": 72,
+      "continuity_requests": 284,
+      "multimodel_cases": 32,
+      "all_required_checks_passed": true,
+      "evidence": "prod-config:ops/shim-failure-reasons-20261206/verification.json"
+    }
+  }
+}

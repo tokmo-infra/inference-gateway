@@ -17,7 +17,7 @@
     python -m pip install -e '.[media,test]'
     python -m pytest -q
 
-生产 IP、节点权重、版本和流量切换由 prod-config 唯一维护；运行参数候选在 model-runtime-config，跨协议黑盒验收在 inference-tests。仓库不保存凭据、客户请求或编解码二进制。GPU 调度和 KV 交接仍在引擎。当前提供内网 HTTP 服务；公网 TLS 服务另行迁移。
+本仓只维护 Shim：协议转换、模型兼容策略、会话历史和媒体 Worker。Router、Dynamo 源码分别在 `inference-engine` 的 `router/`、`dynamo/`，镜像构建输入在 `images/`；模型运行参数在 `model-runtime-config`。生产目录中的实际参数、节点、启动命令按模型归档到 `model-runtime-config/models/`，A1/A2 共用部署配置在其 `shared/shim/`。完整验收与历史回执留在本机生产目录，不向 `inference-tests` 推送；实际部署基线另经 `prod-config` PR 交 `wynn-approve` 审批。仓库不保存凭据、客户原始请求或编解码二进制。生产 HTTP/TLS 统一入口已部署；当前固定制品及限制见 docs/tencent-shim-production-20261208.md。
 
 新后端通过显式 `backend_bindings` 接入实际 HTTP 入口，示例见 [本机联调配置](configs/backend-bindings.loopback.json)。此路径只用于已由入口隔离的固定租户，Dynamo / Router 的 Responses 可显式接入持久化 Shim 历史，跨节点续轮由 ID 指定的 shard 处理；`local` 仍只用于单个固定 owner 的本机联调。配置条件、真实 HTTP 回归命令及待验收范围见 [后端对接](docs/backend-contract.md) 和 [2026-12-04 联调记录](docs/backend-integration-20261204.md)。
 
@@ -28,3 +28,5 @@ Rust 入口要求每个模型路由有明确绑定，使用 `history_store=share
 DeepSeek 内联静态图片先经过媒体 Worker，压缩后再验证模型输入限制。原件资源上限为 128 MiB、100,000,000 像素；超出返回 413。每张输出独立满足 4 MiB、最长边 8192 和 `ds_span <= 1024`，追加图片不会按整轮数量重压旧图。此原件预算是网关预处理扩展，不代表原厂上传限制。Worker 按预计解码内存共享 2 GiB 准入预算，排队 30 秒、转换 60 秒；超时或资源不足仍明确失败。
 
 部署该策略须同时更新 Rust Shim 和 Python Worker，并保持 `SHIM_REQUEST_MEMORY_MIB` 至少为默认的 4096。HTTP JSON 解析按请求字节的 8 倍预留内存；512 MiB 的备用节点配置会在 48 MiB 图片经 base64 编码后提前返回 429。总 HTTP 请求体仍受独立的 256 MiB 上限和并发内存预算约束。回归入口为 `tests/test_deepseek_large_images.py`；设置 `RUST_SHIM_BINARY` 才会执行真实 Rust HTTP 与全新 Worker 的历史重放检查。
+
+内网与 GitHub 主线保留各自历史。除本 README 和 sources.lock.json 的内网归档信息外，本次源码与 GitHub 主线 ab87d72fef2b349a1e7fa879bf30320e7ab4e1c9 完全一致。主线提交不等于线上制品；线上 A1/A2 为固定 32acb4c，59/89 专测 Shim 为 c11fadc。

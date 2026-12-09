@@ -1,0 +1,18 @@
+# DS 修复的通用协议边界（Rust Shim）
+
+通用兼容默认作用于相应的 Dynamo 协议绑定，不需要模型名单。在规则文件（SHIM_RULES_PATH）某个 backend_bindings.<模型名> 对象内加上 **"protocol_compat": false**，可让该绑定绕过下表中通用的 Chat 兼容、Responses 回显和客户端函数上限兼容；删掉该字段或改回 true 即恢复。用同目录临时文件写完后原子替换规则文件：正常约 2 秒自动加载，错误配置保留上次有效版本。正在执行的请求保留其开始时的规则。这个开关不变更鉴权、媒体安全、租户/历史隔离、模型采样策略或下游能力。
+
+| 样本 | 行为和启用条件 |
+| --- | --- |
+| 017–020 | Dynamo Chat 按请求是否使用旧函数格式决定双向转换，JSON 和 SSE 都恢复调用方格式。后续模型策略仍可拒绝指定函数；Router 和原生入口继续按自己的协议处理。诊断标签改为 `chat-legacy-functions`。 |
+| 021–030 | Dynamo Chat 统一校验 `prompt_cache_retention` 和 `verbosity`。合法值（包括 null）在普通绑定原样传递。原有已核对的 DS 绑定仍移除这些字段；不是缓存 TTL 或生成详细程度的实现。 |
+| 046–072 | `responses_echo_controls` 按绑定控制公开 JSON 和 SSE response 对象对显式 temperature、top_p、受理的 reasoning.effort 的投影。缺省或 null 不补值。在 Dynamo Responses 上默认启用；可用该字段或 protocol_compat 显式关闭。其他后端保持原行为，必须显式启用回显。回显描述调用方选项，不能证明引擎实际采样；OpenAI 的字段定义也不能作为强制回显改写值的依据。 |
+| 073–076 | `responses_encrypted_reasoning` 允许有证据的其他绑定启用 Shim 密文；要求能返回 reasoning_text、消费恢复后的 inline history，且历史由 Shim 管理或无状态。默认保留原 DS 绑定，可显式关闭。签发和恢复仍需 keyring、获准的已认证调用方、store:false 和内联历史。密文绑定调用方、模型、绑定与 item ID；不同模型名可各自启用，但不能互用密文。只有已验证的 DS 渲染器收到原来的保留思考控制。其他绑定的原生密文不因这个能力的存在而自动与 Shim 密文互通。 |
+| 077–079 | `responses_rejects_max_tool_calls` 在 Dynamo Responses 上默认启用；需要原样传递时将该字段设为 false。只有非空且全为顶层客户端 function 的列表才移除上限；有搜索输出、未展开引用、混合或托管工具等保留给后端。保持已有正 u32 校验，不把上限解释为客户端函数调用上限。 |
+| 120–125（非媒体） | `responses_search_history` 仅用于已验证能校验搜索历史、配对客户端搜索结果并处理发现函数的 Dynamo Responses 绑定，要求启用工具兼容。可传历史 web/tool search 项；这不声明或执行托管工具。computer 历史仍使用原有边界。普通绑定缺省不开启；原 DS 绑定保留兼容。 |
+
+官方依据：[OpenAI Chat 请求类型](https://github.com/openai/openai-python/blob/main/src/openai/types/chat/completion_create_params.py)、[Responses 请求类型](https://github.com/openai/openai-python/blob/main/src/openai/types/responses/response_create_params.py)、[Response 对象](https://github.com/openai/openai-python/blob/main/src/openai/types/responses/response.py)、[推理指南](https://developers.openai.com/api/docs/guides/reasoning/)、[工具搜索](https://developers.openai.com/api/docs/guides/tools-tool-search/)、[DeepSeek Chat](https://api-docs.deepseek.com/api/create-chat-completion)。这些来源约束协议形状，不能证明某个 Shim 绑定的私有渲染器或执行器支持相应行为。
+
+031 的 prefix 为 DeepSeek beta 协议。真实采样和思考档位、模型特有的缓存计量、能否按指定函数生成、密钥和历史授权均保留；62 既有 WG 历史通道仍限已审核的凭证、绑定与隔离分区。080–119 需要托管工具执行器；token 分数需要引擎提供，不能在 Shim 补造。模板和媒体的启用条件见各自文档。
+
+用 cargo test -p tokmo-gateway --test dynamo_protocol_scope --test ds41_options --test tls_messages 验证。TLS 用例在同一进程上原子替换规则并验证重新启用，同时核对模型 ACL 不变。

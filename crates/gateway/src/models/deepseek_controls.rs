@@ -18,6 +18,7 @@ const CONTROLS: &[&str] = &[
     "reasoning_effort",
     "thinking_token_budget",
 ];
+
 fn object(body: &Map<String, Value>, key: &str) -> Result<Map<String, Value>, ApiError> {
     match body.get(key) {
         None | Some(Value::Null) => Ok(Map::new()),

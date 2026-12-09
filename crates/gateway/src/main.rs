@@ -498,6 +498,14 @@ async fn run(
     let max_inflight = number("SHIM_MAX_INFLIGHT", 12000, 0, 1000000)?;
     let memory = number("SHIM_REQUEST_MEMORY_MIB", 4096, 64, 1048576)? * 1024 * 1024;
     let stream_memory = number("SHIM_STREAM_MEMORY_MIB", 4096, 64, 1048576)? * 1024 * 1024;
+    let bandwidth = std::env::var("SHIM_MEDIA_LINK_BPS")
+        .ok()
+        .map(|s| s.parse::<u64>())
+        .transpose()?
+        .map(|rate| {
+            assert!(rate >= 8000, "invalid SHIM_MEDIA_LINK_BPS");
+            transport::bandwidth::Bandwidth::new(rate)
+        });
     let ledger_dir = PathBuf::from(env("SHIM_LEDGER_DIR", "/var/log/tokmo-shim-rust"));
     let ledger = if unified {
         Some(Arc::new(transport::ledger::Ledger::start(
@@ -505,6 +513,11 @@ async fn run(
         )?))
     } else {
         None
+    };
+    let remote_images = match env("SHIM_MEDIA_REMOTE_IMAGES", "0").as_str() {
+        "0" => false,
+        "1" => true,
+        _ => return Err("SHIM_MEDIA_REMOTE_IMAGES must be 0 or 1".into()),
     };
     let mut app = App {
         moonshot_messages_path: env("SHIM_MOONSHOT_MESSAGES_PATH", "0") == "1",
@@ -515,12 +528,16 @@ async fn run(
         failure_log: None,
         failure_log_unavailable: false,
         rules: arc_swap::ArcSwap::from_pointee(rules),
+        reasoning_keys: tokmo_gateway::protocol::reasoning_tokens::Keys::from_env()?,
+        prompt_edge_identity: tokmo_gateway::protocol::prompt_registry::EdgeIdentity::from_env()?,
         client: client(10)?,
         media: media::Adapter::new(
             env("SHIM_MEDIA_ENABLE", "0") == "1",
             env("SHIM_MEDIA_ENABLE_VIDEO", "0") == "1",
             &env("SHIM_MEDIA_SOCKET", "/run/shim-media/jobs.sock"),
-        )?,
+            remote_images,
+        )?
+        .with_bandwidth(bandwidth.clone()),
         history: cluster,
         history_models: env("SHIM_HISTORY_MODELS", "*")
             .split(',')
@@ -537,14 +554,7 @@ async fn run(
         metrics: Arc::new(Metrics::default()),
         workers,
         rules_path: path,
-        bandwidth: std::env::var("SHIM_MEDIA_LINK_BPS")
-            .ok()
-            .map(|s| s.parse::<u64>())
-            .transpose()?
-            .map(|rate| {
-                assert!(rate >= 8000, "invalid SHIM_MEDIA_LINK_BPS");
-                transport::bandwidth::Bandwidth::new(rate)
-            }),
+        bandwidth,
     };
     let mut background = tokio::task::JoinSet::new();
     let host = env("SHIM_HOST", "0.0.0.0");

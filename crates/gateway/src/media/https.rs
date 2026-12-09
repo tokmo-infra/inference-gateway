@@ -1,0 +1,324 @@
+//! Bounded, public HTTPS image retrieval.
+use super::{Result, alias, error};
+use crate::transport::bandwidth::Bandwidth;
+use http::{HeaderName, StatusCode, header};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use std::{
+    net::{IpAddr, SocketAddr, ToSocketAddrs},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::sync::Semaphore;
+use url::{Host, Url};
+
+pub(super) const MAX_BYTES: usize = 16 * 1024 * 1024;
+const MAX_REDIRECTS: usize = 2;
+const DEADLINE: Duration = Duration::from_secs(8);
+const PARALLEL_DOWNLOADS: usize = 8;
+pub(super) const MAX_IMAGES: usize = 8;
+// Only one download is processed at a time per request. Cover the raw
+// buffer's growth and the base64 input (also used for the worker upload).
+pub(super) const REQUEST_SCRATCH: usize = 2 * MAX_BYTES + 4 * MAX_BYTES.div_ceil(3);
+
+fn blocked(path: &str) -> crate::error::ApiError {
+    error("media_url_not_supported", 400, path)
+}
+
+pub(super) fn target(raw: &str, from: Option<&Url>, path: &str) -> Result<Url> {
+    let authority = raw.strip_prefix("//").or_else(|| {
+        raw.get(..8)
+            .filter(|prefix| prefix.eq_ignore_ascii_case("https://"))
+            .map(|_| &raw[8..])
+    });
+    if raw.len() > 8192
+        || raw
+            .bytes()
+            .any(|b| b.is_ascii_control() || matches!(b, b' ' | 0x5c))
+        || (from.is_none() && authority.is_none())
+        || authority.is_some_and(|a| {
+            let a = a.split(['/', '?', '#']).next().unwrap();
+            a.is_empty() || a.contains('@')
+        })
+    {
+        return Err(blocked(path));
+    }
+    let url = from
+        .map_or_else(|| Url::parse(raw), |base| base.join(raw))
+        .map_err(|_| blocked(path))?;
+    let Some(Host::Domain(host)) = url.host() else {
+        return Err(blocked(path)); // IP literals can bypass the connector's DNS hook.
+    };
+    if url.scheme() != "https"
+        || url.port_or_known_default() != Some(443)
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || url.as_str().len() > 8192
+        || host.len() > 253
+        || !host.contains('.')
+        || host.split('.').any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        || [".localhost", ".local", ".internal", ".home.arpa", ".onion"]
+            .iter()
+            .any(|suffix| host.ends_with(suffix))
+    {
+        return Err(blocked(path));
+    }
+    Ok(url)
+}
+
+fn public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => !matches!(
+            ip.octets(),
+            [0 | 10 | 127 | 224..=255, ..]
+                | [100, 64..=127, ..]
+                | [169, 254, ..]
+                | [172, 16..=31, ..]
+                | [192, 0, 0 | 2, _]
+                | [192, 88, 99, _]
+                | [192, 168, ..]
+                | [198, 18 | 19, ..]
+                | [198, 51, 100, _]
+                | [203, 0, 113, _]
+        ),
+        IpAddr::V6(ip) => {
+            let [a, b, ..] = ip.segments();
+            // Only global unicast. Exclude special assignments, documentation,
+            // and 6to4; mapped IPv4, NAT64 well-known prefixes, ULA and link-local
+            // are already outside this range.
+            (0x2000..0x4000).contains(&a)
+                && !matches!(
+                    (a, b),
+                    (0x2001, 0..=0x01ff | 0x0db8) | (0x2002, _) | (0x3fff, 0..=0x0fff)
+                )
+        }
+    }
+}
+
+fn validate_addresses(addresses: &[SocketAddr], path: &str) -> Result<()> {
+    if addresses.is_empty() {
+        return Err(error("media_url_fetch_failed", 502, path));
+    }
+    if addresses.iter().any(|addr| !public_ip(addr.ip())) {
+        return Err(blocked(path));
+    }
+    Ok(())
+}
+
+struct PinnedDns(String, Vec<SocketAddr>);
+
+impl Resolve for PinnedDns {
+    fn resolve(&self, name: Name) -> Resolving {
+        let result = if name.as_str() == self.0 {
+            Ok(Box::new(self.1.clone().into_iter()) as Addrs)
+        } else {
+            Err(std::io::Error::other("unexpected DNS name").into())
+        };
+        Box::pin(std::future::ready(result))
+    }
+}
+
+pub(super) struct Fetcher {
+    downloads: Semaphore,
+    dns: Arc<Semaphore>,
+    pub(super) bandwidth: Option<Arc<Bandwidth>>,
+    #[cfg(test)]
+    fixture: Option<tests::Origin>,
+}
+
+impl Fetcher {
+    pub(super) fn new() -> Self {
+        Self {
+            downloads: Semaphore::new(PARALLEL_DOWNLOADS),
+            dns: Arc::new(Semaphore::new(PARALLEL_DOWNLOADS)),
+            bandwidth: None,
+            #[cfg(test)]
+            fixture: None,
+        }
+    }
+
+    async fn resolve(&self, host: &str, path: &str) -> Result<Vec<SocketAddr>> {
+        let permit = self
+            .dns
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| error("media_url_busy", 503, path))?;
+        // The absolute DNS name avoids search-domain expansion. getaddrinfo
+        // itself cannot be cancelled; keep its slot until it has really exited.
+        let host = format!("{host}.");
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            (host.as_str(), 443).to_socket_addrs().map(|a| a.collect())
+        })
+        .await
+        .ok()
+        .and_then(std::result::Result::ok)
+        .ok_or_else(|| error("media_url_fetch_failed", 502, path))
+    }
+
+    pub(super) async fn fetch(&self, url: Url, path: &str) -> Result<(String, Vec<u8>)> {
+        let _permit = self
+            .downloads
+            .try_acquire()
+            .map_err(|_| error("media_url_busy", 503, path))?;
+        #[cfg(test)]
+        let (deadline, max_bytes) = self
+            .fixture
+            .as_ref()
+            .map_or((DEADLINE, MAX_BYTES), |f| (f.deadline, f.max_bytes));
+        #[cfg(not(test))]
+        let (deadline, max_bytes) = (DEADLINE, MAX_BYTES);
+        tokio::time::timeout(deadline, self.download(url, path, max_bytes))
+            .await
+            .map_err(|_| error("media_url_timeout", 504, path))?
+    }
+
+    async fn download(
+        &self,
+        mut url: Url,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<(String, Vec<u8>)> {
+        for hop in 0..=MAX_REDIRECTS {
+            let host = url.host_str().unwrap(); // target() validated this hop.
+            let client = reqwest::Client::builder()
+                .use_rustls_tls()
+                .https_only(true)
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .referer(false)
+                .no_gzip()
+                .no_brotli()
+                .no_deflate()
+                .no_zstd()
+                .connect_timeout(Duration::from_secs(3))
+                .pool_max_idle_per_host(0);
+            // Only the checked addresses are given to the connector, while the
+            // original hostname is still used for SNI, TLS verification and Host.
+            #[cfg(test)]
+            let client = if let Some(fixture) = &self.fixture {
+                fixture.connect(client, host, path)?
+            } else {
+                self.pin(client, host, path).await?
+            };
+            #[cfg(not(test))]
+            let client = self.pin(client, host, path).await?;
+            let failed = || error("media_url_fetch_failed", 502, path);
+            let transport = |e: reqwest::Error| {
+                if e.is_timeout() {
+                    error("media_url_timeout", 504, path)
+                } else {
+                    failed()
+                }
+            };
+            let mut response = client
+                .build()
+                .map_err(|_| failed())?
+                .get(url.clone())
+                .header(header::ACCEPT_ENCODING, "identity")
+                .send()
+                .await
+                .map_err(transport)?;
+
+            let status = response.status();
+            if matches!(
+                status,
+                StatusCode::MOVED_PERMANENTLY
+                    | StatusCode::FOUND
+                    | StatusCode::SEE_OTHER
+                    | StatusCode::TEMPORARY_REDIRECT
+                    | StatusCode::PERMANENT_REDIRECT
+            ) {
+                if hop == MAX_REDIRECTS {
+                    return Err(error("media_url_redirect_limit", 400, path));
+                }
+                let location =
+                    one_header(response.headers(), header::LOCATION).ok_or_else(failed)?;
+                url = target(location, Some(&url), path)?;
+                continue;
+            }
+            if status != StatusCode::OK {
+                return Err(failed());
+            }
+            if response.headers().contains_key(header::CONTENT_ENCODING)
+                && !one_header(response.headers(), header::CONTENT_ENCODING)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("identity"))
+            {
+                return Err(error("unsupported_media_encoding", 415, path));
+            }
+            let mime = one_header(response.headers(), header::CONTENT_TYPE)
+                .map(|s| alias(s.split(';').next().unwrap().trim()))
+                .filter(|mime| {
+                    matches!(
+                        mime.as_str(),
+                        "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+                    )
+                })
+                .ok_or_else(|| error("unsupported_media_type", 415, path))?;
+            let too_large = || error("media_too_large", 413, path);
+            if response
+                .content_length()
+                .is_some_and(|len| len > max_bytes as u64)
+            {
+                return Err(too_large());
+            }
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(transport)? {
+                // Apply backpressure before retaining this chunk or polling the next.
+                // Charge even a chunk that pushes the response over the size cap.
+                if let Some(bandwidth) = &self.bandwidth {
+                    bandwidth.take(chunk.len()).await;
+                }
+                if chunk.len() > max_bytes - bytes.len() {
+                    return Err(too_large());
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            if !image_signature(&mime, &bytes) {
+                return Err(error("invalid_media", 400, path));
+            }
+            return Ok((mime, bytes));
+        }
+        unreachable!("redirect loop returns at its limit")
+    }
+
+    async fn pin(
+        &self,
+        client: reqwest::ClientBuilder,
+        host: &str,
+        path: &str,
+    ) -> Result<reqwest::ClientBuilder> {
+        let addresses = self.resolve(host, path).await?;
+        validate_addresses(&addresses, path)?;
+        Ok(client.dns_resolver(Arc::new(PinnedDns(host.to_owned(), addresses))))
+    }
+}
+
+fn image_signature(mime: &str, bytes: &[u8]) -> bool {
+    match mime {
+        "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "image/jpeg" => bytes.starts_with(b"\xff\xd8\xff"),
+        "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+        "image/webp" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"),
+        _ => false,
+    }
+}
+
+fn one_header(headers: &http::HeaderMap, name: HeaderName) -> Option<&str> {
+    let values = headers.get_all(name);
+    let mut values = values.iter();
+    let first = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(first)
+}
+
+#[cfg(test)]
+mod tests;

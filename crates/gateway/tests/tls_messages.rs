@@ -22,6 +22,12 @@ use tokio::sync::{mpsc, oneshot};
 const MESSAGES: &str = "/v1/messages";
 const COUNT: &str = "/v1/messages/count_tokens";
 const MODEL: &str = "glm-5.3-flash";
+const DS: &str = "deepseek-v4.1-flash-1017";
+const DS_ALIAS: &str = "deepseek-4.1-flash";
+const DS_LEGACY: &str = "fixture-deepseek-legacy";
+const CHAT: &str = "/v1/chat/completions";
+const BETA: &str = "/beta/chat/completions";
+const RESPONSES: &str = "/v1/responses";
 type Calls = Arc<Mutex<Vec<(Uri, HeaderMap, Value)>>>;
 
 fn reply(path: &str) -> Value {
@@ -97,7 +103,7 @@ async fn start(
     client: &Client,
     max_inflight: Option<usize>,
 ) -> (Gateway, String, String, String) {
-    start_with_moonshot(root, url, client, max_inflight, false).await
+    start_fixture(root, url, client, max_inflight, false, false).await
 }
 
 async fn start_with_moonshot(
@@ -107,11 +113,21 @@ async fn start_with_moonshot(
     max_inflight: Option<usize>,
     moonshot: bool,
 ) -> (Gateway, String, String, String) {
-    let rules = json!({"model_routes":{MODEL:url}, "backend_bindings":{MODEL:{"target":"legacy",
+    start_fixture(root, url, client, max_inflight, false, moonshot).await
+}
+
+async fn start_fixture(
+    root: &Path,
+    url: &str,
+    client: &Client,
+    max_inflight: Option<usize>,
+    ds41: bool,
+    moonshot: bool,
+) -> (Gateway, String, String, String) {
+    let mut rules = json!({"model_routes":{MODEL:url}, "backend_bindings":{MODEL:{"target":"legacy",
         "namespace":"fixture", "profile":"official-first-v1", "version":"1",
         "endpoints":["messages","messages/count_tokens"], "upstream_api_key_env":"FIXTURE_UPSTREAM_KEY"}}});
-    fs::write(root.join("rules.json"), rules.to_string()).unwrap();
-    let acl = json!({"callers":{
+    let mut acl = json!({"callers":{
         "old":caller("old", json!({})), "empty":caller("empty", json!({"paths":[]})),
         "chat":caller("chat", json!({"paths":["/v1/chat/completions"]})),
         "message":caller("message", json!({"paths":[MESSAGES], "models":[MODEL]})),
@@ -120,6 +136,33 @@ async fn start_with_moonshot(
         "source":caller("source", json!({"src_cidrs":["192.0.2.1/32"], "paths":[MESSAGES,COUNT]})),
         "no-model":caller("no-model", json!({"paths":[MESSAGES,COUNT], "models":[]}))
     }});
+    if ds41 {
+        rules["model_routes"][DS] = json!(url);
+        rules["model_routes"][DS_LEGACY] = json!(url);
+        rules["model_alias"] = json!({DS_ALIAS:DS});
+        rules["backend_bindings"][DS] = json!({"target":"dynamo-contract", "namespace":"ds41",
+            "profile":"performance-default-v1", "version":"20261205-t01",
+            "endpoints":["chat/completions","responses"], "measured_usage":true,
+            "responses_history":"shim", "upstream_api_key_env":"FIXTURE_UPSTREAM_KEY"});
+        rules["backend_bindings"][DS_LEGACY] = json!({"target":"legacy", "namespace":"ds41-old",
+            "model_family":"deepseek", "profile":"fixture", "version":"1",
+            "endpoints":["chat/completions"], "upstream_api_key_env":"FIXTURE_UPSTREAM_KEY"});
+        acl["callers"]["lan"] = json!({"listeners":["plain"], "src_cidrs":["127.0.0.1/32"],
+            "plain_source_compat":true, "paths":[CHAT], "models":[DS]});
+        acl["callers"]["responses"] =
+            caller("responses", json!({"paths":[RESPONSES],"models":[DS]}));
+        acl["callers"]["chat-no-model"] =
+            caller("chat-no-model", json!({"paths":[CHAT],"models":[]}));
+        // The direct LAN grant must not overlap another Plain caller.
+        for (name, policy) in acl["callers"].as_object_mut().unwrap() {
+            match name.as_str() {
+                "lan" => (),
+                "plain" => policy["src_cidrs"] = json!(["192.0.2.1/32"]),
+                _ => policy["listeners"] = json!(["tls"]),
+            }
+        }
+    }
+    fs::write(root.join("rules.json"), rules.to_string()).unwrap();
     fs::write(root.join("callers.json"), acl.to_string()).unwrap();
     fs::write(root.join("binding.key"), [7; 32]).unwrap();
     fs::create_dir(root.join("ledger")).unwrap();
@@ -269,6 +312,10 @@ async fn legacy_tls_auth_then_path_then_method() {
             "method_not_allowed",
             Some("POST"),
         ),
+        ("GET", BETA, "", 403, "missing_caller_key", None),
+        ("HEAD", BETA, "invalid", 403, "invalid_caller_key", None),
+        ("OPTIONS", BETA, "empty", 404, "path_not_allowed", None),
+        ("GET", BETA, "chat", 405, "method_not_allowed", Some("POST")),
         (
             "OPTIONS",
             "/v1/responses",
@@ -340,6 +387,316 @@ async fn legacy_tls_auth_then_path_then_method() {
             .status(),
         200
     );
+}
+
+async fn ds41_upstream(
+    State(calls): State<Calls>,
+    uri: Uri,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> impl axum::response::IntoResponse {
+    use axum::response::IntoResponse;
+    use tokmo_gateway::protocol::stream::encode_event;
+
+    let path = uri.path().to_owned();
+    calls.lock().unwrap().push((uri, headers, body.clone()));
+    let function = json!({"name":"lookup", "arguments":"{\"city\":\"Shenzhen\"}"});
+    let sse = |events: Vec<(&str, Value)>| {
+        let bytes: Vec<u8> = events
+            .iter()
+            .flat_map(|(kind, value)| encode_event(kind, value))
+            .collect();
+        ([("content-type", "text/event-stream")], bytes).into_response()
+    };
+    if path == RESPONSES {
+        let output = if body["tool_choice"] == "required" {
+            json!([{"type":"function_call","name":function["name"],"arguments":function["arguments"],"call_id":"call_fixture"}])
+        } else {
+            json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":"OK"}]}])
+        };
+        let final_response = json!({"id":"resp_fixture","object":"response","status":"completed",
+            "store":false,"previous_response_id":null,"temperature":body["temperature"],"top_p":body["top_p"],
+            "reasoning":{"effort":body["reasoning"]["effort"],"summary":"auto"},"output":output,
+            "usage":{"input_tokens":4,"input_tokens_details":{"cached_tokens":0},"output_tokens":2,"total_tokens":6}});
+        if body["stream"] == true {
+            let mut early = final_response.clone();
+            early["status"] = json!("in_progress");
+            early["usage"] = Value::Null;
+            early["reasoning"] = Value::Null;
+            return sse(vec![
+                (
+                    "response.created",
+                    json!({"type":"response.created","response":early}),
+                ),
+                (
+                    "response.completed",
+                    json!({"type":"response.completed","response":final_response}),
+                ),
+            ]);
+        }
+        return Json(final_response).into_response();
+    }
+    if path != CHAT || body["messages"][0]["content"] == "html fixture" {
+        return ([("content-type", "text/html")], "<html>console</html>").into_response();
+    }
+    let usage = json!({"prompt_tokens":4,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens":2,"total_tokens":6});
+    if body["stream"] == true {
+        return sse(vec![
+            (
+                "",
+                json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_fixture","type":"function","function":{"name":"lookup","arguments":"{\"city\":"}}]}}]}),
+            ),
+            (
+                "",
+                json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"Shenzhen\"}"}}]},"finish_reason":"tool_calls"}]}),
+            ),
+            ("", json!({"choices":[],"usage":usage})),
+            ("", json!("[DONE]")),
+        ]);
+    }
+    Json(json!({"id":"chat_fixture","choices":[{"index":0,"finish_reason":"tool_calls",
+        "message":{"role":"assistant","tool_calls":[{"id":"call_fixture","type":"function","function":function}]}}],
+        "usage":usage})).into_response()
+}
+
+#[tokio::test]
+async fn protocol_compat_hot_reloads_on_the_same_tls_listener() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = tls_client(dir.path());
+    let calls = Calls::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let mock = Router::new()
+        .fallback(axum::routing::post(ds41_upstream))
+        .with_state(calls.clone());
+    let backend = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let (mut gateway, _, https, _) =
+        start_fixture(dir.path(), &origin, &client, None, true, false).await;
+    let request = json!({"model":DS_ALIAS,"messages":[{"role":"user","content":"fixture"}],
+        "functions":[{"name":"lookup"}],"function_call":{"name":"lookup"}});
+    let accepted = send(&client, &https, CHAT, "chat", &request).await;
+    assert_eq!(accepted.status(), 200);
+    assert_eq!(accepted.json::<Value>().await.unwrap()["choices"][0]["finish_reason"], "function_call");
+    assert!(calls.lock().unwrap().last().unwrap().2.get("functions").is_none());
+
+    let path = dir.path().join("rules.json");
+    let temp = dir.path().join("rules.next");
+    let mut rules: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for enabled in [false, true] {
+        rules["backend_bindings"][DS]["protocol_compat"] = json!(enabled);
+        fs::write(&temp, serde_json::to_vec(&rules).unwrap()).unwrap();
+        fs::rename(&temp, &path).unwrap();
+        tokio::time::timeout(Duration::from_secs(9), async {
+            loop {
+                let reply = send(&client, &https, CHAT, "chat", &request).await;
+                assert_eq!(reply.status(), 200);
+                let reply = reply.json::<Value>().await.unwrap();
+                if reply["choices"][0]["finish_reason"] == if enabled { "function_call" } else { "tool_calls" } {
+                    assert_eq!(calls.lock().unwrap().last().unwrap().2.get("functions").is_none(), enabled);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }).await.expect("rules did not reload");
+        assert!(gateway.0.try_wait().unwrap().is_none());
+        assert_eq!(send(&client, &https, CHAT, "chat-no-model", &request).await.status(), 404);
+    }
+    backend.abort();
+}
+
+#[tokio::test]
+async fn deepseek_compatibility_uses_the_62_tls_and_lan_contracts() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = tls_client(dir.path());
+    let calls = Calls::default();
+    let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", backend.local_addr().unwrap());
+    let mock = Router::new()
+        .fallback(axum::routing::post(ds41_upstream))
+        .with_state(calls.clone());
+    let backend = tokio::spawn(async move { axum::serve(backend, mock).await.unwrap() });
+    let (_gateway, http, https, _) = start_fixture(dir.path(), &url, &client, None, true, false).await;
+    let mut prefix = json!({"model":DS_ALIAS,"messages":[{"role":"user","content":"Hello"},
+        {"role":"assistant","content":"prefix","prefix":true}]});
+    for (key, status, code) in [
+        ("", 403, "missing_caller_key"),
+        ("invalid", 403, "invalid_caller_key"),
+        ("source", 403, "source_not_allowed"),
+        ("plain", 403, "listener_not_allowed"),
+        ("responses", 404, "path_not_allowed"),
+        ("chat-no-model", 404, "model_not_found"),
+    ] {
+        let res = send(&client, &https, BETA, key, &prefix).await;
+        assert_eq!(res.status(), status, "{key}");
+        assert!(!res.headers().contains_key("allow"));
+        assert_eq!(res.json::<Value>().await.unwrap()["error"]["code"], code);
+    }
+    prefix["model"] = json!(DS_LEGACY);
+    assert_eq!(
+        send(&client, &https, BETA, "chat", &prefix).await.status(),
+        404
+    );
+    prefix["model"] = json!(DS_ALIAS);
+    prefix["messages"][0]["prefix"] = json!(true);
+    let bad = send(&client, &https, BETA, "chat", &prefix).await;
+    assert_eq!(bad.status(), 400);
+    assert_eq!(
+        bad.json::<Value>().await.unwrap()["error"]["param"],
+        "messages[0].prefix"
+    );
+    prefix["messages"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("prefix");
+    let query = client
+        .post(format!("{http}{BETA}?cache_salt=blocked"))
+        .json(&prefix)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(query.status(), 400);
+    assert_eq!(
+        query.json::<Value>().await.unwrap()["error"]["param"],
+        "query"
+    );
+    assert!(calls.lock().unwrap().is_empty());
+
+    for (base, key, target) in [
+        (&https, "chat", CHAT.to_owned()),
+        (&http, "", format!("{CHAT}?discard=fixture")),
+    ] {
+        let res = send(&client, base, BETA, key, &prefix).await;
+        assert_eq!(res.status(), 200);
+        let reply = res.json::<Value>().await.unwrap();
+        assert_eq!(reply["id"], "chat_fixture");
+        assert_eq!(reply["choices"][0]["finish_reason"], "tool_calls");
+        let (uri, headers, body) = calls.lock().unwrap().last().unwrap().clone();
+        assert_eq!(uri.to_string(), target);
+        assert_eq!(headers["authorization"], "Bearer only-for-upstream");
+        assert!(!headers.contains_key("x-api-key"));
+        assert_eq!(body["model"], DS);
+        assert_eq!(body["continue_final_message"], true);
+        assert_eq!(body["add_generation_prompt"], false);
+        assert!(body["messages"][1].get("prefix").is_none());
+        assert_eq!(body["messages"][1]["content"], "prefix");
+    }
+    let mut html = prefix.clone();
+    html["messages"][0]["content"] = json!("html fixture");
+    assert_eq!(
+        send(&client, &https, BETA, "chat", &html).await.status(),
+        502
+    );
+
+    let mut legacy = json!({"model":DS,"functions":[{"name":"lookup","parameters":{"type":"object"}}],
+        "function_call":{"name":"lookup"},"messages":[{"role":"user","content":"Hello"},
+            {"role":"assistant","function_call":{"name":"lookup","arguments":"{}"}},
+            {"role":"function","name":"lookup","content":"previous result"}]});
+    for streamed in [false, true] {
+        legacy["stream"] = json!(streamed);
+        let res = send(&client, &https, CHAT, "chat", &legacy).await;
+        assert_eq!(res.status(), 200);
+        if streamed {
+            let sse = res.text().await.unwrap();
+            assert!(!sse.contains("\"tool_calls\""), "{sse}");
+            assert!(sse.ends_with("data: [DONE]\n\n"), "{sse}");
+            let frames = sse_values(&sse);
+            let fragments = frames
+                .iter()
+                .filter_map(|v| v["choices"][0]["delta"]["function_call"]["arguments"].as_str())
+                .collect::<String>();
+            assert_eq!(
+                serde_json::from_str::<Value>(&fragments).unwrap(),
+                json!({"city":"Shenzhen"})
+            );
+            assert_eq!(
+                frames.last().unwrap()["choices"][0]["finish_reason"],
+                "function_call"
+            );
+            assert_eq!(frames.last().unwrap()["usage"]["total_tokens"], 6);
+        } else {
+            let body = res.json::<Value>().await.unwrap();
+            assert_eq!(
+                body["choices"][0]["message"]["function_call"]["name"],
+                "lookup"
+            );
+            assert!(body["choices"][0]["message"].get("tool_calls").is_none());
+            assert_eq!(body["choices"][0]["finish_reason"], "function_call");
+        }
+        let wire = calls.lock().unwrap().last().unwrap().2.clone();
+        assert!(wire.get("functions").is_none() && wire.get("function_call").is_none());
+        assert_eq!(wire["tool_choice"]["function"]["name"], "lookup");
+        assert_eq!(wire["tools"][0]["function"], legacy["functions"][0]);
+        assert_eq!(wire["parallel_tool_calls"], false);
+        assert_eq!(wire["messages"][2]["role"], "tool");
+        assert_eq!(
+            wire["messages"][2]["tool_call_id"],
+            wire["messages"][1]["tool_calls"][0]["id"]
+        );
+    }
+    legacy["model"] = json!(DS_LEGACY);
+    legacy["stream"] = json!(false);
+    let res = send(&client, &https, CHAT, "chat", &legacy).await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(
+        res.json::<Value>().await.unwrap()["choices"][0]["finish_reason"],
+        "tool_calls"
+    );
+    let (uri, _, wire) = calls.lock().unwrap().last().unwrap().clone();
+    assert_eq!(uri.to_string(), CHAT);
+    assert_eq!(wire["functions"], legacy["functions"]);
+    assert_eq!(wire["function_call"], legacy["function_call"]);
+
+    let tools = json!([{"type":"function","name":"lookup","parameters":{"type":"object"}}]);
+    for (limit, choice, streamed) in [
+        (1, "none", false),
+        (4, "none", true),
+        (1, "required", false),
+    ] {
+        let request = json!({"model":DS,"input":"fixture","store":false,"stream":streamed,
+            "temperature":0.7,"top_p":0.9,"reasoning":{"effort":"medium"},
+            "max_tool_calls":limit,"tool_choice":choice,"tools":tools});
+        let res = send(&client, &https, RESPONSES, "responses", &request).await;
+        let status = res.status();
+        let text = res.text().await.unwrap();
+        assert_eq!(status, 200, "{text}");
+        let projected = if streamed {
+            let events = sse_values(&text);
+            assert_eq!(events.len(), 2, "{text}");
+            assert_eq!(events[0]["type"], "response.created");
+            assert_eq!(events[0]["response"]["reasoning"]["effort"], "medium");
+            assert_eq!(events[1]["type"], "response.completed");
+            events[1]["response"].clone()
+        } else {
+            serde_json::from_str(&text).unwrap()
+        };
+        assert_eq!(projected["temperature"], 0.7);
+        assert_eq!(projected["top_p"], 0.9);
+        assert_eq!(
+            projected["reasoning"],
+            json!({"effort":"medium","summary":"auto"})
+        );
+        assert_eq!(projected["usage"]["total_tokens"], 6);
+        if choice == "required" {
+            assert_eq!(projected["output"][0]["type"], "function_call");
+            assert_eq!(projected["output"][0]["name"], "lookup");
+        }
+        let wire = calls.lock().unwrap().last().unwrap().2.clone();
+        assert_eq!(wire["temperature"], 1.0);
+        assert_eq!(wire["top_p"], 0.95);
+        assert_eq!(wire["reasoning"]["effort"], "high");
+        assert!(wire.get("max_tool_calls").is_none());
+        assert_eq!(wire["tool_choice"], choice);
+        assert_eq!(wire["tools"], tools);
+    }
+    backend.abort();
+}
+
+fn sse_values(sse: &str) -> Vec<Value> {
+    sse.lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|line| *line != "[DONE]")
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
 }
 
 #[tokio::test]

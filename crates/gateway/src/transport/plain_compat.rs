@@ -185,6 +185,9 @@ pub(super) fn reject_backend_references(input: &Value) -> Result<(), ApiError> {
     fn reference(item: &Value) -> bool {
         item["type"] == "item_reference"
             || (!item["id"].is_null()
+                && !(item["type"] == "tool_search_output" && item["tools"].is_array())
+                && !(item["type"] == "computer_call"
+                    && item["actions"].as_array().is_some_and(|xs| !xs.is_empty()))
                 && ![
                     "content",
                     "arguments",

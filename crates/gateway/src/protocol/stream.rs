@@ -249,6 +249,9 @@ pub struct Projector {
     pub kimi_summary: bool,
     pub max_bytes: usize,
     pub response_metadata: Map<String, Value>,
+    pub response_echo: Option<crate::protocol::responses::ResponseEcho>,
+    pub reasoning_session: Option<super::reasoning_tokens::Session>,
+    pub legacy_chat: Option<super::legacy_chat::LegacyChatStream>,
     pub completed_response: Option<Value>,
     pub terminal: bool,
     pub failed: bool,
@@ -280,6 +283,9 @@ impl Projector {
             cache_writes: None,
             max_bytes: 64 * 1024 * 1024,
             response_metadata: Map::new(),
+            response_echo: None,
+            reasoning_session: None,
+            legacy_chat: None,
             completed_response: None,
             terminal: false,
             failed: false,
@@ -302,6 +308,14 @@ impl Projector {
         self.pending.len()
             + self.held_bytes
             + self.message_blocks.buffered()
+            + self
+                .reasoning_session
+                .as_ref()
+                .map_or(0, super::reasoning_tokens::Session::buffered)
+            + self
+                .legacy_chat
+                .as_ref()
+                .map_or(0, super::legacy_chat::LegacyChatStream::buffered)
             + self
                 .completed_response
                 .as_ref()
@@ -371,7 +385,7 @@ impl Projector {
         let has_data = !data.is_empty();
         let mut result = if has_data {
             let text = data.join("\n");
-            let mut value = if text == "[DONE]" {
+            let mut value: Value = if text == "[DONE]" {
                 json!(text)
             } else {
                 serde_json::from_str(&text).map_err(|_| ProtocolFailure("invalid event JSON"))?
@@ -402,6 +416,16 @@ impl Projector {
                 self.has_content = true;
             }
             self.accounting.observe(&value, self.api);
+            if let Some(legacy) = &mut self.legacy_chat {
+                legacy
+                    .project_chunk(&mut value)
+                    .map_err(|_| ProtocolFailure("unrepresentable legacy Chat function call"))?;
+            }
+            if let Some(session) = &mut self.reasoning_session {
+                session
+                    .event(&mut value)
+                    .map_err(|_| ProtocolFailure("invalid encrypted reasoning projection"))?;
+            }
             if self.api == Api::Messages {
                 let frames =
                     self.message_blocks
@@ -455,6 +479,29 @@ impl Projector {
         Ok(result)
     }
 
+    fn project_response_fields(&self, value: &mut Value) {
+        if let Some(response) = value.get_mut("response").filter(|v| v.is_object()) {
+            for (key, metadata) in &self.response_metadata {
+                response[key] = metadata.clone();
+            }
+            if let Some(echo) = &self.response_echo {
+                echo.project(response);
+            }
+            fix_created(response);
+        }
+    }
+
+    fn fail_event(&mut self, event: &str, mut value: Value) -> Vec<u8> {
+        self.failure_reason = Some(super::failure_reason::upstream(&value, self.api));
+        if self.api == Api::Responses {
+            self.project_response_fields(&mut value);
+        }
+        sanitize_event(&mut value);
+        self.failed = true;
+        self.terminal = true;
+        encode_event(event, &value)
+    }
+
     fn event(&mut self, event: &str, mut value: Value) -> Result<Vec<u8>> {
         if self.terminal {
             if value == "[DONE]" && (self.api != Api::Chat || self.failed) {
@@ -499,11 +546,7 @@ impl Projector {
                 Some("error" | "response.failed")
             )
         {
-            self.failure_reason = Some(super::failure_reason::upstream(&value, self.api));
-            sanitize_event(&mut value);
-            self.failed = true;
-            self.terminal = true;
-            return Ok(encode_event(event, &value));
+            return Ok(self.fail_event(event, value));
         }
         if self.api == Api::Chat {
             if field(&value, "usage").is_object() {
@@ -541,14 +584,11 @@ impl Projector {
             return Ok(encode_event(event, &value));
         }
         if self.api == Api::Responses {
+            self.project_response_fields(&mut value);
             if let Some(response) = value.get_mut("response").filter(|v| v.is_object()) {
-                for (k, v) in &self.response_metadata {
-                    response[k] = v.clone();
-                }
                 if !field(response, "usage").is_null() && self.require_measured_usage {
                     response["usage"] = measured_usage(&response["usage"], self.api, false)?;
                 }
-                fix_created(response);
             }
             if matches!(
                 field(&value, "type").as_str(),
@@ -655,11 +695,7 @@ impl Projector {
             || matches!(kind.as_str(), "error" | "response.failed")
             || field(field(&value, "response"), "status") == "failed"
         {
-            self.failure_reason = Some(super::failure_reason::upstream(&value, self.api));
-            sanitize_event(&mut value);
-            self.failed = true;
-            self.terminal = true;
-            return Ok(encode_event(event, &value));
+            return Ok(self.fail_event(event, value));
         }
         match self.api {
             Api::Chat => {
@@ -689,12 +725,7 @@ impl Projector {
                 }
             }
             Api::Responses => {
-                if let Some(response) = value.get_mut("response").filter(|v| v.is_object()) {
-                    for (key, metadata) in &self.response_metadata {
-                        response[key] = metadata.clone();
-                    }
-                    fix_created(response);
-                }
+                self.project_response_fields(&mut value);
                 if matches!(kind.as_str(), "response.completed" | "response.incomplete") {
                     if field(field(&value, "response"), "status")
                         != kind.trim_start_matches("response.")
@@ -733,5 +764,82 @@ impl Projector {
             Api::CountTokens => return fail("count_tokens cannot stream"),
         }
         Ok(encode_event(event, &value))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::responses::ResponseEcho;
+
+    #[test]
+    fn failed_responses_echo_request_controls_and_remain_failed() {
+        let event = json!({
+            "type":"response.failed",
+            "response":{
+                "status":"failed", "created_at":42.0, "store":true,
+                "temperature":0.1, "top_p":1.0,
+                "reasoning":{"effort":"high","summary":"auto"},
+                "usage":{},
+                "error":{"code":"server_error","message":"private backend detail"}
+            }
+        });
+        let wire = encode_event("response.failed", &event);
+        for native in [false, true] {
+            let mut projector = Projector::new(Api::Responses, native, true, false);
+            projector.response_echo = Some(ResponseEcho::capture(&json!({
+                "temperature":0.4, "top_p":0.9, "reasoning":{"effort":"medium"}
+            })));
+            projector
+                .response_metadata
+                .insert("store".into(), json!(false));
+            let output = String::from_utf8(projector.feed(&wire, true).unwrap()).unwrap();
+            assert!(output.starts_with("event: response.failed\n"));
+            let data = output
+                .lines()
+                .find_map(|line| line.strip_prefix("data: "))
+                .unwrap();
+            let value: Value = serde_json::from_str(data).unwrap();
+            let response = &value["response"];
+            assert_eq!(response["status"], "failed");
+            assert_eq!(response["created_at"].as_i64(), Some(42));
+            assert_eq!(response["store"], false);
+            assert_eq!(response["temperature"], 0.4);
+            assert_eq!(response["top_p"], 0.9);
+            assert_eq!(
+                response["reasoning"],
+                json!({"effort":"medium","summary":"auto"})
+            );
+            assert!(response["error"]["message"].is_string());
+            assert!(!output.contains("private backend detail"));
+            assert_eq!(response["usage"], event["response"]["usage"]);
+            assert!(projector.failed && projector.terminal);
+            assert!(projector.failure_reason.is_some());
+            assert!(projector.completed_response.is_none());
+        }
+    }
+
+    #[test]
+    fn legacy_call_retains_id_until_finish_and_accepts_an_empty_argument_fragment() {
+        let mut projector = Projector::new(Api::Chat, true, true, false);
+        projector.legacy_chat = Some(Default::default());
+        let id = "a".repeat(4096);
+        let start = json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+            "index":0,"id":id,"type":"function","function":{"name":"lookup"}
+        }]}}]});
+        projector.feed(&encode_event("", &start), false).unwrap();
+        let active_bytes = projector.buffered();
+        assert!(active_bytes >= 4096);
+
+        let finish = json!({"choices":[{"index":0,"finish_reason":"tool_calls",
+            "delta":{"tool_calls":[{"index":0,"function":{"arguments":""}}]}}]});
+        let output = projector.feed(&encode_event("", &finish), false).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains(r#""finish_reason":"function_call""#));
+        assert!(output.contains(r#""function_call":{"arguments":""}"#));
+        assert!((1..active_bytes).contains(&projector.buffered()));
+        let done = encode_event("", &json!("[DONE]"));
+        assert_eq!(projector.feed(&done, true).unwrap(), done);
+        assert_eq!(projector.buffered(), 0);
     }
 }

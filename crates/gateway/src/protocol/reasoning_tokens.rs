@@ -1,0 +1,376 @@
+//! Edge-owned, authenticated continuation tokens for bindings with inline reasoning history.
+use crate::{error::ApiError, transport::budget::Reservation};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use ring::{
+    aead, digest,
+    rand::{SecureRandom, SystemRandom},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    io::{Error as IoError, Read},
+    path::Path,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+type Result<T> = std::result::Result<T, ApiError>;
+const INCLUDE: &str = "reasoning.encrypted_content";
+const PREFIX: &str = "shim-r1.";
+const TTL: u64 = 24 * 60 * 60;
+const MAX_ITEM: usize = 128 * 1024;
+const MAX_TOTAL: usize = 1024 * 1024;
+const MAX_ITEMS: usize = 32;
+const NONCE: usize = 12;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyFile {
+    active: String,
+    keys: HashMap<String, String>,
+    callers: Vec<String>,
+}
+
+pub struct Keys {
+    active: String,
+    keys: HashMap<String, aead::LessSafeKey>,
+    callers: Vec<String>,
+}
+
+impl Keys {
+    pub fn from_env() -> std::result::Result<Option<Arc<Self>>, IoError> {
+        std::env::var_os("SHIM_RESPONSES_REASONING_KEYRING_FILE")
+            .map(|path| Self::load(Path::new(&path)).map(Arc::new))
+            .transpose()
+    }
+
+    pub fn load(path: &Path) -> std::result::Result<Self, IoError> {
+        let invalid = || IoError::other("invalid Responses reasoning keyring");
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)?
+            .take(16385)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > 16384 {
+            return Err(invalid());
+        }
+        let file: KeyFile = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        if !(1..=8).contains(&file.keys.len())
+            || !file.keys.contains_key(&file.active)
+            || !(1..=128).contains(&file.callers.len())
+            || file.callers.iter().any(|s| !valid_id(s, 128))
+        {
+            return Err(invalid());
+        }
+        let mut keys = HashMap::new();
+        for (id, encoded) in file.keys {
+            if !valid_id(&id, 24) {
+                return Err(invalid());
+            }
+            let bytes = B64.decode(encoded).map_err(|_| invalid())?;
+            let key =
+                aead::UnboundKey::new(&aead::CHACHA20_POLY1305, &bytes).map_err(|_| invalid())?;
+            keys.insert(id, aead::LessSafeKey::new(key));
+        }
+        Ok(Self {
+            active: file.active,
+            keys,
+            callers: file.callers,
+        })
+    }
+
+    pub fn session(
+        self: &Arc<Self>,
+        caller: &str,
+        model: &str,
+        binding: &str,
+        issue: bool,
+    ) -> Result<Session> {
+        if !self.callers.iter().any(|s| s == caller) {
+            return Err(identity_required());
+        }
+        Ok(Session {
+            keys: self.clone(),
+            scope: json!([binding, model, caller]).to_string(),
+            issue,
+            issued: HashMap::new(),
+            bytes: 0,
+        })
+    }
+}
+
+fn valid_id(s: &str, limit: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= limit
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+}
+
+pub fn identity_required() -> ApiError {
+    ApiError {
+        status: 403,
+        code: "reasoning_identity_required".into(),
+        message: "Encrypted reasoning is not enabled for this caller.".into(),
+        param: None,
+    }
+}
+
+pub fn unavailable() -> ApiError {
+    ApiError {
+        status: 503,
+        code: "reasoning_encryption_unavailable".into(),
+        message: "Encrypted reasoning is not configured on this gateway.".into(),
+        param: None,
+    }
+}
+
+fn invalid_token() -> ApiError {
+    ApiError::invalid(
+        "input.encrypted_content",
+        "Invalid, expired or out-of-scope encrypted reasoning content.",
+    )
+}
+
+pub fn requested(body: &Value) -> bool {
+    body.get("include")
+        .and_then(Value::as_array)
+        .is_some_and(|xs| xs.iter().any(|x| x == INCLUDE))
+}
+
+pub fn has_input(body: &Value) -> bool {
+    ["input", "previous_input_messages"].iter().any(|k| {
+        body.get(k).and_then(Value::as_array).is_some_and(|xs| {
+            xs.iter()
+                .any(|x| x["type"] == "reasoning" && !x["encrypted_content"].is_null())
+        })
+    })
+}
+
+pub fn has_shim_input(body: &Value) -> bool {
+    ["input", "previous_input_messages"].iter().any(|k| {
+        body.get(k).and_then(Value::as_array).is_some_and(|xs| {
+            xs.iter().any(|item| {
+                item["type"] == "reasoning"
+                    && item["encrypted_content"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with(PREFIX))
+            })
+        })
+    })
+}
+
+fn seconds() -> Result<u64> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| ApiError::backend())?
+        .as_secs())
+}
+
+pub struct Session {
+    keys: Arc<Keys>,
+    scope: String,
+    issue: bool,
+    issued: HashMap<String, (digest::Digest, String)>,
+    bytes: usize,
+}
+
+impl Session {
+    fn aad(&self, key_id: &str, item_id: &str) -> String {
+        json!([PREFIX, key_id, &self.scope, item_id]).to_string()
+    }
+
+    pub fn restore(
+        &self,
+        body: &mut Value,
+        reservation: &mut Reservation,
+        ds41_renderer: bool,
+    ) -> Result<()> {
+        let mut count = 0;
+        let mut total: usize = 0;
+        for k in ["input", "previous_input_messages"] {
+            let Some(xs) = body.get_mut(k).and_then(Value::as_array_mut) else {
+                continue;
+            };
+            for item in xs
+                .iter_mut()
+                .filter(|x| x["type"] == "reasoning" && !x["encrypted_content"].is_null())
+            {
+                count += 1;
+                let token = item["encrypted_content"]
+                    .as_str()
+                    .ok_or_else(invalid_token)?;
+                total = total.saturating_add(token.len());
+                if count > MAX_ITEMS || total > 2 * MAX_TOTAL {
+                    return Err(invalid_token());
+                }
+                let id = item["id"]
+                    .as_str()
+                    .filter(|id| valid_id(id, 128))
+                    .ok_or_else(invalid_token)?;
+                reservation.grow(token.len())?;
+                let content = self.open(id, token, seconds()?)?;
+                let map = item.as_object_mut().ok_or_else(invalid_token)?;
+                map.remove("encrypted_content");
+                map.insert("content".into(), content);
+                map.insert("summary".into(), json!([]));
+            }
+        }
+        if count != 0 && ds41_renderer {
+            // Dynamo's DS4.1 renderer otherwise drops earlier thinking on a new user turn.
+            let body = body.as_object_mut().unwrap();
+            let alias = if body.contains_key("chat_template_args") {
+                "chat_template_args"
+            } else {
+                "chat_template_kwargs"
+            };
+            let kwargs = body.entry(alias).or_insert(Value::Null);
+            if kwargs.is_null() {
+                *kwargs = json!({});
+            }
+            kwargs
+                .as_object_mut()
+                .ok_or_else(|| ApiError::invalid("chat_template_kwargs", "Expected an object."))?
+                .insert("drop_thinking".into(), json!(false));
+        }
+        Ok(())
+    }
+
+    fn open(&self, id: &str, token: &str, now: u64) -> Result<Value> {
+        if token.len() > 2 * MAX_ITEM {
+            return Err(invalid_token());
+        }
+        let (key_id, encoded) = token
+            .strip_prefix(PREFIX)
+            .and_then(|s| s.rsplit_once('.'))
+            .ok_or_else(invalid_token)?;
+        let key = self.keys.keys.get(key_id).ok_or_else(invalid_token)?;
+        let mut data = B64.decode(encoded).map_err(|_| invalid_token())?;
+        let (nonce, encrypted) = data.split_at_mut_checked(NONCE).ok_or_else(invalid_token)?;
+        let plaintext = key
+            .open_in_place(
+                aead::Nonce::try_assume_unique_for_key(nonce).map_err(|_| invalid_token())?,
+                aead::Aad::from(self.aad(key_id, id)),
+                encrypted,
+            )
+            .map_err(|_| invalid_token())?;
+        let (expiration, content) = plaintext.split_at_checked(8).ok_or_else(invalid_token)?;
+        if u64::from_be_bytes(expiration.try_into().unwrap()) <= now || content.len() > MAX_ITEM {
+            return Err(invalid_token());
+        }
+        let content = serde_json::from_slice(content).map_err(|_| invalid_token())?;
+        if !reasoning_content(&content) {
+            return Err(invalid_token());
+        }
+        Ok(content)
+    }
+
+    pub fn buffered(&self) -> usize {
+        self.bytes
+    }
+
+    fn item(&mut self, item: &mut Value, complete: bool) -> Result<()> {
+        if item["type"] != "reasoning" {
+            return Ok(());
+        }
+        let obj = item.as_object_mut().ok_or_else(ApiError::backend)?;
+        obj.remove("encrypted_content");
+        if !self.issue || !complete || !obj.get("content").is_some_and(reasoning_content) {
+            return Ok(());
+        }
+        let id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| valid_id(id, 128))
+            .ok_or_else(ApiError::backend)?;
+        let content = serde_json::to_vec(&obj["content"]).map_err(|_| ApiError::backend())?;
+        if content.len() > MAX_ITEM {
+            return Err(ApiError::backend());
+        }
+        let checksum = digest::digest(&digest::SHA256, &content);
+        let token = if let Some((previous, token)) = self.issued.get(id) {
+            if previous.as_ref() != checksum.as_ref() {
+                return Err(ApiError::backend());
+            }
+            token.clone()
+        } else {
+            let key_id = &self.keys.active;
+            let mut nonce = [0; NONCE];
+            SystemRandom::new()
+                .fill(&mut nonce)
+                .map_err(|_| ApiError::backend())?;
+            let mut bytes = (seconds()? + TTL).to_be_bytes().to_vec();
+            bytes.extend(content);
+            self.keys.keys[key_id]
+                .seal_in_place_append_tag(
+                    aead::Nonce::assume_unique_for_key(nonce),
+                    aead::Aad::from(self.aad(key_id, id)),
+                    &mut bytes,
+                )
+                .map_err(|_| ApiError::backend())?;
+            let mut wire = nonce.to_vec();
+            wire.extend(bytes);
+            let token = format!("{PREFIX}{key_id}.{}", B64.encode(wire));
+            self.bytes += id.len() + token.len() + 128;
+            if self.bytes > MAX_TOTAL || self.issued.len() >= MAX_ITEMS {
+                return Err(ApiError::backend());
+            }
+            self.issued.insert(id.to_owned(), (checksum, token.clone()));
+            token
+        };
+        obj.insert("encrypted_content".into(), json!(token));
+        Ok(())
+    }
+
+    pub fn response(&mut self, response: &mut Value, complete: bool) -> Result<()> {
+        if let Some(output) = response.get_mut("output").and_then(Value::as_array_mut) {
+            for item in output {
+                self.item(item, complete)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn event(&mut self, event: &mut Value) -> Result<()> {
+        let terminal = matches!(
+            event["type"].as_str(),
+            Some("response.completed" | "response.incomplete")
+        );
+        let item_done = event["type"] == "response.output_item.done";
+        if let Some(item) = event.get_mut("item") {
+            self.item(item, item_done)?;
+        }
+        if let Some(response) = event.get_mut("response") {
+            self.response(response, terminal)?;
+        }
+        Ok(())
+    }
+}
+
+fn reasoning_content(content: &Value) -> bool {
+    content.as_array().is_some_and(|xs| {
+        !xs.is_empty()
+            && xs
+                .iter()
+                .all(|x| x["type"] == "reasoning_text" && x["text"].is_string())
+            && xs
+                .iter()
+                .any(|x| x["text"].as_str().is_some_and(|s| !s.is_empty()))
+    })
+}
+
+// The regular response history already retains reasoning text. Do not persist a second,
+// expiring copy of an output token or require it when following a stored response ID.
+pub fn stored_output(output: &Value) -> Value {
+    let mut output = output.clone();
+    if let Some(xs) = output.as_array_mut() {
+        for x in xs.iter_mut().filter(|x| {
+            x["type"] == "reasoning"
+                && x["encrypted_content"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with(PREFIX))
+        }) {
+            x.as_object_mut().unwrap().remove("encrypted_content");
+        }
+    }
+    output
+}

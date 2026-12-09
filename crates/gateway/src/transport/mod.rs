@@ -18,7 +18,7 @@ use crate::{
     media,
     models::Family,
     protocol::{
-        Api, errors,
+        Api, errors, legacy_chat, reasoning_tokens,
         stream::{Projector, project_response},
         tools::{self, ToolStream},
     },
@@ -47,6 +47,7 @@ use tokio::{
     time::Instant,
 };
 type Result<T> = std::result::Result<T, ApiError>;
+const DEEPSEEK_BETA_CHAT: &str = "/beta/chat/completions";
 pub struct App {
     pub moonshot_messages_path: bool,
     pub tls_callers: Option<Arc<tls_callers::Metrics>>,
@@ -61,6 +62,8 @@ pub struct App {
     pub history: Option<Arc<Cluster>>,
     pub history_models: std::collections::HashSet<String>,
     pub tenant: String,
+    pub reasoning_keys: Option<Arc<reasoning_tokens::Keys>>,
+    pub prompt_edge_identity: Option<crate::protocol::prompt_registry::EdgeIdentity>,
     pub key: Vec<u8>,
     pub legacy_cache: Option<backends::LegacyBindingCache>,
     pub body_budget: Arc<Budget>,
@@ -479,6 +482,7 @@ pub fn public_router(app: Arc<App>, listener: ingress::Listener) -> Router {
             )
             .route("/v1/models", models)
             .route("/v1/chat/completions", post.clone())
+            .route(DEEPSEEK_BETA_CHAT, post.clone())
             .route("/v1/responses", post)
             .route("/v1/messages", hidden.clone())
             .route("/v1/messages/count_tokens", hidden)
@@ -487,6 +491,7 @@ pub fn public_router(app: Arc<App>, listener: ingress::Listener) -> Router {
         Router::new()
             .route("/v1/models", get(models))
             .route("/v1/chat/completions", post(handle))
+            .route(DEEPSEEK_BETA_CHAT, post(handle))
             .route("/v1/responses", post(handle))
             .route("/v1/messages", post(handle))
             .route("/v1/messages/count_tokens", post(handle))
@@ -629,6 +634,7 @@ fn routing_label(request: &Request) -> &str {
     match request.uri().path() {
         path @ ("/v1/models"
         | "/v1/chat/completions"
+        | DEEPSEEK_BETA_CHAT
         | "/v1/responses"
         | "/v1/messages"
         | "/v1/messages/count_tokens"
@@ -810,7 +816,11 @@ async fn handle(
     request: Request,
 ) -> Response {
     let start = Instant::now();
-    let api = Api::from_endpoint(request.uri().path()).unwrap();
+    let api = if request.uri().path() == DEEPSEEK_BETA_CHAT {
+        Api::Chat
+    } else {
+        Api::from_endpoint(request.uri().path()).unwrap()
+    };
     let authorization = authorized(&app, &request, source, listener);
     if listener == ingress::Listener::Tls
         && matches!(api, Api::Messages | Api::CountTokens)
@@ -1125,9 +1135,10 @@ async fn process_inner(
     app.metrics.observe(0, obs.start.elapsed());
     obs.diagnostic.stage = "json_parse";
     obs.stage("validate_request");
-    let mut body: Value = cpu(&app, move || {
-        serde_json::from_slice(&raw)
-            .map_err(|_| ApiError::invalid("", "Invalid JSON request body."))
+    let (mut body, mut reservation) = cpu(&app, move || {
+        let body: Value = serde_json::from_slice(&raw)
+            .map_err(|_| ApiError::invalid("", "Invalid JSON request body."))?;
+        Ok((body, reservation))
     })
     .await?;
     obs.diagnostic.stage = "request_validation";
@@ -1179,6 +1190,19 @@ async fn process_inner(
             .map_or(parts.uri.path(), |v| v.as_str())
     };
     let family = Family::resolve(&model, binding.model_family.as_deref());
+    let beta_chat = parts.uri.path() == DEEPSEEK_BETA_CHAT;
+    if beta_chat && (family != Family::DeepSeek || binding.target != Target::Dynamo) {
+        return Err(ApiError {
+            status: 404,
+            code: "invalid_value".into(),
+            message: "The beta Chat endpoint is unavailable for this model.".into(),
+            param: None,
+        });
+    }
+    let echo_controls = binding.protocol_compat()
+        && binding.responses_echo_controls.unwrap_or(binding.target == Target::Dynamo);
+    let response_echo = (api == Api::Responses && echo_controls)
+        .then(|| crate::protocol::responses::ResponseEcho::capture(&body));
     let wg_channel = caller
         .as_ref()
         .and_then(|c| c.history_channel())
@@ -1227,6 +1251,64 @@ async fn process_inner(
     }
     obs.diagnostic
         .received(&body, api, binding.target == Target::Router);
+    let ds41_responses =
+        api == Api::Responses && backends::prepare::ds41_dynamo_options(&model, binding);
+    let encrypted_reasoning = api == Api::Responses
+        && binding.responses_encrypted_reasoning.unwrap_or(ds41_responses);
+    let restore_reasoning = encrypted_reasoning && reasoning_tokens::has_input(&body);
+    if api == Api::Responses && !encrypted_reasoning && reasoning_tokens::has_shim_input(&body) {
+        return Err(ApiError::invalid(
+            "input.encrypted_content",
+            "This encrypted reasoning token is not valid on the selected binding.",
+        ));
+    }
+    if restore_reasoning && (body["store"] != false || !body["previous_response_id"].is_null()) {
+        return Err(ApiError::invalid(
+            "input.encrypted_content",
+            "Send encrypted reasoning as complete inline history with store:false and no previous_response_id.",
+        ));
+    }
+    let stored_prompt = ds41_responses && !body["prompt"].is_null();
+    if ds41_responses {
+        rules.responses_prompt_registry.apply(
+            &mut body,
+            || {
+                use crate::protocol::prompt_registry::{Tenant, TenantKind};
+                if let Some(caller) = caller.as_ref() {
+                    // A stored prompt requires a caller registry credential.
+                    return (!caller.ephemeral() && caller.auth == "key")
+                        .then(|| Tenant(TenantKind::IngressCaller, caller.name()));
+                }
+                app.prompt_edge_identity.as_ref()?.tenant(&parts.headers)
+            },
+            &mut reservation,
+        )?;
+    }
+    if stored_prompt || restore_reasoning || (encrypted_reasoning && reasoning_tokens::requested(&body)) {
+        // Private features only accept fully inline, synchronous input on every listener.
+        plain_compat::reject_backend_references(&body["input"])?;
+        if !body["prompt"].is_null() {
+            return Err(ApiError::invalid("prompt", "A private Responses request cannot use an upstream stored prompt."));
+        }
+        if body.get("background").is_some_and(|v| !v.is_null() && v != false) {
+            return Err(ApiError::invalid("background", "Private Responses features require a synchronous request."));
+        }
+        if body.get("store").is_some_and(|v| v != false)
+            || [
+                "previous_response_id",
+                "conversation",
+                "previous_input_messages",
+            ]
+            .iter()
+            .any(|k| !body[*k].is_null())
+        {
+            return Err(ApiError::invalid(
+                "store",
+                "Use store:false and inline input with this feature.",
+            ));
+        }
+        body["store"] = json!(false);
+    }
     if family == Family::Kimi && obs.inbytes > crate::models::kimi::MAX_BODY_BYTES {
         return Err(ApiError {
             status: 413,
@@ -1238,8 +1320,8 @@ async fn process_inner(
     let tenant = caller.as_ref().map(|c| c.tenant(&app.tenant, &app.key));
     let tenant = tenant.as_deref().unwrap_or(&app.tenant);
     if let Some(c) = &caller {
-        if (family != Family::DeepSeek || media::slots(&body, api).is_empty())
-            && obs.inbytes > c.non_media_body_limit()
+        if obs.inbytes > c.non_media_body_limit()
+            && (family != Family::DeepSeek || !media::has_large_inline_image(&body, api, ds41_responses))
         {
             return Err(body_too_large());
         }
@@ -1315,11 +1397,46 @@ async fn process_inner(
         });
     }
     obs.diagnostic.stage = "request_prepare";
-    let (mut body, labels, restore, turn, up) = wait(preparation_deadline, async {
+    let mut reasoning_session =
+        if encrypted_reasoning && (reasoning_tokens::requested(&body) || restore_reasoning) {
+            let keys = app
+                .reasoning_keys
+                .as_ref()
+                .ok_or_else(reasoning_tokens::unavailable)?;
+            let caller_id = match caller.as_ref() {
+                Some(c) if public_tls && c.auth == "key" && !c.ephemeral() => {
+                    format!("ingress-caller:{}", c.name())
+                }
+                None => {
+                    let tenant = app
+                        .prompt_edge_identity
+                        .as_ref()
+                        .and_then(|identity| identity.tenant(&parts.headers))
+                        .ok_or_else(reasoning_tokens::identity_required)?;
+                    format!("signed-edge:{}", tenant.1)
+                }
+                _ => return Err(reasoning_tokens::identity_required()),
+            };
+            Some(keys.session(
+                &caller_id,
+                &model,
+                &bound.scope,
+                reasoning_tokens::requested(&body),
+            )?)
+        } else {
+            None
+        };
+    let prepared = wait(preparation_deadline, async {
+        let beta_prefix = beta_chat && crate::models::deepseek::prepare_beta_prefix(&mut body)?;
+        let legacy_functions = api == Api::Chat
+            && binding.target == Target::Dynamo
+            && binding.protocol_compat()
+            && legacy_chat::prepare_request(&mut body)?;
         // Media type is known only after JSON parsing. Charge its received payload
         // before processing, then pace its outgoing body; never throttle text-only input.
         // Aggregate request memory admission bounds uploads waiting for this budget.
-        if !media::slots(&body, api).is_empty() {
+        let mut has_media = media::has_payload(&body, api, ds41_responses);
+        if has_media {
             if let Some(bandwidth) = &app.bandwidth {
                 bandwidth.take(obs.inbytes).await;
             }
@@ -1439,6 +1556,7 @@ async fn process_inner(
                 }
             }
         }
+        has_media |= media::has_payload(&body, api, ds41_responses);
         let mut labels = backends::prepare::request_scoped(
             &mut body,
             &model,
@@ -1447,8 +1565,15 @@ async fn process_inner(
             scope,
             &app.media,
             binding.history_owner(&model) == "shim",
+            &mut reservation,
         )
         .await?;
+        if beta_prefix {
+            labels.push("deepseek-beta-prefix".into());
+        }
+        if legacy_functions {
+            labels.push("chat-legacy-functions".into());
+        }
         if caller.is_some() && binding.target == Target::Legacy && !legacy_cache {
             // The operator must verify the native backend consumes this salt,
             // or disable shared prefix caching before opening this binding.
@@ -1468,12 +1593,24 @@ async fn process_inner(
             body["cache_salt"] = json!(salt);
         }
         let restore = if api == Api::Responses && binding.responses_tools_compat.unwrap_or(true) {
-            let (r, tool_labels) = tools::prepare(&mut body)?;
+            let history = if !binding.protocol_compat() || binding.responses_search_history == Some(false) {
+                tools::HistorySupport::None
+            } else if ds41_responses {
+                tools::HistorySupport::SearchAndComputer
+            } else if binding.responses_search_history == Some(true) {
+                tools::HistorySupport::Search
+            } else {
+                tools::HistorySupport::None
+            };
+            let (r, tool_labels) = tools::prepare_with_history(&mut body, history)?;
             labels.extend(tool_labels);
             r
         } else {
             None
         };
+        if let Some(session) = &reasoning_session {
+            session.restore(&mut body, &mut reservation, ds41_responses)?;
+        }
         if anonymous || legacy_cache {
             plain_compat::finish_wire(
                 &mut body,
@@ -1485,9 +1622,10 @@ async fn process_inner(
         let up = rules
             .route(&model, bound.session.as_deref().unwrap_or(""), "")
             .to_owned();
-        Ok((body, labels, restore, turn, up))
+        Ok((body, labels, restore, turn, up, legacy_functions, has_media))
     })
     .await?;
+    let (mut body, labels, restore, turn, up, legacy_functions, has_media) = prepared;
     obs.stream = body["stream"] == true;
     let kimi_summary = api == Api::Responses
         && family == Family::Kimi
@@ -1511,21 +1649,26 @@ async fn process_inner(
     obs.diagnostic
         .prepared(&body, api, binding.target == Target::Router);
     let include = body["stream_options"]["include_usage"] == true;
-    let has_media = !media::slots(&body, api).is_empty();
-    let payload = cpu(&app, move || {
-        serde_json::to_vec(&body).map_err(|_| ApiError::backend())
-    })
-    .await?;
-    reservation.resize(payload.len() * 2 + 65536)?;
+    let has_media = has_media || media::has_payload(&body, api, ds41_responses);
+    let payload = cpu(&app, move || budget::serialize_request(body, reservation)).await?;
     app.metrics.observe(2, obs.start.elapsed());
     let sent = Instant::now();
-    let url = format!("{}{path}", up.trim_end_matches('/'));
+    let upstream = up.trim_end_matches('/');
+    let url = if beta_chat {
+        // Keep the listener's existing query policy: verified channels strip
+        // it, and direct LAN requests only keep it after query validation.
+        let suffix = path
+            .strip_prefix(DEEPSEEK_BETA_CHAT)
+            .ok_or_else(ApiError::backend)?;
+        format!("{upstream}/v1/chat/completions{suffix}")
+    } else {
+        format!("{upstream}{path}")
+    };
     let length = payload.len();
     if let Some(tx) = &mut obs.tls_request {
         tx.prepared_bytes(length);
     }
     let payload = if let Some(bandwidth) = app.bandwidth.clone().filter(|_| has_media) {
-        let payload = Bytes::from(payload);
         let stream = async_stream::stream! {for offset in (0..payload.len()).step_by(16384){let end=(offset+16384).min(payload.len());bandwidth.take(end-offset).await;yield Ok::<Bytes,std::io::Error>(payload.slice(offset..end));}};
         reqwest::Body::wrap_stream(stream)
     } else {
@@ -1548,7 +1691,6 @@ async fn process_inner(
             .map_err(|e| transport(e, &obs.id, "upstream_send"))
     })
     .await?;
-    drop(reservation);
     app.metrics.observe(3, sent.elapsed());
     let status = upstream.status();
     if let Some(tx) = &mut obs.tls_request {
@@ -1693,6 +1835,9 @@ async fn process_inner(
         if anonymous_response {
             plain_compat::stateless_metadata(&mut projector.response_metadata);
         }
+        projector.reasoning_session = reasoning_session;
+        projector.response_echo = response_echo;
+        projector.legacy_chat = legacy_functions.then(legacy_chat::LegacyChatStream::default);
         return Ok((
             response
                 .body(Body::empty())
@@ -1738,15 +1883,24 @@ async fn process_inner(
         }
         if api == Api::Responses {
             crate::protocol::stream::responses_usage(&mut value);
-            if kimi_summary {
-                crate::protocol::kimi_summary::response(&mut value);
-            }
         }
         if let Some(writes) = cache_writes {
             writes.project_chat(&mut value);
         }
         if let Some(adapter) = restore {
             adapter.restore_response(&mut value)?;
+        }
+        if let Some(session) = &mut reasoning_session {
+            session.response(&mut value, true)?;
+        }
+        if kimi_summary {
+            crate::protocol::kimi_summary::response(&mut value);
+        }
+        if let Some(echo) = response_echo {
+            echo.project(&mut value);
+        }
+        if legacy_functions {
+            legacy_chat::restore_response(&mut value)?;
         }
         if kimi_stateless {
             value

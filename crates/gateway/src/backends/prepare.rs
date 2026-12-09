@@ -8,6 +8,46 @@ use crate::{
 };
 use serde_json::{Value, json};
 type Result<T> = std::result::Result<T, ApiError>;
+
+pub(crate) fn ds41_dynamo_options(model: &str, binding: &Binding) -> bool {
+    model == "deepseek-v4.1-flash-1017"
+        && binding.target == Target::Dynamo
+        && binding.profile == models::deepseek_controls::PROFILE
+        // Reviewed deployment and the repository's loopback binding.
+        && matches!(binding.version.as_str(), "20261205-t01" | "20261205")
+}
+
+fn chat_compat_options(body: &mut Value, ignore: bool, labels: &mut Vec<String>) -> Result<()> {
+    let obj = body.as_object_mut().expect("validated request object");
+    for (field, allowed, message) in [
+        (
+            "prompt_cache_retention",
+            &["in_memory", "24h"][..],
+            "Expected 'in_memory' or '24h'.",
+        ),
+        (
+            "verbosity",
+            &["low", "medium", "high"][..],
+            "Expected 'low', 'medium', or 'high'.",
+        ),
+    ] {
+        let Some(value) = obj.get(field) else {
+            continue;
+        };
+        if !value.is_null() && !value.as_str().is_some_and(|v| allowed.contains(&v)) {
+            return Err(ApiError::invalid(field, message));
+        }
+        // Only the reviewed binding treats these standard controls as hints.
+        if ignore {
+            if !value.is_null() {
+                labels.push(format!("{field}:ignored"));
+            }
+            obj.remove(field);
+        }
+    }
+    Ok(())
+}
+
 pub fn media_wire(body: &mut Value, api: Api, dynamo: bool, chat_video: bool) -> Result<()> {
     let kimi = body["model"] == "kimi-k3.1-pro";
     for slot in media::slots(body, api) {
@@ -72,6 +112,7 @@ pub async fn request(
     key: &[u8],
     media: &media::Adapter,
     history_expanded: bool,
+    reservation: &mut crate::transport::budget::Reservation,
 ) -> Result<Vec<String>> {
     request_scoped(
         body,
@@ -81,6 +122,7 @@ pub async fn request(
         super::BindingScope::new(tenant, key),
         media,
         history_expanded,
+        reservation,
     )
     .await
 }
@@ -93,10 +135,14 @@ pub async fn request_scoped(
     scope: super::BindingScope<'_>,
     media: &media::Adapter,
     history_expanded: bool,
+    reservation: &mut crate::transport::budget::Reservation,
 ) -> Result<Vec<String>> {
     body["model"] = json!(model);
     let mut labels = vec!["backend-contract".into()];
     let dynamo = binding.target == Target::Dynamo;
+    if api == Api::Chat && dynamo && binding.protocol_compat() {
+        chat_compat_options(body, ds41_dynamo_options(model, binding), &mut labels)?;
+    }
     let glm = models::glm::supports(model) && binding.profile == "official-first-v1";
     if api == Api::Chat && models::kimi_k3_chat::selected(model, binding) {
         models::kimi_k3_chat::apply(
@@ -120,6 +166,12 @@ pub async fn request_scoped(
             || models::glm::supports(model))
     {
         responses::normalize(body)?;
+        if dynamo
+            && binding.protocol_compat()
+            && binding.responses_rejects_max_tool_calls.unwrap_or(true)
+        {
+            responses::omit_builtin_tool_limit_for_client_functions(body)?;
+        }
         media_wire(body, api, false, false)?;
     }
     if glm && api != Api::CountTokens {
@@ -248,7 +300,13 @@ pub async fn request_scoped(
     // The Worker includes kind, profile, policy version and MIME in its digest.
     // Keep this deployment-local domain separate from history and model routing.
     let worker_scope = opaque_id(scope.key, "shared-media-conversions/v1", &[]);
-    let transform = media.transform(body, api, binding.media_owner(), Some(&worker_scope[3..]));
+    let transform = media.transform(
+        body,
+        api,
+        binding.media_owner(),
+        Some(&worker_scope[3..]),
+        reservation,
+    );
     let rewrites = if model == "kimi-k3.1-pro" {
         tokio::time::timeout(std::time::Duration::from_secs(210), transform)
             .await

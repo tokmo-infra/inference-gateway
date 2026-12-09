@@ -477,6 +477,13 @@ impl ToolAdapter {
             }
             "custom_tool_call_output" => item["type"] = json!("function_call_output"),
             "local_shell_call_output" => {
+                if !field(item, "output").is_string() {
+                    return Err(error(
+                        "local_shell_call_output output must be a string.",
+                        "input",
+                        "invalid_value",
+                    ));
+                }
                 if !field(item, "id").as_str().is_some_and(|s| !s.is_empty())
                     || item.get("call_id").is_some()
                 {
@@ -552,6 +559,21 @@ impl ToolAdapter {
 }
 
 pub fn prepare(body: &mut Value) -> Result<(Option<ToolAdapter>, Vec<String>)> {
+    prepare_with_history(body, HistorySupport::None)
+}
+
+// Computer history has additional admission requirements on the media path.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HistorySupport {
+    None,
+    Search,
+    SearchAndComputer,
+}
+
+pub(crate) fn prepare_with_history(
+    body: &mut Value,
+    history: HistorySupport,
+) -> Result<(Option<ToolAdapter>, Vec<String>)> {
     if !body.is_object() {
         return Err(error(
             "Responses body must be an object.",
@@ -583,8 +605,65 @@ pub fn prepare(body: &mut Value) -> Result<(Option<ToolAdapter>, Vec<String>)> {
         changed |= tools != &converted;
         body["tools"] = json!(converted);
     }
+    let mut client_discovery = false;
+    if history != HistorySupport::None
+        && let Some(input) = body["input"].as_array()
+    {
+        for item in input
+            .iter()
+            .filter(|item| item["type"] == "tool_search_output" && item["execution"] == "client")
+        {
+            if let Some(tools) = item["tools"].as_array() {
+                client_discovery = true;
+                if tools.len() > MAX_TOOLS {
+                    return Err(error(
+                        "Too many discovered tools.",
+                        "input",
+                        "invalid_value",
+                    ));
+                }
+                for tool in tools {
+                    if tool["type"] != "function" {
+                        return Err(error(
+                            "Client tool discovery only supports functions.",
+                            "input",
+                            "unsupported_tool",
+                        ));
+                    }
+                    let name = name(field(tool, "name"))?;
+                    if adapter.specs.contains_key(&name) {
+                        return Err(error(
+                            "Tool names conflict with the compatibility namespace.",
+                            "input",
+                            "invalid_value",
+                        ));
+                    }
+                    adapter.plain.insert(name);
+                    if adapter.plain.len() + adapter.active.len() > MAX_TOOLS {
+                        return Err(error(
+                            "Too many discovered tools.",
+                            "input",
+                            "invalid_value",
+                        ));
+                    }
+                }
+            }
+        }
+    }
     if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
         for item in input {
+            let kind = field(item, "type").as_str();
+            if (history != HistorySupport::None
+                && matches!(
+                    kind,
+                    Some("web_search_call" | "tool_search_call" | "tool_search_output")
+                ))
+                || (history == HistorySupport::SearchAndComputer
+                    && matches!(kind, Some("computer_call" | "computer_call_output")))
+            {
+                // The reviewed frontend validates the records; this declares no hosted tools.
+                continue;
+            }
             let needs = matches!(
                 field(item, "type").as_str(),
                 Some(
@@ -603,7 +682,42 @@ pub fn prepare(body: &mut Value) -> Result<(Option<ToolAdapter>, Vec<String>)> {
         }
     }
     if let Some(choice) = body.get("tool_choice").filter(|v| !v.is_null()) {
-        let converted = adapter.convert_choice(choice)?;
+        let converted = if client_discovery && choice["type"] == "allowed_tools" {
+            fields(choice, &["type", "mode", "tools"])?;
+            if !matches!(choice["mode"].as_str(), Some("auto" | "required")) {
+                return Err(error(
+                    "Expected auto or required.",
+                    "tool_choice",
+                    "invalid_value",
+                ));
+            }
+            let choices = choice["tools"]
+                .as_array()
+                .filter(|xs| !xs.is_empty() && xs.len() <= MAX_TOOLS)
+                .ok_or_else(|| {
+                    error(
+                        "Expected a bounded list of allowed tools.",
+                        "tool_choice",
+                        "invalid_value",
+                    )
+                })?;
+            let choices = choices
+                .iter()
+                .map(|entry| {
+                    if !entry.is_object() {
+                        return Err(error(
+                            "Expected an allowed tool object.",
+                            "tool_choice",
+                            "invalid_value",
+                        ));
+                    }
+                    adapter.convert_choice(entry)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            json!({"type":"allowed_tools", "mode":choice["mode"], "tools":choices})
+        } else {
+            adapter.convert_choice(choice)?
+        };
         changed |= *choice != converted;
         body["tool_choice"] = converted;
     }

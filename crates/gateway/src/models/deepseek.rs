@@ -5,6 +5,51 @@ use serde_json::{Map, Value, json};
 const OPENAI_EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 const MESSAGES_EFFORTS: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
 
+/// Translate the beta assistant prefix to the Dynamo Chat continuation flags.
+pub fn prepare_beta_prefix(body: &mut Value) -> Result<bool, ApiError> {
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return Ok(false); // The backend validates the ordinary Chat request.
+    };
+    let last = messages.len().saturating_sub(1);
+    let mut continuation = false;
+    for (i, message) in messages.iter_mut().enumerate() {
+        let Some(flag) = message.as_object_mut().and_then(|obj| obj.remove("prefix")) else {
+            continue;
+        };
+        if flag == false || flag.is_null() {
+            continue;
+        }
+        if flag != true
+            || i != last
+            || message["role"] != "assistant"
+            || !message["content"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            return Err(ApiError::invalid(
+                format!("messages[{i}].prefix"),
+                "A prefix requires the final assistant message to contain text.",
+            ));
+        }
+        continuation = true;
+    }
+    if continuation {
+        for (key, required) in [
+            ("add_generation_prompt", false),
+            ("continue_final_message", true),
+        ] {
+            if !body[key].is_null() && body[key] != required {
+                return Err(ApiError::invalid(
+                    key,
+                    "Conflicts with the assistant prefix.",
+                ));
+            }
+            body[key] = json!(required);
+        }
+    }
+    Ok(continuation)
+}
+
 /// Accept an unchanged returned assistant message containing both aliases.
 /// The backend deserializer accepts either spelling, but rejects duplicates.
 pub fn normalize_reasoning_alias(body: &mut Value, api: Api) -> Result<(), ApiError> {

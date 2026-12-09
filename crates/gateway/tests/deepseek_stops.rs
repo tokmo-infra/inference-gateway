@@ -34,8 +34,9 @@ async fn outbound(model: &str, target: &str, api: Api, measured: bool, stops: Va
         &binding,
         "test",
         &[0; 32],
-        &Adapter::new(false, false, "").unwrap(),
+        &Adapter::new(false, false, "", false).unwrap(),
         false,
+        &mut tokmo_gateway::transport::budget::Budget::new(1024 * 1024).reservation(),
     )
     .await
     .unwrap();

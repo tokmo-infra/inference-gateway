@@ -1,0 +1,1147 @@
+use std::sync::atomic::Ordering;
+
+use super::*;
+use crate::{
+    config::Rules,
+    media::{Adapter, DEEPSEEK_IMAGE_RESULT},
+    protocol::{Api, stream::encode_event},
+    transport::{
+        self, App,
+        budget::Budget,
+        listener::{LimitedListener, Peer},
+    },
+};
+use axum::{
+    Json, Router,
+    body::{Body, Bytes},
+    extract::{Request, State},
+    response::Response,
+    routing::{get, post},
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde_json::{Value, json};
+use std::sync::Mutex;
+use tokio::{
+    net::{TcpListener, UnixListener},
+    task::JoinHandle,
+};
+
+const MODEL: &str = "deepseek-v4.1-flash-1017";
+const HOST: &str = "images.example.test";
+const CDN: &str = "cdn.example.test";
+const PNG: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j0ioAAAAASUVORK5CYII=";
+const TEXT: &str = "fixture answer";
+
+struct Task(JoinHandle<()>);
+impl Drop for Task {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+pub(super) struct Origin {
+    port: u16,
+    cert: reqwest::Certificate,
+    pub(super) deadline: Duration,
+    pub(super) max_bytes: usize,
+}
+impl Origin {
+    pub(super) fn connect(
+        &self,
+        client: reqwest::ClientBuilder,
+        host: &str,
+        path: &str,
+    ) -> Result<reqwest::ClientBuilder> {
+        // This is compiled only into tests. Pin two synthetic DNS names to the
+        // local TLS listener; an unexpected destination never does a lookup.
+        if !matches!(host, HOST | CDN) {
+            return Err(blocked(path));
+        }
+        let addr = SocketAddr::from(([127, 0, 0, 1], self.port));
+        Ok(client
+            .add_root_certificate(self.cert.clone())
+            .dns_resolver(Arc::new(PinnedDns(host.into(), vec![addr]))))
+    }
+}
+
+fn reply(status: u16, headers: &[(&str, &str)], body: Body) -> Response {
+    let mut result = Response::builder().status(status);
+    for (name, value) in headers {
+        result = result.header(*name, *value);
+    }
+    result.body(body).unwrap()
+}
+
+async fn origin(req: Request) -> Response {
+    assert!(
+        ![
+            "authorization",
+            "proxy-authorization",
+            "cookie",
+            "referer",
+            "x-tenant-id",
+            "x-session-id"
+        ]
+        .iter()
+        .any(|h| req.headers().contains_key(*h))
+    );
+    assert_eq!(req.headers()[header::ACCEPT_ENCODING], "identity");
+    let redirect = |location: &str| reply(302, &[("location", location)], Body::empty());
+    let png = || Body::from(STANDARD.decode(PNG).unwrap());
+    match req.uri().path() {
+        "/png" => reply(200, &[("content-type", "image/x-png; marker=1")], png()),
+        "/needs-query" if req.uri().query() == Some("signed=fixture%2Btoken") => {
+            reply(200, &[("content-type", "image/png")], png())
+        }
+        "/redirect" => redirect("https://cdn.example.test/relative"),
+        "/relative" => redirect("png"),
+        "/loop" => redirect("/loop"),
+        "/downgrade" => redirect("http://images.example.test/png"),
+        "/private" => redirect("https://127.0.0.1/"),
+
+        "/userinfo" => redirect("https://user@images.example.test/png"),
+        "/missing-location" => reply(302, &[], Body::empty()),
+        "/text" => reply(
+            200,
+            &[("content-type", "text/html")],
+            Body::from("text fixture"),
+        ),
+        "/bad-image" => reply(
+            200,
+            &[("content-type", "image/png")],
+            Body::from("not a PNG"),
+        ),
+        "/empty" => reply(200, &[("content-type", "image/png")], Body::empty()),
+        "/encoded" => reply(
+            200,
+            &[("content-type", "image/png"), ("content-encoding", "gzip")],
+            png(),
+        ),
+        "/large" => reply(
+            200,
+            &[("content-type", "image/png")],
+            Body::from(vec![0; 513]),
+        ),
+        "/paced" => reply(
+            200,
+            &[("content-type", "image/png")],
+            Body::from(vec![0; 32 * 1024]),
+        ),
+        "/chunked" => reply(
+            200,
+            &[("content-type", "image/png")],
+            Body::from_stream(futures_util::stream::iter(
+                [Bytes::from(vec![0; 256]), Bytes::from(vec![0; 257])].map(Ok::<_, std::io::Error>),
+            )),
+        ),
+        "/slow" => reply(
+            200,
+            &[("content-type", "image/png")],
+            Body::from_stream(async_stream::stream! {
+                yield Ok::<_, std::io::Error>(Bytes::from_static(b"partial"));
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }),
+        ),
+        _ => reply(404, &[], Body::empty()),
+    }
+}
+
+#[allow(deprecated)] // Same ring provider as the gateway executable.
+async fn fixture_origin(deadline: Duration, max_bytes: usize) -> (Origin, Task) {
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .ok();
+    let rcgen::CertifiedKey { cert, key_pair } =
+        rcgen::generate_simple_self_signed(vec![HOST.into(), CDN.into()]).unwrap();
+    let der = cert.der().to_vec();
+    let tls = axum_server::tls_rustls::RustlsConfig::from_der(
+        vec![der.clone()],
+        key_pair.serialize_der(),
+    )
+    .await
+    .unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let router = Router::new().fallback(origin);
+    let server = axum_server::from_tcp_rustls(listener, tls).serve(router.into_make_service());
+    let task = Task(tokio::spawn(async { server.await.unwrap() }));
+    (
+        Origin {
+            port,
+            cert: reqwest::Certificate::from_der(&der).unwrap(),
+            deadline,
+            max_bytes,
+        },
+        task,
+    )
+}
+
+#[test]
+fn validates_url_targets_and_the_entire_dns_answer_before_connecting() {
+    for url in [
+        "http://images.example.test/png",
+        "https:images.example.test/png",
+        "//images.example.test/png",
+        "https:///images.example.test/png",
+        "https://images.example.test:8443/png",
+        "https://images.example.test/#fragment",
+        "https://@images.example.test/png",
+        "https://user:pw@images.example.test/png",
+        "https://images.example.test\\more",
+        "https://localhost/png",
+        "https://service.internal/png",
+        "https://127.0.0.1/png",
+        "https://2130706433/png",
+        "https://[::ffff:127.0.0.1]/png",
+        "https://8.8.8.8/png",
+        "https://images.example.test./png",
+    ] {
+        assert_eq!(
+            target(url, None, "fixture.url")
+                .unwrap_err()
+                .param
+                .as_deref(),
+            Some("fixture.url"),
+            "{url}"
+        );
+    }
+    assert!(target("HTTPS://images.example.test:443/png", None, "fixture").is_ok());
+    let allowed: SocketAddr = "8.8.8.8:443".parse().unwrap();
+    assert!(
+        validate_addresses(
+            &[allowed, "[2606:4700::1111]:443".parse().unwrap()],
+            "fixture"
+        )
+        .is_ok()
+    );
+    for addr in [
+        "0.0.0.0",
+        "10.0.0.1",
+        "100.64.0.1",
+        "127.0.0.1",
+        "169.254.169.254",
+        "172.16.0.1",
+        "192.168.0.1",
+        "198.18.0.1",
+        "203.0.113.1",
+        "224.0.0.1",
+        "::1",
+        "::ffff:8.8.8.8",
+        "64:ff9b::a00:1",
+        "fe80::1",
+        "fd00::1",
+        "2001:db8::1",
+        "2001::1",
+        "2002:7f00:1::",
+        "3fff::1",
+        "ff02::1",
+    ] {
+        let addr = SocketAddr::new(addr.parse().unwrap(), 443);
+        assert_eq!(
+            validate_addresses(&[allowed, addr], "fixture")
+                .unwrap_err()
+                .code,
+            "media_url_not_supported",
+            "{addr}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn tls_download_validates_every_redirect_and_rejects_unbounded_or_non_image_responses() {
+    let (fixture, _server) = fixture_origin(Duration::from_millis(700), 512).await;
+    let fetcher = Fetcher {
+        fixture: Some(fixture),
+        ..Fetcher::new()
+    };
+    for route in ["png", "redirect", "needs-query?signed=fixture%2Btoken"] {
+        let url = target(&format!("https://{HOST}/{route}"), None, "fixture").unwrap();
+        let (mime, data) = fetcher.fetch(url, "fixture").await.unwrap();
+        assert_eq!(mime, "image/png");
+        assert_eq!(STANDARD.encode(data), PNG);
+    }
+    for (route, code, status) in [
+        ("loop", "media_url_redirect_limit", 400),
+        ("private", "media_url_not_supported", 400),
+        ("bad-image", "invalid_media", 400),
+        ("downgrade", "media_url_not_supported", 400),
+        ("userinfo", "media_url_not_supported", 400),
+        ("missing-location", "media_url_fetch_failed", 502),
+        ("404", "media_url_fetch_failed", 502),
+        ("text", "unsupported_media_type", 415),
+        ("encoded", "unsupported_media_encoding", 415),
+        ("large", "media_too_large", 413),
+        ("chunked", "media_too_large", 413),
+        ("empty", "invalid_media", 400),
+        ("slow", "media_url_timeout", 504),
+    ] {
+        let url = target(
+            &format!("https://{HOST}/{route}?signed=never-echo"),
+            None,
+            "fixture.url",
+        )
+        .unwrap();
+        let err = fetcher.fetch(url, "fixture.url").await.unwrap_err();
+        assert_eq!(
+            (err.code.as_str(), err.status, err.param.as_deref()),
+            (code, status, Some("fixture.url")),
+            "{route}"
+        );
+        assert!(!err.message.contains("never-echo"));
+    }
+}
+
+#[tokio::test]
+async fn https_download_charges_chunks_to_the_shared_bucket_under_its_deadline() {
+    let (fixture, _server) = fixture_origin(Duration::from_secs(2), 64 * 1024).await;
+    let bandwidth = Bandwidth::new(8000);
+    let fetcher = Fetcher {
+        fixture: Some(fixture),
+        bandwidth: Some(bandwidth.clone()),
+        ..Fetcher::new()
+    };
+    let url = |route| target(&format!("https://{HOST}/{route}"), None, "fixture").unwrap();
+    let (_, png) = fetcher.fetch(url("png"), "fixture").await.unwrap();
+    assert_eq!(
+        bandwidth.charged_bytes.load(Ordering::Relaxed),
+        png.len() as u64
+    );
+
+    // A partial response still consumes budget while the origin stalls.
+    let err = fetcher.fetch(url("slow"), "fixture").await.unwrap_err();
+    assert_eq!(err.code, "media_url_timeout");
+    let charged = png.len() + b"partial".len();
+    assert_eq!(
+        bandwidth.charged_bytes.load(Ordering::Relaxed),
+        charged as u64
+    );
+
+    // Another user of the same bucket has spent its burst. The origin can
+    // serve this response immediately, but the download cannot consume it.
+    bandwidth.take(256 * 1024 - charged).await;
+    let err = fetcher.fetch(url("paced"), "fixture").await.unwrap_err();
+    assert_eq!((err.status, err.code.as_str()), (504, "media_url_timeout"));
+}
+
+async fn worker_result(axum::extract::Path(mode): axum::extract::Path<String>) -> Response {
+    let image = [("content-type", "image/png")];
+    match mode.as_str() {
+        "declared-large" => reply(
+            200,
+            &[
+                image[0],
+                ("content-length", &(DEEPSEEK_IMAGE_RESULT + 1).to_string()),
+            ],
+            Body::from_stream(async_stream::stream! {
+                yield Ok::<_, std::io::Error>(Bytes::from_static(b"x"));
+                std::future::pending::<()>().await;
+            }),
+        ),
+        "exact" | "streamed-large" => reply(
+            200,
+            &image,
+            Body::from_stream(async_stream::stream! {
+                let chunk = Bytes::from(vec![0; 64 * 1024]);
+                for _ in 0..DEEPSEEK_IMAGE_RESULT / chunk.len() {
+                    yield Ok::<_, std::io::Error>(chunk.clone());
+                }
+                if mode == "streamed-large" {
+                    yield Ok(Bytes::from_static(b"x"));
+                }
+            }),
+        ),
+        "unchanged" => reply(204, &[("x-media-type", "image/png")], Body::empty()),
+        _ => unreachable!(),
+    }
+}
+
+#[tokio::test]
+async fn deepseek_worker_result_limit_covers_declared_streamed_and_unchanged_bytes() {
+    let scratch = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = scratch.path().join("media.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let worker = Router::new().route("/result/{mode}", get(worker_result));
+    let _worker = Task(tokio::spawn(async move {
+        axum::serve(listener, worker).await.unwrap()
+    }));
+    let adapter = Adapter::new(true, false, socket.to_str().unwrap(), true).unwrap();
+    let client = reqwest::Client::builder()
+        .unix_socket(socket.to_str().unwrap())
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let result = |mode| client.get(format!("http://media/result/{mode}")).send();
+    let path = "messages[0].content[0].image_url.url";
+    let invalid = |err: crate::error::ApiError| {
+        assert_eq!(
+            (err.status, err.code.as_str(), err.param.as_deref()),
+            (502, "media_worker_invalid_result", Some(path))
+        );
+    };
+    let exact = result("exact").await.unwrap();
+    assert_eq!(exact.content_length(), None);
+    let (_, payload, changed) = adapter
+        .read_result(exact, PNG, 0, path, true, "image", "deepseek", None)
+        .await
+        .unwrap();
+    assert!(changed);
+    assert_eq!(
+        STANDARD.decode(payload).unwrap().len(),
+        DEEPSEEK_IMAGE_RESULT
+    );
+
+    for (mode, size) in [
+        ("declared-large", Some((DEEPSEEK_IMAGE_RESULT + 1) as u64)),
+        ("streamed-large", None),
+    ] {
+        let res = result(mode).await.unwrap();
+        assert_eq!(res.content_length(), size);
+        invalid(
+            adapter
+                .read_result(res, PNG, 0, path, true, "image", "deepseek", None)
+                .await
+                .unwrap_err(),
+        );
+    }
+
+    // Both sizes occupy the same base64 length. Padding decides the boundary.
+    let prefix = "data:image/png;base64,";
+    for size in [DEEPSEEK_IMAGE_RESULT, DEEPSEEK_IMAGE_RESULT + 1] {
+        let mut input = prefix.to_owned();
+        STANDARD.encode_string(vec![0; size], &mut input);
+        let res = result("unchanged").await.unwrap();
+        let actual = adapter
+            .read_result(
+                res,
+                &input,
+                prefix.len(),
+                path,
+                false,
+                "image",
+                "deepseek",
+                None,
+            )
+            .await;
+        if size == DEEPSEEK_IMAGE_RESULT {
+            let (_, output, changed) = actual.unwrap();
+            assert!(!changed);
+            assert!(output == input);
+        } else {
+            invalid(actual.unwrap_err());
+        }
+    }
+
+    let (_, payload, _) = adapter
+        .read_result(
+            result("streamed-large").await.unwrap(),
+            PNG,
+            0,
+            path,
+            true,
+            "image",
+            "kimi-live-v1",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        STANDARD.decode(payload).unwrap().len(),
+        DEEPSEEK_IMAGE_RESULT + 1
+    );
+}
+
+// The CPU worker fixture checks the exact bytes and profile on the real Unix
+// socket client, including native (204) results that reuse the input bytes.
+async fn worker_submit(req: Request) -> Response {
+    assert!(matches!(
+        req.headers()["x-media-profile"].to_str().unwrap(),
+        "deepseek" | crate::media::REMOTE_IMAGE_PROFILE
+    ));
+    assert_eq!(req.headers()["x-media-scope"].len(), 64);
+    assert_eq!(req.headers()[header::CONTENT_TYPE], "image/png");
+    let body = axum::body::to_bytes(req.into_body(), 512).await.unwrap();
+    if body != STANDARD.decode(PNG).unwrap() {
+        return reply(400, &[], Body::from(r#"{"error":"invalid_media"}"#));
+    }
+    reply(202, &[], Body::from(r#"{"id":"fixture"}"#))
+}
+
+async fn remote_worker_health() -> Response {
+    reply(
+        200,
+        &[(crate::media::REMOTE_IMAGE_CAPABILITY, "1")],
+        Body::empty(),
+    )
+}
+
+#[test]
+fn passive_history_counts_only_inline_screenshots() {
+    use crate::media::has_large_inline_image;
+    let data_url = format!("data:image/png;base64,{PNG}");
+    let body = |output_type, url: &str| {
+        json!({"input":[{"type":"computer_call_output",
+        "output":{"type":output_type,"image_url":url}}]})
+    };
+    let screenshot = |url: &str| body("computer_screenshot", url);
+    assert!(has_large_inline_image(&screenshot(&data_url), Api::Responses, true));
+    assert!(!has_large_inline_image(&screenshot(&data_url), Api::Responses, false));
+    assert!(!has_large_inline_image(&body("text", &data_url), Api::Responses, true));
+    for url in [
+        "",
+        "https://example.test/image.png",
+        "data:image/png;base64,",
+        "data:text/plain;base64,YQ==",
+        "data:image/png,YQ==",
+        "data:image/png;base64,!!==",
+        "data:image/png;base64,YQ==YQ==",
+        "data:image/png;base64,Yh==",
+    ] {
+        assert!(
+            !has_large_inline_image(&screenshot(url), Api::Responses, true),
+            "{url}"
+        );
+    }
+}
+
+fn upstream_body(api: Api) -> Value {
+    match api {
+        Api::Chat => json!({"id":"chat-test","object":"chat.completion","choices":[
+            {"index":0,"message":{"role":"assistant","content":TEXT},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12,"prompt_tokens_details":{"cached_tokens":0}}}),
+        Api::Responses => {
+            json!({"id":"resp-test","object":"response","status":"completed","created_at":1,
+            "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":TEXT}]}],
+            "usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12,"input_tokens_details":{"cached_tokens":0}}})
+        }
+        Api::Messages => {
+            json!({"id":"msg-test","type":"message","role":"assistant","stop_reason":"end_turn",
+            "content":[{"type":"text","text":TEXT}],"usage":{"input_tokens":10,"output_tokens":2,"cache_read_input_tokens":0}})
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn upstream_events(api: Api, done: Value) -> Vec<u8> {
+    let mut frames = Vec::new();
+    let mut add = |event, value| frames.extend(encode_event(event, &value));
+    match api {
+        Api::Chat => {
+            add(
+                "",
+                json!({"choices":[{"index":0,"delta":{"content":TEXT}}]}),
+            );
+            add(
+                "",
+                json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":done["usage"]}),
+            );
+            add("", json!("[DONE]"));
+        }
+        Api::Responses => {
+            add(
+                "response.output_text.delta",
+                json!({"type":"response.output_text.delta","delta":TEXT}),
+            );
+            add(
+                "response.completed",
+                json!({"type":"response.completed","response":done}),
+            );
+        }
+        Api::Messages => {
+            add(
+                "message_start",
+                json!({"type":"message_start","message":done}),
+            );
+            add(
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":TEXT}}),
+            );
+            add(
+                "message_delta",
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}),
+            );
+            add("message_stop", json!({"type":"message_stop"}));
+        }
+        _ => unreachable!(),
+    }
+    frames
+}
+
+type Seen = Arc<Mutex<Vec<Value>>>;
+
+async fn upstream(State(seen): State<Seen>, req: Request) -> Response {
+    let api = Api::from_endpoint(req.uri().path()).unwrap();
+    let body: Value =
+        serde_json::from_slice(&axum::body::to_bytes(req.into_body(), 8192).await.unwrap())
+            .unwrap();
+    let stream = body["stream"] == true;
+    seen.lock().unwrap().push(body);
+    let result = upstream_body(api);
+    if stream {
+        reply(
+            200,
+            &[("content-type", "text/event-stream")],
+            Body::from(upstream_events(api, result)),
+        )
+    } else {
+        use axum::response::IntoResponse;
+        Json(result).into_response()
+    }
+}
+
+fn payload(api: Api, image: Option<&str>, stream: bool) -> Value {
+    let data = format!("data:image/png;base64,{PNG}");
+    let url = image.unwrap_or(&data);
+    let part = match api {
+        Api::Chat => json!({"type":"image_url","image_url":{"url":url,"detail":"high"}}),
+        Api::Responses => json!({"type":"input_image","image_url":url,"detail":"high"}),
+        Api::Messages => json!({"type":"image","source":if image.is_some() {
+            json!({"type":"url","url":url})
+        } else { json!({"type":"base64","media_type":"image/png","data":PNG}) }}),
+        _ => unreachable!(),
+    };
+    let input = if api == Api::Responses {
+        "input"
+    } else {
+        "messages"
+    };
+    let mut body = json!({"model":"deepseek-4.1-flash","stream":stream,
+        input:[{"role":"user","content":[part]}]});
+    if api == Api::Responses {
+        body["store"] = json!(false);
+    }
+    body
+}
+
+#[tokio::test]
+async fn worker_without_remote_opt_in_blocks_fetch() {
+    let (origin, _origin) = fixture_origin(Duration::from_secs(3), MAX_BYTES).await;
+    let scratch = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = scratch.path().join("media.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    // An older worker does not send the capability header at all.
+    let worker = Router::new().route("/image/health", get(|| async { Json(json!({})) }));
+    let _worker = Task(tokio::spawn(async move {
+        axum::serve(listener, worker).await.unwrap()
+    }));
+    let bandwidth = Bandwidth::new(1_000_000_000);
+    let mut adapter = Adapter::new(true, false, socket.to_str().unwrap(), true)
+        .unwrap()
+        .with_bandwidth(Some(bandwidth.clone()));
+    adapter.https.as_mut().unwrap().fixture = Some(origin);
+    let mut body = payload(Api::Chat, Some(&format!("https://{HOST}/png")), false);
+    let original = body.clone();
+    let budget = Budget::new(128 * 1024 * 1024);
+    let err = adapter
+        .transform(
+            &mut body,
+            Api::Chat,
+            "worker",
+            Some(&"a".repeat(64)),
+            &mut budget.reservation(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.status, err.code.as_str()),
+        (503, "media_url_requires_isolated_worker")
+    );
+    assert_eq!(bandwidth.charged_bytes.load(Ordering::Relaxed), 0);
+    assert_eq!(body, original);
+}
+
+#[tokio::test]
+async fn deepseek_inline_pair_uses_extra_scratch_or_falls_back_to_serial() {
+    use crate::media::{DEEPSEEK_IMAGE_WIRE, DEEPSEEK_RESULT_SCRATCH};
+    let scratch = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = scratch.path().join("media.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let started = Arc::new(Semaphore::new(0));
+    let release = Arc::new(Semaphore::new(0));
+    let worker = Router::new()
+        .route("/image/v1/jobs", post(worker_submit))
+        .route(
+            "/image/v1/jobs/fixture",
+            get({
+                let (started, release) = (started.clone(), release.clone());
+                move || {
+                    let (started, release) = (started.clone(), release.clone());
+                    async move {
+                        started.add_permits(1);
+                        release.acquire().await.unwrap().forget();
+                        reply(204, &[("x-media-type", "image/png")], Body::empty())
+                    }
+                }
+            }),
+        );
+    let _worker = Task(tokio::spawn(async move {
+        axum::serve(listener, worker).await.unwrap()
+    }));
+    let mut adapter = Adapter::new(true, false, socket.to_str().unwrap(), false).unwrap();
+    // Use the separate expanded lane pool so concurrent fixture tests don't steal this lane.
+    adapter.expanded = true;
+    let one_scratch = PNG.len() + DEEPSEEK_RESULT_SCRATCH;
+    let output = 4 * DEEPSEEK_IMAGE_WIRE;
+    let scope = "a".repeat(64);
+    for (parallel, extra) in [(true, one_scratch), (false, one_scratch - 1)] {
+        let mut body = payload(Api::Chat, None, false);
+        let items = body["messages"][0]["content"].as_array_mut().unwrap();
+        items.push(items[0].clone());
+        let budget = Budget::new(output + one_scratch + extra);
+        let mut reservation = budget.reservation();
+        let (result, ()) = tokio::join!(
+            adapter.transform(
+                &mut body,
+                Api::Chat,
+                "worker",
+                Some(&scope),
+                &mut reservation
+            ),
+            async {
+                let started = &started;
+                let enter = |n| async move {
+                    tokio::time::timeout(Duration::from_secs(3), started.acquire_many(n))
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .forget();
+                };
+                if parallel {
+                    enter(2).await;
+                    assert_eq!(budget.used(), output + 2 * one_scratch);
+                    release.add_permits(2);
+                } else {
+                    for _ in 0..2 {
+                        enter(1).await;
+                        assert_eq!(budget.used(), output + one_scratch);
+                        release.add_permits(1);
+                    }
+                }
+            }
+        );
+        result.unwrap();
+        assert_eq!(budget.used(), output);
+    }
+}
+
+#[tokio::test]
+async fn ds41_admits_all_image_outputs_before_fetch_or_worker() {
+    let (origin, _origin) = fixture_origin(Duration::from_secs(3), MAX_BYTES).await;
+    let scratch = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = scratch.path().join("media.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let submissions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let worker_submissions = submissions.clone();
+    let worker = Router::new()
+        .route("/image/health", get(remote_worker_health))
+        .route(
+            "/image/v1/jobs",
+            post(move |req: Request| {
+                let submissions = worker_submissions.clone();
+                async move {
+                    submissions.fetch_add(1, Ordering::Relaxed);
+                    worker_submit(req).await
+                }
+            }),
+        )
+        .route(
+            "/image/v1/jobs/fixture",
+            get(|| async {
+                reply(
+                    200,
+                    &[("content-type", "image/png"), ("x-media-changed", "1")],
+                    Body::from(STANDARD.decode(PNG).unwrap()),
+                )
+            }),
+        );
+    let _worker = Task(tokio::spawn(async move {
+        axum::serve(listener, worker).await.unwrap()
+    }));
+    let bandwidth = Bandwidth::new(1_000_000_000);
+    let mut adapter = Adapter::new(true, false, socket.to_str().unwrap(), true)
+        .unwrap()
+        .with_bandwidth(Some(bandwidth.clone()));
+    adapter.https.as_mut().unwrap().fixture = Some(origin);
+    let scope = "a".repeat(64);
+    // The old fixed URL charge (160 MiB) fit, even with these inline parts.
+    let budget = Budget::new(164 * 1024 * 1024);
+    let build = |urls: usize, inline: usize| {
+        let mut body = payload(Api::Chat, None, false);
+        let content = body["messages"][0]["content"].as_array_mut().unwrap();
+        let inline_part = content.pop().unwrap();
+        let url_part = json!({
+            "type":"image_url",
+            "image_url":{"url":format!("https://{HOST}/png"),"detail":"high"}
+        });
+        content.extend(std::iter::repeat_n(url_part, urls));
+        content.extend(std::iter::repeat_n(inline_part, inline));
+        body
+    };
+    for (urls, inline) in [(MAX_IMAGES, 4), (0, 16)] {
+        let mut body = build(urls, inline);
+        let original = body.clone();
+        let ingress = serde_json::to_vec(&body).unwrap().len() * 8 + 65536;
+        let mut reservation = budget.reservation();
+        reservation.resize(ingress).unwrap();
+        let err = adapter
+            .transform(
+                &mut body,
+                Api::Chat,
+                "worker",
+                Some(&scope),
+                &mut reservation,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.status, err.code.as_str()),
+            (429, "gateway_capacity_exceeded")
+        );
+        assert_eq!(body, original);
+        assert_eq!(budget.used(), ingress);
+        assert_eq!(submissions.load(Ordering::Relaxed), 0);
+        assert_eq!(bandwidth.charged_bytes.load(Ordering::Relaxed), 0);
+    }
+    assert_eq!(budget.used(), 0);
+
+    for (urls, inline) in [(1, 1), (0, MAX_IMAGES + 1)] {
+        if urls == 0 {
+            // Inline images still work without HTTPS or a URL count limit.
+            adapter.https = None;
+        }
+        let before = submissions.load(Ordering::Relaxed);
+        let mut body = build(urls, inline);
+        let mut reservation = budget.reservation();
+        reservation
+            .resize(serde_json::to_vec(&body).unwrap().len() * 8 + 65536)
+            .unwrap();
+        adapter
+            .transform(
+                &mut body,
+                Api::Chat,
+                "worker",
+                Some(&scope),
+                &mut reservation,
+            )
+            .await
+            .unwrap();
+        assert_eq!(submissions.load(Ordering::Relaxed) - before, urls + inline);
+        let wire = transport::budget::serialize_request(body, reservation).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&wire).unwrap(),
+            build(0, urls + inline)
+        );
+        drop(wire);
+        assert_eq!(budget.used(), 0);
+    }
+}
+
+#[tokio::test]
+async fn remote_images_follow_the_inline_worker_capability() {
+    let (origin, _origin) = fixture_origin(Duration::from_secs(3), MAX_BYTES).await;
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let path = temp.path().join("media.sock");
+    let worker = Router::new()
+        .route("/image/health", get(remote_worker_health))
+        .route(
+            "/image/v1/jobs",
+            post(|req: Request| async {
+                assert_eq!(
+                    req.headers()["x-media-profile"],
+                    crate::media::REMOTE_IMAGE_PROFILE
+                );
+                worker_submit(req).await
+            }),
+        )
+        .route(
+            "/image/v1/jobs/fixture",
+            get(|| async {
+                reply(
+                    200,
+                    &[("content-type", "image/png"), ("x-media-changed", "1")],
+                    Body::from(STANDARD.decode(PNG).unwrap()),
+                )
+            }),
+        );
+    let listener = UnixListener::bind(&path).unwrap();
+    let _worker = Task(tokio::spawn(async move {
+        axum::serve(listener, worker).await.unwrap()
+    }));
+    let mut adapter = Adapter::new(true, false, path.to_str().unwrap(), true).unwrap();
+    adapter.https.as_mut().unwrap().fixture = Some(origin);
+    let budget = Budget::new(128 * 1024 * 1024);
+    let scope = "a".repeat(64);
+    let mut body = payload(Api::Chat, Some(&format!("https://{HOST}/png")), false);
+    body["model"] = json!("glm-5.3");
+    let original = body.clone();
+    let blocked = adapter
+        .transform(
+            &mut body,
+            Api::Chat,
+            "worker",
+            Some(&scope),
+            &mut budget.reservation(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(blocked.code, "media_url_not_supported");
+    assert_eq!(body, original);
+    body["model"] = json!("glm-5.3-flash");
+    adapter
+        .transform(
+            &mut body,
+            Api::Chat,
+            "worker",
+            Some(&scope),
+            &mut budget.reservation(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        body["messages"][0]["content"][0]["image_url"]["url"],
+        format!("data:image/png;base64,{PNG}")
+    );
+    let mut nested = json!({"model":"glm-5.3", "messages":[{"role":"user", "content":[{
+        "type":"tool_result", "tool_use_id":"t1", "content":[{"type":"document", "source":{"type":"content", "content":[{
+        "type":"image", "source":{"type":"url", "url":format!("https://{HOST}/png")}}]}}]}]}]});
+    assert_eq!(
+        adapter
+            .transform(
+                &mut nested,
+                Api::Messages,
+                "worker",
+                Some(&scope),
+                &mut budget.reservation()
+            )
+            .await
+            .unwrap_err()
+            .code,
+        "media_url_not_supported"
+    );
+    nested["model"] = json!("glm-5.3-flash");
+    adapter
+        .transform(
+            &mut nested,
+            Api::Messages,
+            "worker",
+            Some(&scope),
+            &mut budget.reservation(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        nested
+            .pointer("/messages/0/content/0/content/0/source/content/0/source/type")
+            .unwrap(),
+        "base64"
+    );
+    for root in ["input", "previous_input_messages"] {
+        let mut history = json!({"model":"glm-5.3-flash", root:[{
+            "type":"computer_call_output", "call_id":"c1", "output":{
+                "type":"computer_screenshot", "image_url":format!("https://{HOST}/png")}},{
+            "type":"custom_tool_call_output", "call_id":"c2", "output":[{
+                "type":"input_image", "image_url":format!("https://{HOST}/png")}]}]});
+        for i in 0..2 {
+            let mut single = json!({"model":"unregistered-model", root:[history[root][i].clone()]});
+            assert_eq!(
+                adapter
+                    .transform(
+                        &mut single,
+                        Api::Responses,
+                        "worker",
+                        Some(&scope),
+                        &mut budget.reservation()
+                    )
+                    .await
+                    .unwrap_err()
+                    .code,
+                "media_url_not_supported"
+            );
+        }
+        adapter
+            .transform(
+                &mut history,
+                Api::Responses,
+                "worker",
+                Some(&scope),
+                &mut budget.reservation(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            history[root][0]["output"]["image_url"],
+            format!("data:image/png;base64,{PNG}")
+        );
+        assert_eq!(
+            history[root][1]["output"][0]["image_url"],
+            format!("data:image/png;base64,{PNG}")
+        );
+    }
+}
+
+#[tokio::test]
+async fn ds41_urls_and_inline_images_have_equal_wire_payloads_on_all_three_protocols() {
+    let (origin, _origin) = fixture_origin(Duration::from_secs(3), MAX_BYTES).await;
+    let scratch = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = scratch.path().join("media.sock");
+    let worker = Router::new()
+        .route("/image/health", get(remote_worker_health))
+        .route("/image/v1/jobs", post(worker_submit))
+        .route(
+            "/image/v1/jobs/fixture",
+            get(|| async {
+                reply(
+                    200,
+                    &[("content-type", "image/png"), ("x-media-changed", "1")],
+                    Body::from(STANDARD.decode(PNG).unwrap()),
+                )
+            }),
+        );
+    let _worker = Task(tokio::spawn(async move {
+        axum::serve(UnixListener::bind(socket).unwrap(), worker)
+            .await
+            .unwrap()
+    }));
+    let seen = Seen::default();
+    let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend.local_addr().unwrap();
+    let backend_router = Router::new().fallback(upstream).with_state(seen.clone());
+    let _upstream = Task(tokio::spawn(async move {
+        axum::serve(backend, backend_router).await.unwrap()
+    }));
+    let bandwidth = Bandwidth::new(1_000_000_000);
+    let mut media = Adapter::new(
+        true,
+        false,
+        scratch.path().join("media.sock").to_str().unwrap(),
+        true,
+    )
+    .unwrap()
+    .with_bandwidth(Some(bandwidth.clone()));
+    media.https.as_mut().unwrap().fixture = Some(origin);
+    let mut rules: Rules = serde_json::from_str(include_str!(
+        "../../../../../configs/backend-bindings.loopback.json"
+    ))
+    .unwrap();
+    rules
+        .model_routes
+        .insert(MODEL.into(), json!(format!("http://{backend_addr}")));
+    rules.validate().unwrap();
+    let app = App {
+        moonshot_messages_path: false,
+        reasoning_keys: None,
+        prompt_edge_identity: None,
+        tls_callers: None,
+        ledger: None,
+        node: "test".into(),
+        callers: None,
+        failure_log: None,
+        failure_log_unavailable: false,
+        legacy_cache: None,
+        rules: arc_swap::ArcSwap::from_pointee(rules),
+        client: reqwest::Client::builder().no_proxy().build().unwrap(),
+        media,
+        history: None,
+        history_models: Default::default(),
+        tenant: "fixture".into(),
+        key: vec![0; 32],
+        body_budget: Budget::new(320 * 1024 * 1024),
+        stream_budget: Budget::new(16 * 1024 * 1024),
+        inflight: transport::Inflight::new(4),
+        cpu: Arc::new(Semaphore::new(4)),
+        metrics: Default::default(),
+        workers: 1,
+        rules_path: Default::default(),
+        bandwidth: Some(bandwidth.clone()),
+    };
+    let shim = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let shim_addr = shim.local_addr().unwrap();
+    let router = transport::router(Arc::new(app)).into_make_service_with_connect_info::<Peer>();
+    let _gateway = Task(tokio::spawn(async move {
+        axum::serve(LimitedListener::new(shim, 16), router)
+            .await
+            .unwrap()
+    }));
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    for (api, include_image, stream) in [
+        (Api::Chat, false),
+        (Api::Messages, false),
+        (Api::Responses, false),
+        (Api::Responses, true),
+    ]
+    .into_iter()
+    .flat_map(|(api, include)| [(api, include, false), (api, include, true)])
+    {
+        let endpoint = format!("http://{shim_addr}/v1/{}", api.endpoint());
+        let request_body = |image: Option<&str>| {
+            let mut body = payload(api, image, stream);
+            if include_image {
+                body["include"] = json!(["message.input_image.image_url"]);
+            }
+            body
+        };
+        let url = format!("https://{HOST}/redirect");
+        for image in [None, Some(url.as_str())] {
+            let resp = client
+                .post(&endpoint)
+                .json(&request_body(image))
+                .header("authorization", "Bearer fixture-secret")
+                .header("cookie", "fixture=secret")
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status();
+            let body = resp.text().await.unwrap();
+            assert_eq!(status, StatusCode::OK, "{api:?} {stream}: {body}");
+            assert!(body.contains(TEXT), "{body}");
+            if stream {
+                assert!(
+                    body.contains(match api {
+                        Api::Chat => "data: [DONE]",
+                        Api::Responses => "event: response.completed",
+                        _ => "event: message_stop",
+                    }),
+                    "{body}"
+                );
+            }
+        }
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(
+                seen[seen.len() - 2],
+                seen[seen.len() - 1],
+                "{api:?} {stream}"
+            );
+            assert!(!seen.last().unwrap().to_string().contains(HOST));
+            if include_image {
+                assert_eq!(
+                    seen.last().unwrap()["include"],
+                    json!(["message.input_image.image_url"])
+                );
+            }
+        }
+        let before = seen.lock().unwrap().len();
+        let bad = format!("https://{HOST}/bad-image?secret=never-echo");
+        let body = request_body(Some(&bad));
+        let received = serde_json::to_vec(&body).unwrap().len();
+        let charged = bandwidth.charged_bytes.load(Ordering::Relaxed);
+        let failed = client.post(&endpoint).json(&body).send().await.unwrap();
+        let status = failed.status();
+        let raw = failed.text().await.unwrap();
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{api:?}: {raw}");
+        assert!(
+            raw.contains("invalid media") && !raw.contains("never-echo"),
+            "{raw}"
+        );
+        assert_eq!(seen.lock().unwrap().len(), before);
+        assert_eq!(
+            bandwidth.charged_bytes.load(Ordering::Relaxed) - charged,
+            (received + b"not a PNG".len()) as u64
+        );
+    }
+}

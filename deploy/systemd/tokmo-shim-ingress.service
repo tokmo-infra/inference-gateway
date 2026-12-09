@@ -6,6 +6,7 @@ After=network.target
 Type=simple
 User=shim
 Group=shim
+SupplementaryGroups=shim-media-sock
 WorkingDirectory=/opt/shim-ingress
 Environment=SHIM_HOME=/opt/shim-ingress/current
 Environment=SHIM_INGRESS_IMPLEMENTATION=rust

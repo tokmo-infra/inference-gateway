@@ -2,6 +2,8 @@
 
 Review material only. The default rollout stays on the existing media profile. Pair a verified capacity-aware Rust gateway with a verified capacity-aware Python Worker, both using the same profile env and the new private worker socket. Keep the env scoped to those units; it is not a global default or a live rollout directive. A legacy executable is not an acceptable target even if systemd accepts the env file.
 
+This preset shares the gateway UID and supports inline media only. Keep `SHIM_MEDIA_REMOTE_IMAGES=0` in the gateway profile. The 64-slot worker rejects `--allow-remote-images` and advertises `remote_images: false` on `/image/health`. Remote image decoding requires the separate, isolated media service.
+
 | Limit | Current default | Candidate |
 |---|---:|---:|
 | Python image workers / generic queue | 16 / 8 | 64 / 32 |

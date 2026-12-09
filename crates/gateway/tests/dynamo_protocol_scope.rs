@@ -89,6 +89,7 @@ async fn generic_dynamo_binding_adapts_protocol_without_inheriting_ds_policy() {
         failure_log_unavailable: false,
         legacy_cache: None,
         rules: arc_swap::ArcSwap::from_pointee(rules),
+        selected_origin_check: None,
         client: client.clone(),
         media: media::Adapter::new(false, false, "", false).unwrap(),
         history: None,

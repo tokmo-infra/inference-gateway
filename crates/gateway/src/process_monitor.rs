@@ -189,6 +189,7 @@ impl Process {
         let callers = app.callers.as_ref().map(|c| c.load().caller_count());
         let mut h = json!({
             "version": self.version, "routes": r.model_routes, "default_route": r.default_route,
+            "hot_backend_generation": r.hot_backend_origins.as_ref().map(|o| o.generation),
             // The legacy field is the successful load time, not stat(2) mtime.
             "rules_mtime": f.rules.at.and_then(seconds), "rules_ok": f.rules.loads > 0,
             "rules_error": f.rules.error, "callers_n": callers, "callers_ok": f.callers.loads > 0,

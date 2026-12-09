@@ -215,6 +215,14 @@ impl Binding {
     }
 }
 
+/// Optional operator approval of additional literal backend origins for this rules snapshot.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HotBackendOrigins {
+    pub generation: u64,
+    pub models: std::collections::BTreeMap<String, Vec<String>>,
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct Rules {
     #[serde(default)]
@@ -228,6 +236,7 @@ pub struct Rules {
     pub default_route: Option<String>,
     #[serde(default)]
     pub responses_prompt_registry: crate::protocol::prompt_registry::Registry,
+    pub hot_backend_origins: Option<HotBackendOrigins>,
     #[serde(flatten)]
     pub legacy: Map<String, Value>,
 }

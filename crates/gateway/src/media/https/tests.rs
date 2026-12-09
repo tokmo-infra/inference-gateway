@@ -1040,6 +1040,7 @@ async fn ds41_urls_and_inline_images_have_equal_wire_payloads_on_all_three_proto
         failure_log_unavailable: false,
         legacy_cache: None,
         rules: arc_swap::ArcSwap::from_pointee(rules),
+        selected_origin_check: None,
         client: reqwest::Client::builder().no_proxy().build().unwrap(),
         media,
         history: None,

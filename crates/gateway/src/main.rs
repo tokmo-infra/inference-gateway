@@ -64,7 +64,10 @@ fn key(name: &str) -> Result<Vec<u8>, Error> {
     Ok(data)
 }
 fn load_rules(path: &Path, candidate: Option<&Candidate>) -> Result<Rules, Error> {
-    let data = std::fs::read(path)?;
+    let data = match candidate {
+        Some(candidate) => candidate.read_rules(path)?,
+        None => std::fs::read(path)?,
+    };
     let rules: Rules = serde_json::from_slice(&data)?;
     rules.validate()?;
     // Unported legacy routes must fail at startup, never silently select another model.
@@ -80,6 +83,8 @@ fn load_rules(path: &Path, candidate: Option<&Candidate>) -> Result<Rules, Error
     }
     if let Some(candidate) = candidate {
         candidate.rules(&rules)?;
+    } else if rules.hot_backend_origins.is_some() {
+        return Err("hot backend origins require primary-standby mode".into());
     }
     Ok(rules)
 }
@@ -431,6 +436,14 @@ async fn run(
         tls_policy,
     } = ingress_inputs(candidate.as_deref(), plan.as_ref())?;
     let unified = callers.is_some();
+    let canary = candidate.as_ref().and_then(|c| c.canary()).cloned();
+    if canary.is_some() && (wg_history_domain.is_some() || legacy_cache.is_some()
+        || legacy_monitor.is_some() || env("SHIM_HISTORY_ENABLE", "0") != "0"
+        || std::env::var_os("SHIM_HISTORY_AUTHORITY_SOCKET").is_some()
+        || env("SHIM_MEDIA_ENABLE", "0") != "0" || env("SHIM_FAILURE_LOG_ENABLE", "1") != "0")
+    {
+        return Err("maintenance canary cannot attach history, legacy monitor/cache, media, or failure archive".into());
+    }
     if let Some((c, plan)) = candidate.as_deref().zip(plan.as_ref()) {
         if !unified {
             return Err("primary-standby requires caller policies".into());
@@ -530,6 +543,10 @@ async fn run(
         rules: arc_swap::ArcSwap::from_pointee(rules),
         reasoning_keys: tokmo_gateway::protocol::reasoning_tokens::Keys::from_env()?,
         prompt_edge_identity: tokmo_gateway::protocol::prompt_registry::EdgeIdentity::from_env()?,
+        selected_origin_check: candidate.clone().map(|candidate| {
+            Box::new(move |selected: &str| candidate.verify_selected_origin(selected))
+                as transport::SelectedOriginCheck
+        }),
         client: client(10)?,
         media: media::Adapter::new(
             env("SHIM_MEDIA_ENABLE", "0") == "1",
@@ -853,10 +870,10 @@ async fn run(
         .transpose()?
         .map(|addr| addr.port());
     if let Some((tls, (limits, timeouts))) = tls.zip(tls_policy) {
-        let router = guarded(transport::public_router(
-            app.clone(),
-            transport::ingress::Listener::Tls,
-        ));
+        let router = guarded(match canary {
+            Some(canary) => transport::maintenance_canary::router(app.clone(), canary),
+            None => transport::public_router(app.clone(), transport::ingress::Listener::Tls),
+        });
         let router = if legacy_monitor.is_some() {
             let state = health.clone();
             let app = app.clone();
@@ -933,11 +950,11 @@ async fn run(
     };
     let monitor = async {
         if let Some((candidate, plan)) = candidate.as_deref().zip(plan.as_ref())
-            && candidate.is_serving()
+            && candidate.monitors_running()
         {
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
-                if let Err(err) = candidate.verify_interfaces(plan) {
+                if let Err(err) = candidate.verify_running(plan, &app.rules.load()) {
                     break Err(format!(
                         "primary-standby ownership or listener locality lost: {err}"
                     )

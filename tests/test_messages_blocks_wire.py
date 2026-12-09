@@ -61,6 +61,7 @@ def test_parallel_messages_blocks(rust_environment, monkeypatch, count, stop_rev
 
 @pytest.mark.parametrize('implementation', ['python', 'rust'])
 @pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('disable_thinking', [False, True])
 @pytest.mark.parametrize('reason,matched,stops', [
     ('stop_sequence', 'STOP', ['STOP']),
     ('stop_sequence', '终止', ['UNMATCHED', '终止']),
@@ -68,7 +69,7 @@ def test_parallel_messages_blocks(rust_environment, monkeypatch, count, stop_rev
     ('max_tokens', None, ['STOP']),
     ('tool_use', None, ['STOP']),
 ])
-def test_messages_preserves_engine_stop_pair(tmp_path, monkeypatch, implementation, stream, reason, matched, stops):
+def test_messages_preserves_engine_stop_pair(tmp_path, monkeypatch, implementation, stream, disable_thinking, reason, matched, stops):
     """The gateway must preserve the backend's actual reason and matched string."""
     terminal = {'stop_reason': reason, 'stop_sequence': matched}
     usage = {'input_tokens': 10, 'output_tokens': 3}
@@ -80,6 +81,7 @@ def test_messages_preserves_engine_stop_pair(tmp_path, monkeypatch, implementati
     async def backend(request):
         body = await request.json()
         assert body['stop_sequences'] == stops
+        assert body.get('thinking') == ({'type': 'disabled'} if disable_thinking else None)
         if not stream:
             return web.json_response(message)
         frames = [
@@ -109,6 +111,8 @@ def test_messages_preserves_engine_stop_pair(tmp_path, monkeypatch, implementati
             async with client:
                 body = payload('messages', stream)
                 body['stop_sequences'] = stops
+                if disable_thinking:
+                    body['thinking'] = {'type': 'disabled'}
                 response = await client.post('/v1/messages', json=body)
                 raw = await response.text()
                 assert response.status == 200, raw

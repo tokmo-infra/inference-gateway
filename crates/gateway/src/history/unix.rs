@@ -1,12 +1,12 @@
 //! Local Responses history authority. Ingress still authenticates callers and derives scopes.
 use super::{
-    LocalHistory, MAX_HISTORY, Result, digest, full, is_hex, missing, parse_id, too_large,
+    LocalHistory, MAX_HISTORY, Result, conversations, digest, full, is_hex, missing, parse_id, too_large,
     unavailable, valid_node, verify,
 };
 use crate::wg_history_domain::Domain;
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     fs::{self, File, OpenOptions},
     future::Future,
@@ -29,6 +29,12 @@ const MAGIC: [u8; 4] = *b"THA1";
 const TIMEOUT: Duration = Duration::from_secs(12);
 const LIMIT: usize = MAX_HISTORY + 8192;
 const SLOTS: usize = 4;
+const CONVERSATION_INPUT: usize = 4 * 1024 * 1024 + 8192;
+pub(super) const CONVERSATION_TRANSCRIPT: usize = 16 * 1024 * 1024;
+const CONVERSATION_REPLAY: usize = CONVERSATION_TRANSCRIPT + 8192;
+const CONVERSATION_OUTPUT: usize = 16 * 1024 * 1024;
+const CONVERSATION_SLOTS: usize = 8;
+const CONVERSATION_LEASE: Duration = Duration::from_secs(900);
 const SEAL: &str = ".history-authority-v1";
 
 /// CreateNew never adopts a directory. Existing never creates a database or seal.
@@ -58,6 +64,27 @@ struct Request {
 enum Response {
     Ok(Value),
     Error(u16),
+    ConversationError(u16, String, String),
+}
+
+fn conversation_result(reply: Response) -> Result<Value> {
+    match reply {
+        Response::Ok(value) => Ok(value),
+        Response::ConversationError(404, _, _) => Err(conversations::not_found()),
+        Response::ConversationError(409, code, message) => Err(crate::error::ApiError {
+            status: 409,
+            code: match code.as_str() {
+                "conversation_busy" => "conversation_busy",
+                "idempotency_conflict" => "idempotency_conflict",
+                _ => "conversation_conflict",
+            }.into(),
+            message,
+            param: None,
+        }),
+        Response::Error(413) | Response::ConversationError(413, _, _) => Err(too_large()),
+        Response::Error(507) | Response::ConversationError(507, _, _) => Err(full()),
+        _ => Err(unavailable()),
+    }
 }
 
 struct Auth(String);
@@ -169,8 +196,11 @@ fn private_file(path: &Path, create: bool, write: bool, exclusive: bool) -> io::
 }
 
 async fn recv(io: &mut UnixStream) -> io::Result<Vec<u8>> {
+    recv_bounded(io, LIMIT).await
+}
+async fn recv_bounded(io: &mut UnixStream, limit: usize) -> io::Result<Vec<u8>> {
     let size = io.read_u32().await? as usize;
-    if size == 0 || size > LIMIT {
+    if size == 0 || size > limit {
         return Err(io::ErrorKind::InvalidData.into());
     }
     let mut bytes = vec![0; size];
@@ -186,6 +216,22 @@ pub(super) struct Client {
     socket: PathBuf,
     auth: Auth,
     slots: Semaphore,
+    pub(super) conversations: bool,
+}
+
+pub(super) struct ConversationSocket(UnixStream);
+
+impl ConversationSocket {
+    pub(super) async fn commit(&mut self, output: Value) -> Result<()> {
+        let bytes = serde_json::to_vec(&output).map_err(|_| unavailable())?;
+        if bytes.len() > CONVERSATION_OUTPUT { return Err(too_large()); }
+        let reply = timeout(TIMEOUT, async {
+            send(&mut self.0, &bytes).await?;
+            recv_bounded(&mut self.0, 4096).await
+        }).await.map_err(|_| unavailable())?.map_err(|_| unavailable())?;
+        conversation_result(serde_json::from_slice(&reply).map_err(|_| unavailable())?)?;
+        Ok(())
+    }
 }
 impl Client {
     pub(super) fn new(
@@ -198,7 +244,42 @@ impl Client {
             socket,
             auth: Auth::new(&owner, key, identity)?,
             slots: Semaphore::new(SLOTS),
+            conversations: false,
         })
+    }
+
+    async fn connect(&self) -> io::Result<UnixStream> {
+        // Validate on every connection, including after an authority restart.
+        let path = private_path(&self.socket)?;
+        socket_metadata(&path)?;
+        let mut io = UnixStream::connect(path).await?;
+        if !peer_ok(&io) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        self.auth.authenticate_server(&mut io).await?;
+        Ok(io)
+    }
+
+    pub(super) async fn begin(&self, args: Vec<Value>, memory: &mut Option<crate::transport::budget::Reservation>) -> Result<(ConversationSocket, Vec<Value>)> {
+        let bytes = serde_json::to_vec(&Request { op: "conv_begin".into(), args })
+            .map_err(|_| unavailable())?;
+        if bytes.len() > CONVERSATION_INPUT { return Err(too_large()); }
+        let (io, reply) = timeout(TIMEOUT, async {
+            let _slot = self.slots.acquire().await.map_err(|_| unavailable())?;
+            let mut io = self.connect().await.map_err(|_| unavailable())?;
+            send(&mut io, &bytes).await.map_err(|_| unavailable())?;
+            let size = io.read_u32().await.map_err(|_| unavailable())? as usize;
+            if size == 0 || size > CONVERSATION_REPLAY { return Err(unavailable()); }
+            if let Some(reservation) = memory.as_mut() { reservation.resize(65536 + size * 32)?; }
+            let mut reply = vec![0; size];
+            io.read_exact(&mut reply).await.map_err(|_| unavailable())?;
+            Ok((io, reply))
+        }).await.map_err(|_| unavailable())??;
+        let value = conversation_result(serde_json::from_slice(&reply).map_err(|_| unavailable())?)?;
+        match value {
+            Value::Array(items) => Ok((ConversationSocket(io), items)),
+            _ => Err(unavailable()),
+        }
     }
     pub(super) async fn call(&self, op: &str, args: Vec<Value>) -> Result<Value> {
         let deadline = tokio::time::Instant::now() + TIMEOUT;
@@ -215,21 +296,16 @@ impl Client {
             return Err(too_large());
         }
         let result = tokio::time::timeout_at(deadline, async {
-            // Validate on every connection, including after an authority restart.
-            let path = private_path(&self.socket)?;
-            socket_metadata(&path)?;
-            let mut io = UnixStream::connect(path).await?;
-            if !peer_ok(&io) {
-                return Err(io::ErrorKind::PermissionDenied.into());
-            }
-            self.auth.authenticate_server(&mut io).await?;
+            let mut io = self.connect().await?;
             send(&mut io, &bytes).await?;
             recv(&mut io).await
         })
         .await
         .map_err(|_| unavailable())?
         .map_err(|_| unavailable())?;
-        match serde_json::from_slice(&result).map_err(|_| unavailable())? {
+        let reply = serde_json::from_slice(&result).map_err(|_| unavailable())?;
+        if op.starts_with("conv_") { return conversation_result(reply); }
+        match reply {
             Response::Ok(value) if op != "hello" || value.as_u64() == Some(1) => Ok(value),
             Response::Error(404) => Err(missing()),
             Response::Error(413) => Err(too_large()),
@@ -383,6 +459,7 @@ impl Authority {
 
     pub async fn serve_until(self, shutdown: impl Future<Output = ()>) -> io::Result<()> {
         let slots = Arc::new(Semaphore::new(SLOTS));
+        let conversation_slots = Arc::new(Semaphore::new(CONVERSATION_SLOTS));
         let mut tasks = JoinSet::new();
         let mut tick = tokio::time::interval(Duration::from_secs(30));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -414,8 +491,9 @@ impl Authority {
                     };
                     if peer_ok(&io) {
                         let (auth, store, owner) = (self.auth.clone(), self.store.clone(), self.owner.clone());
+                        let conversation_slots = conversation_slots.clone();
                         tasks.spawn(async move {
-                            let _ = serve_one(io, auth, store, owner, slot).await;
+                            let _ = serve_one(io, auth, store, owner, slot, conversation_slots).await;
                         });
                     }
                 }
@@ -433,6 +511,7 @@ async fn serve_one(
     store: Arc<Mutex<Store>>,
     owner: Arc<str>,
     slot: tokio::sync::OwnedSemaphorePermit,
+    conversation_slots: Arc<Semaphore>,
 ) -> io::Result<()> {
     let bytes = timeout(TIMEOUT, async {
         auth.authenticate_client(&mut io).await?;
@@ -441,11 +520,34 @@ async fn serve_one(
     .await??;
     // Once received, dispatch owns the permit and the DB even if the client
     // disconnects or times out. Never try a second writer or replay the write.
+    let (request, slot) = tokio::task::spawn_blocking(move || {
+        let request = serde_json::from_slice::<Request>(&bytes);
+        (request, slot)
+    }).await?;
+    if request.as_ref().is_ok_and(|request| request.op == "conv_begin") {
+        let args = request.expect("validated request").args;
+        let lease_slot = match conversation_slots.try_acquire_owned() {
+            Ok(slot) => slot,
+            Err(_) => {
+                let (result, _slot) = tokio::task::spawn_blocking(move || {
+                    let result = begin_arguments(args).and_then(|(access, retry, _)| {
+                        store.lock().map_err(|_| unavailable())?.db.check_conversation_conflict(&access, &retry)?;
+                        Err(unavailable())
+                    });
+                    (result, slot)
+                }).await?;
+                return send_conversation_reply(&mut io, result).await;
+            }
+        };
+        drop(slot);
+        return serve_conversation(&mut io, store, args, lease_slot).await;
+    }
     let (bytes, _slot) = tokio::task::spawn_blocking(move || {
-        let result = serde_json::from_slice(&bytes)
-            .map_err(|_| unavailable())
-            .and_then(|request| dispatch(&store, &owner, request));
-        let reply = result.map_or_else(|e| Response::Error(e.status), Response::Ok);
+        let is_conversation = request.as_ref().is_ok_and(|req| req.op.starts_with("conv_"));
+        let result = request.map_err(|_| unavailable()).and_then(|req| dispatch(&store, &owner, req));
+        let reply = if is_conversation { conv_reply(result) } else {
+            result.map_or_else(|e| Response::Error(e.status), Response::Ok)
+        };
         let mut bytes = serde_json::to_vec(&reply)?;
         if bytes.len() > LIMIT {
             bytes = serde_json::to_vec(&Response::Error(413))?;
@@ -456,10 +558,86 @@ async fn serve_one(
     timeout(TIMEOUT, send(&mut io, &bytes)).await?
 }
 
+fn conv_reply(result: Result<Value>) -> Response {
+    result.map_or_else(|error| Response::ConversationError(error.status, error.code, error.message), Response::Ok)
+}
+
+async fn send_conversation_reply(io: &mut UnixStream, result: Result<Value>) -> io::Result<()> {
+    let raw = serde_json::to_vec(&conv_reply(result))?;
+    if raw.len() > CONVERSATION_REPLAY {
+        let error = serde_json::to_vec(&conv_reply(Err(too_large())))?;
+        return timeout(TIMEOUT, send(io, &error)).await?;
+    }
+    timeout(TIMEOUT, send(io, &raw)).await?
+}
+
+fn begin_arguments(args: Vec<Value>) -> Result<(conversations::Access, String, Vec<Value>)> {
+    let [id, owner, scope, model, retry, items]: [Value; 6] = args.try_into().map_err(|_| unavailable())?;
+    let id = id.as_str().filter(|v| conversations::valid_id(v)).ok_or_else(conversations::not_found)?;
+    let owner = owner.as_str().filter(|v| is_hex(v, 64)).ok_or_else(unavailable)?;
+    let scope = scope.as_str().filter(|v| is_hex(v, 64)).ok_or_else(unavailable)?;
+    let model = model.as_str().filter(|v| !v.is_empty() && v.len() <= 256).ok_or_else(unavailable)?;
+    let retry = retry.as_str().filter(|v| is_hex(v, 64)).ok_or_else(unavailable)?;
+    let Value::Array(items) = items else { return Err(unavailable()); };
+    Ok((conversations::Access { id:id.into(), owner:owner.into(), scope:scope.into(), model:model.into() },
+        retry.into(), items))
+}
+
+async fn serve_conversation(
+    io: &mut UnixStream,
+    store: Arc<Mutex<Store>>,
+    args: Vec<Value>,
+    slot: tokio::sync::OwnedSemaphorePermit,
+) -> io::Result<()> {
+    let db = store.clone();
+    let prepared = tokio::task::spawn_blocking(move || {
+        let result = begin_arguments(args).and_then(|(access, retry, items)| {
+            db.lock().map_err(|_| unavailable())?.db.prepare_conversation_snapshot(
+                access, items, None, Some(retry),
+            )
+        });
+        (result, slot)
+    }).await?;
+    let (pending, replay) = match prepared.0 {
+        Ok(pair) => pair,
+        Err(error) => return send_conversation_reply(io, Err(error)).await,
+    };
+    send_conversation_reply(io, Ok(Value::Array(replay))).await?;
+    // The socket owns the lease. EOF, cancellation, or a timeout drops it.
+    // The attempted idempotency key stays in SQLite even without a commit.
+    let raw = timeout(CONVERSATION_LEASE, recv_bounded(io, CONVERSATION_OUTPUT)).await??;
+    let slot = prepared.1;
+    let (result, _slot) = tokio::task::spawn_blocking(move || {
+        let result = serde_json::from_slice::<Value>(&raw).map_err(|_| unavailable()).and_then(|output| {
+            if !output.is_array() { return Err(unavailable()); }
+            store.lock().map_err(|_| unavailable())?.db.commit_conversation(&pending, output)?;
+            Ok(Value::Null)
+        });
+        (result, slot)
+    }).await?;
+    send_conversation_reply(io, result).await
+}
+
 fn dispatch(store: &Mutex<Store>, owner: &str, request: Request) -> Result<Value> {
     let Request { op, args } = request;
     if op == "hello" && args.is_empty() {
         return Ok(Value::from(1));
+    }
+    match (op.as_str(), args.as_slice()) {
+        ("conv_cap", []) => return Ok(json!(1)),
+        ("conv_get", [id, principal]) => {
+            let id = id.as_str().filter(|v| conversations::valid_id(v)).ok_or_else(conversations::not_found)?;
+            let principal = principal.as_str().filter(|v| is_hex(v, 64)).ok_or_else(unavailable)?;
+            return store.lock().map_err(|_| unavailable())?.db.conversation_summary(id, principal);
+        }
+        ("conv_create", [principal, metadata, retry]) => {
+            let principal = principal.as_str().filter(|v| is_hex(v, 64)).ok_or_else(unavailable)?;
+            if !metadata.is_object() || (!retry.is_null() && !retry.as_str().is_some_and(|v| is_hex(v, 64))) {
+                return Err(unavailable());
+            }
+            return store.lock().map_err(|_| unavailable())?.db.insert_keyed(principal, metadata.clone(), vec![], retry.as_str());
+        }
+        _ => ()
     }
     if !(matches!(op.as_str(), "room" | "read") && args.len() == 3
         || op == "write" && args.len() == 6)

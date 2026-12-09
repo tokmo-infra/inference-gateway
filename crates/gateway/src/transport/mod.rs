@@ -1,5 +1,6 @@
 pub mod bandwidth;
 pub mod budget;
+mod conversations;
 pub mod failure_log;
 pub mod failure_reason;
 pub mod http_accept;
@@ -508,6 +509,9 @@ pub fn public_router(app: Arc<App>, listener: ingress::Listener) -> Router {
             post(moonshot_messages)
         };
         router = router.route("/anthropic/v1/messages", messages);
+    }
+    if listener == ingress::Listener::Tls && app.callers.is_some() {
+        router = router.merge(conversations::routes());
     }
     router.layer(Extension(listener)).with_state(app)
 }
@@ -1165,6 +1169,16 @@ async fn process_inner(
     if let Some(canary) = canary {
         canary.check(&mut body, &parts.uri)?;
     }
+    let managed_conversation = api == Api::Responses && !body["conversation"].is_null();
+    let conversation_retry = if managed_conversation {
+        let authorized = caller.as_ref().is_some_and(|c| c.listener == ingress::Listener::Tls
+            && c.auth == "key" && !c.ephemeral() && !c.legacy_binding_cache()
+            && c.history_channel().is_none() && c.path_allowed(conversations::COLLECTION_PATH));
+        if !authorized { return Err(history::missing()); }
+        if parts.uri.query().is_some() { return Err(ApiError::invalid("conversation", "Query parameters are not supported.")); }
+        conversations::validate_turn(&mut body, obs.inbytes)?;
+        history::conversation_retry::tokmo_key(&parts.headers, true)?
+    } else { None };
     let anonymous = caller
         .as_ref()
         .is_some_and(ingress::VerifiedCaller::ephemeral);
@@ -1196,6 +1210,9 @@ async fn process_inner(
             message: "This endpoint is not enabled for this model.".into(),
             param: None,
         });
+    }
+    if managed_conversation && binding.history_owner(&model) != "shim" {
+        return Err(history::unavailable());
     }
     // Authenticate and authorize the method/path, model and binding first. A
     // query is an upstream protocol option, never an input to route selection.
@@ -1365,15 +1382,24 @@ async fn process_inner(
             }
         }
     }
-    let deadline = binding
+    let mut deadline = binding
         .timeout_seconds
         .map(|t| obs.start + Duration::from_secs_f64(t));
+    if managed_conversation {
+        let seconds = if body["stream"] == true { 880 } else { 90 };
+        let limit = obs.start + Duration::from_secs(seconds);
+        deadline = Some(deadline.map_or(limit, |d| d.min(limit)));
+    }
     let idle = (family == Family::Kimi).then(|| Duration::from_secs(900));
-    let preparation_deadline = match (deadline, idle) {
+    let mut preparation_deadline = match (deadline, idle) {
         (Some(d), Some(idle)) => Some(d.min(obs.start + idle)),
         (None, Some(idle)) => Some(obs.start + idle),
         (d, _) => d,
     };
+    if managed_conversation {
+        let limit = obs.start + Duration::from_secs(60);
+        preparation_deadline = Some(preparation_deadline.map_or(limit, |d| d.min(limit)));
+    }
     let mut scope = backends::BindingScope::new(tenant, &app.key);
     if legacy_cache {
         scope.legacy_cache = Some(app.legacy_cache.as_ref().ok_or_else(ApiError::backend)?);
@@ -1462,7 +1488,16 @@ async fn process_inner(
             }
         }
         let mut turn = None;
-        if api == Api::Responses && !anonymous_response {
+        if managed_conversation {
+            let caller = caller.as_ref().ok_or_else(history::unavailable)?;
+            let cluster = app.history.as_ref().filter(|c| c.supports_conversations()
+                && (app.history_models.contains("*") || app.history_models.contains(&model.to_lowercase())))
+                .ok_or_else(history::unavailable)?;
+            let owner = conversations::owner(&app, caller, cluster)?;
+            let scope = cluster.contract_scope(&bound.scope);
+            bound.headers.remove("idempotency-key");
+            turn = Turn::prepare_managed(cluster.clone(), &mut body, &model, &owner, &scope, Some(app.body_budget.reservation()),conversation_retry).await?;
+        } else if api == Api::Responses && !anonymous_response {
             // Native backends may use a shared history. Only public Shim-owned
             // history has a verified per-channel authorization boundary.
             if caller.is_some() && binding.history_owner(&model) == "backend" {
@@ -1670,7 +1705,11 @@ async fn process_inner(
         .prepared(&body, api, binding.target == Target::Router);
     let include = body["stream_options"]["include_usage"] == true;
     let has_media = has_media || media::has_payload(&body, api, ds41_responses);
-    let payload = cpu(&app, move || budget::serialize_request(body, reservation)).await?;
+    let replay_guard = turn.as_ref().and_then(Turn::serialization_guard);
+    let payload = cpu(&app, move || {
+        let _replay_guard = replay_guard;
+        budget::serialize_request(body, reservation)
+    }).await?;
     app.metrics.observe(2, obs.start.elapsed());
     let sent = Instant::now();
     let upstream = up.trim_end_matches('/');
@@ -1783,6 +1822,10 @@ async fn process_inner(
         headers.insert("x-shim-route", header(&up));
     }
     if !status.is_success() {
+        if managed_conversation && matches!(status, StatusCode::NOT_FOUND | StatusCode::CONFLICT) {
+            // Only the authority may report missing conversations or turn conflicts.
+            return Err(history::unavailable());
+        }
         obs.diagnostic.stage = "upstream_http_error";
         let (raw, clipped) = read_response(
             &mut upstream,
@@ -1837,6 +1880,12 @@ async fn process_inner(
         .get("content-type")
         .and_then(|s| s.to_str().ok())
         .is_some_and(|s| s.to_ascii_lowercase().starts_with("text/event-stream"));
+    if managed_conversation {
+        let mime = upstream.headers().get("content-type").and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next()).unwrap_or("").trim();
+        let expected = if obs.stream { "text/event-stream" } else { "application/json" };
+        if status != StatusCode::OK || !mime.eq_ignore_ascii_case(expected) { return Err(ApiError::backend()); }
+    }
     let kimi_stateless = api == Api::Responses
         && family == Family::Kimi
         && binding.history_owner(&model) == "stateless";
@@ -1886,7 +1935,7 @@ async fn process_inner(
     let (raw, _) = read_response(
         &mut upstream,
         &obs.id,
-        64 * 1024 * 1024,
+        (if managed_conversation { 16 } else { 64 }) * 1024 * 1024,
         deadline,
         idle,
         Some(&mut reservation),
@@ -1945,17 +1994,29 @@ async fn process_inner(
     let old_id = obs.usage.up_id.take();
     obs.usage = measured;
     obs.usage.up_id = obs.usage.up_id.take().or(old_id);
-    if let Some(turn) = turn {
+    if let Some(turn) = turn.as_ref() {
         turn.project(&mut value)?;
-        wait(deadline, turn.persist(&value)).await?;
+        if !managed_conversation {
+            wait(deadline, turn.persist(&value)).await?;
+        }
     } else if api == Api::Responses && shim_history {
         value["store"] = json!(false);
         value["previous_response_id"] = Value::Null;
     }
-    let data = cpu(&app, move || {
-        serde_json::to_vec(&value).map_err(|_| ApiError::backend())
-    })
-    .await?;
+    let data = if managed_conversation {
+        if !matches!(value["status"].as_str(), Some("completed" | "incomplete")) {
+            return Err(ApiError::backend());
+        }
+        let (data, value) = cpu(&app, move || {
+            let data = serde_json::to_vec(&value).map_err(|_| ApiError::backend())?;
+            if data.len() > 16 * 1024 * 1024 { return Err(ApiError::backend()); }
+            Ok((data, value))
+        }).await?;
+        wait(deadline, turn.as_ref().ok_or_else(ApiError::backend)?.persist(&value)).await?;
+        data
+    } else {
+        cpu(&app, move || serde_json::to_vec(&value).map_err(|_| ApiError::backend())).await?
+    };
     response
         .headers_mut()
         .unwrap()

@@ -1,11 +1,11 @@
 {
-  "reference_commit": "abed8ea267984f964e814a0aa4ed5637a96f823f",
-  "cases": 20501,
+  "reference_commit": "0191998890044c716331cbb2a63c36aa6212916d",
+  "cases": 20527,
   "seed": 20261205,
-  "fixture_sha256": "8ea029f1c7d57beee6e8bd8087251daa083c8e6ee9196f81b55e0f3d302737c5",
+  "fixture_sha256": "912fa4cabe551b3e418ce08b231b5d92c5f432bb6756c4310c5fd6a8871a7f2a",
   "source_sha256": {
     "shim_protocol.py": "c1d7810fc735791880c6c1e516a25053fa40e5cb2b6022516b664624efb248cb",
-    "kimi_policy.py": "bdbaff2c1bdbb827d63d4ccb1542cfd3915c22908b99ca317257d7fe3df60673"
+    "kimi_policy.py": "38ad1029b85881f767018282a2e640f658fbfd6a96cdd1d9da583c889d7bf5bd"
   },
   "scope": "Synthetic policy differential cases; not a replacement for real HTTP/engine acceptance."
 }

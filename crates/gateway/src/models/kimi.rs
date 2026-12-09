@@ -107,6 +107,7 @@ pub fn apply(
     if obj.contains_key("thinking")
         && !(api == Api::Messages
             && (obj["thinking"] == json!({"type":"disabled"})
+                || obj["thinking"]["type"] == "adaptive"
                 || obj["thinking"]["type"] == "enabled"
                     && obj["thinking"]["budget_tokens"]
                         .as_u64()

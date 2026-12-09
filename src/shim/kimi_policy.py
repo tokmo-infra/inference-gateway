@@ -54,8 +54,9 @@ def apply(body, endpoint, stream_usage):
             rewrites.append(f'force_sampling:{key}={value}')
     thinking = body.get('thinking')
     messages_thinking = endpoint == 'messages' and (
-        thinking == {'type':'disabled'} or isinstance(thinking, dict) and thinking.get('type') == 'enabled'
-        and type(thinking.get('budget_tokens')) is int and thinking['budget_tokens'] >= 1024)
+        thinking == {'type':'disabled'} or isinstance(thinking, dict) and (
+            thinking.get('type') == 'adaptive' or thinking.get('type') == 'enabled'
+            and type(thinking.get('budget_tokens')) is int and thinking['budget_tokens'] >= 1024))
     if 'thinking' in body and not messages_thinking:
         raise ProtocolError('thinking', 'This model always reasons; use reasoning effort low, high or max.')
     kwargs = body.get('chat_template_kwargs')

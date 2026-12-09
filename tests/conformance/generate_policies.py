@@ -92,6 +92,20 @@ for api in ('chat/completions', 'responses', 'messages'):
     for top_p in (0, 0.0, False, .2, .95):
         record('kimi', api, {'model':'kimi-k3.1-pro', 'top_p':top_p}, None)
 
+# Adaptive is a Messages control, preserved for the native backend along with
+# its display mode and effort. It does not require an enabled-mode token budget.
+for display, effort, stream in itertools.product([None, 'omitted', 'summarized'],
+                                                [None, 'low', 'high', 'max'], [False, True]):
+    body = {'model': 'kimi-k3.1-pro', 'thinking': {'type': 'adaptive'},
+            'stream': stream, 'max_tokens': 1}
+    if display is not None:
+        body['thinking']['display'] = display
+    if effort is not None:
+        body['output_config'] = {'effort': effort}
+    record('kimi', 'messages', body)
+for api in ('chat/completions', 'responses'):
+    record('kimi', api, {'model': 'kimi-k3.1-pro', 'thinking': {'type': 'adaptive'}})
+
 OUT.write_text(''.join(json.dumps(row,ensure_ascii=False,separators=(',',':'))+'\n' for row in rows))
 OUT.with_suffix('.jsonl.gz').write_bytes(gzip.compress(OUT.read_bytes(),mtime=0))
 Path(__file__).with_name('provenance.json').write_text(json.dumps({

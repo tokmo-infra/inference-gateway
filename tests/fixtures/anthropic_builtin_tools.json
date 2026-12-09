@@ -1,0 +1,265 @@
+[
+  {
+    "label": "bash",
+    "tools": [
+      {
+        "type": "bash_20250124",
+        "name": "bash"
+      }
+    ]
+  },
+  {
+    "label": "browser-toolset",
+    "tools": [
+      {
+        "type": "browser_toolset_20260801"
+      }
+    ]
+  },
+  {
+    "label": "allowed-callers",
+    "tools": [
+      {
+        "type": "web_search_20250305",
+        "name": "web_search",
+        "allowed_callers": [
+          "direct",
+          "code_execution_20250825"
+        ]
+      }
+    ]
+  },
+  {
+    "label": "cache-control",
+    "tools": [
+      {
+        "type": "web_search_20250305",
+        "name": "web_search",
+        "cache_control": {
+          "type": "ephemeral"
+        }
+      }
+    ]
+  },
+  {
+    "label": "max-uses",
+    "tools": [
+      {
+        "type": "web_search_20250305",
+        "name": "web_search",
+        "max_uses": 2
+      }
+    ]
+  },
+  {
+    "label": "code-20250522",
+    "tools": [
+      {
+        "type": "code_execution_20250522",
+        "name": "code_execution"
+      }
+    ]
+  },
+  {
+    "label": "code-20250825",
+    "tools": [
+      {
+        "type": "code_execution_20250825",
+        "name": "code_execution"
+      }
+    ]
+  },
+  {
+    "label": "code-20260120",
+    "tools": [
+      {
+        "type": "code_execution_20260120",
+        "name": "code_execution"
+      }
+    ]
+  },
+  {
+    "label": "code-20260521",
+    "tools": [
+      {
+        "type": "code_execution_20260521",
+        "name": "code_execution"
+      }
+    ]
+  },
+  {
+    "label": "computer-toolset",
+    "tools": [
+      {
+        "type": "computer_toolset_20260801"
+      }
+    ]
+  },
+  {
+    "label": "memory",
+    "tools": [
+      {
+        "type": "memory_20250818",
+        "name": "memory"
+      }
+    ]
+  },
+  {
+    "label": "mixed",
+    "tools": [
+      {
+        "name": "weather",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "city": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      {
+        "type": "bash_20250124",
+        "name": "bash"
+      },
+      {
+        "type": "web_search_20250305",
+        "name": "web_search"
+      }
+    ]
+  },
+  {
+    "label": "editor-20250124",
+    "tools": [
+      {
+        "type": "text_editor_20250124",
+        "name": "str_replace_editor"
+      }
+    ]
+  },
+  {
+    "label": "editor-20250429",
+    "tools": [
+      {
+        "type": "text_editor_20250429",
+        "name": "str_replace_based_edit_tool"
+      }
+    ]
+  },
+  {
+    "label": "editor-20250728",
+    "tools": [
+      {
+        "type": "text_editor_20250728",
+        "name": "str_replace_based_edit_tool"
+      }
+    ]
+  },
+  {
+    "label": "tool-search-regex",
+    "tools": [
+      {
+        "type": "tool_search_tool_regex_20251119",
+        "name": "tool_search_tool_regex"
+      }
+    ]
+  },
+  {
+    "label": "tool-search-bm25",
+    "tools": [
+      {
+        "type": "tool_search_tool_bm25_20251119",
+        "name": "tool_search_tool_bm25"
+      }
+    ]
+  },
+  {
+    "label": "fetch-20250910",
+    "tools": [
+      {
+        "type": "web_fetch_20250910",
+        "name": "web_fetch"
+      }
+    ]
+  },
+  {
+    "label": "fetch-20260209",
+    "tools": [
+      {
+        "type": "web_fetch_20260209",
+        "name": "web_fetch"
+      }
+    ]
+  },
+  {
+    "label": "fetch-20260309",
+    "tools": [
+      {
+        "type": "web_fetch_20260309",
+        "name": "web_fetch"
+      }
+    ]
+  },
+  {
+    "label": "fetch-excluded",
+    "tools": [
+      {
+        "type": "web_fetch_20260318",
+        "name": "web_fetch",
+        "response_inclusion": "excluded"
+      }
+    ]
+  },
+  {
+    "label": "fetch-full",
+    "tools": [
+      {
+        "type": "web_fetch_20260318",
+        "name": "web_fetch",
+        "response_inclusion": "full"
+      }
+    ]
+  },
+  {
+    "label": "search-20250305",
+    "tools": [
+      {
+        "type": "web_search_20250305",
+        "name": "web_search"
+      }
+    ]
+  },
+  {
+    "label": "search-20260209",
+    "tools": [
+      {
+        "type": "web_search_20260209",
+        "name": "web_search"
+      }
+    ]
+  },
+  {
+    "label": "search-20260318",
+    "tools": [
+      {
+        "type": "web_search_20260318",
+        "name": "web_search"
+      }
+    ]
+  },
+  {
+    "label": "search-location",
+    "tools": [
+      {
+        "type": "web_search_20250305",
+        "name": "web_search",
+        "user_location": {
+          "type": "approximate",
+          "city": "Shenzhen",
+          "country": "CN",
+          "timezone": "Asia/Shanghai"
+        }
+      }
+    ]
+  }
+]

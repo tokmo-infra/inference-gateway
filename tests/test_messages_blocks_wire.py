@@ -1,5 +1,6 @@
 import asyncio
 import json
+from pathlib import Path
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
@@ -11,6 +12,70 @@ from types import SimpleNamespace
 from aiohttp.test_utils import TestClient
 from shim.shim_projection import encode_event
 from test_router_http import configure, payload
+
+
+@pytest.mark.parametrize('case', json.loads(
+    (Path(__file__).parent / 'fixtures/anthropic_builtin_tools.json').read_text()),
+    ids=lambda case: case['label'])
+@pytest.mark.parametrize('implementation', ['python', 'rust'])
+@pytest.mark.parametrize('stream', [False, True])
+def test_builtin_declarations_and_toolset_calls_are_preserved(tmp_path, monkeypatch, case, implementation, stream):
+    """The gateway must neither reject nor strip native tool declarations/results."""
+    calls = []
+    toolset = case['tools'][0]['type'].split('_toolset_')[0] if '_toolset_' in case['tools'][0].get('type', '') else None
+    block = {'type': 'tool_use', 'id': 'call_builtin',
+             'name': 'screenshot' if toolset else 'bash', 'input': {}}
+    if toolset:
+        block['toolset_name'] = toolset
+    message = {'id': 'msg_builtin', 'type': 'message', 'role': 'assistant',
+               'model': 'kimi-k3.1-pro', 'content': [block], 'stop_reason': 'tool_use',
+               'stop_sequence': None, 'usage': {'input_tokens': 10, 'output_tokens': 5}}
+
+    async def backend(request):
+        body = await request.json()
+        calls.append(body)
+        assert body['tools'] == case['tools']
+        if not stream:
+            return web.json_response(message)
+        frames = [
+            {'type': 'message_start', 'message': {**message, 'content': [], 'stop_reason': None}},
+            {'type': 'content_block_start', 'index': 0, 'content_block': block},
+            {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'input_json_delta', 'partial_json': '{}'}},
+            {'type': 'content_block_stop', 'index': 0},
+            {'type': 'message_delta', 'delta': {'stop_reason': 'tool_use', 'stop_sequence': None},
+             'usage': {'output_tokens': 5}},
+            {'type': 'message_stop'},
+        ]
+        response = web.StreamResponse(headers={'content-type': 'text/event-stream'})
+        await response.prepare(request)
+        wire = b''.join(encode_event(frame['type'], frame) for frame in frames)
+        for offset in range(0, len(wire), 7):
+            await response.write(wire[offset:offset + 7])
+        return response
+
+    async def run():
+        app = web.Application()
+        app.router.add_post('/v1/messages', backend)
+        async with TestServer(app) as upstream:
+            configure(tmp_path, monkeypatch, SimpleNamespace(url=str(upstream.make_url('')).rstrip('/')))
+            client = (RustClient({}) if implementation == 'rust' else
+                      TestClient(TestServer(shim.create_app(), handler_cancellation=True)))
+            async with client:
+                response = await client.post('/v1/messages', json={
+                    'model': 'kimi-k3.1-pro', 'messages': [{'role': 'user', 'content': 'Use a tool.'}],
+                    'max_tokens': 64, 'stream': stream, 'tools': case['tools'],
+                })
+                raw = await response.text()
+                assert response.status == 200, raw
+                if stream:
+                    parsed = events(raw)
+                    assert parsed[-1]['type'] == 'message_stop'
+                    actual = next(e['content_block'] for e in parsed if e['type'] == 'content_block_start')
+                else:
+                    actual = json.loads(raw)['content'][0]
+                assert actual == block
+                assert len(calls) == 1
+    asyncio.run(run())
 
 @pytest.mark.parametrize('count', [2,3])
 @pytest.mark.parametrize('stop_reverse', [False,True])

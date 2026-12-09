@@ -1,5 +1,5 @@
 {
-  "cases": 300,
-  "fixture_sha256": "d724f39588ad98c6bdfd8cf43a9b6097caab7db6aa2680dac05c7a42204a08f4",
-  "reference_source_sha256": "30f6ed0820ccd87e8fcb48410d22b971d35af7871ec47af8a476697a5240eb96"
+  "cases": 380,
+  "fixture_sha256": "e5a973cf1c1c8598c2fd6fe902722fabba9ac9237e247fe537fca8f7d75703c8",
+  "reference_source_sha256": "14fa142f42b69f33cbc458041f4f6338adad41a9954c39a64a628308942bcb83"
 }

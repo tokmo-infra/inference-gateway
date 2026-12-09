@@ -68,7 +68,8 @@ _ERR_PARAMS = frozenset((
     "max_tokens", "max_completion_tokens", "temperature", "top_p", "top_k", "min_p", "stop", "seed", "n",
     "logit_bias", "logprobs", "top_logprobs", "presence_penalty", "frequency_penalty", "repetition_penalty",
     "stream", "stream_options", "user", "chat_template_kwargs", "input", "instructions", "reasoning", "text",
-    "max_output_tokens", "previous_response_id", "store", "system", "thinking", "metadata", "modalities"))
+    "max_output_tokens", "previous_response_id", "store", "system", "thinking", "metadata", "modalities",
+    "prompt_cache_options"))
 _PARAM_RES = (re.compile(r"\('body', '([A-Za-z_]{1,40})'"),
               re.compile(r"[Ii]nvalid value for '([A-Za-z_]{1,40})'"),
               re.compile(r"(?:^|\s)([A-Za-z_]{1,40}): "),

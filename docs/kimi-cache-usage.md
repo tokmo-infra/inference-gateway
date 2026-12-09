@@ -30,3 +30,21 @@ Regression: `cargo test --workspace` and
 `RUST_SHIM_BINARY=... pytest tests/test_kimi_cache_usage.py` cover actual JSON/SSE
 HTTP in Rust and the Python reference, nonzero 5m/1h, known zero, fragmentation,
 unambiguous headers, unchanged totals and malformed/mismatched measurements.
+## Prompt cache option compatibility
+
+K31's backend accepts `mode=implicit|explicit` and `ttl=5m|30m|1h` in
+`prompt_cache_options`. The gateway forwards these values unchanged. This is
+request compatibility; the fields do not establish TTL leases or change the
+existing capacity-based cache policy.
+
+For backend validation errors, Python and Rust recognize the fixed public
+`prompt_cache_options` field and its `mode`/`ttl` diagnostic paths. The gateway
+returns a neutral cache-parameter error and a request ID without exposing the
+invalid value. Unknown diagnostic subfields remain hidden.
+
+Validation: the baseline Rust gateway failed all four new Chat/Responses
+JSON/SSE error-mapping cases. The candidate passed the 94-test Rust workspace
+suite and 81 related Python/HTTP checks using the actual Rust binary on Linux.
+Two existing edge-capture checks require a separate source snapshot and were
+not run. The backend compatibility fix is maintained on vLLM's
+`deploy/b300-kimi31-production` branch.

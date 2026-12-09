@@ -87,3 +87,40 @@ def test_missing_duplicate_and_inconsistent_measurements():
         before = json.dumps(value)
         project_chat_cache_writes(value, (2048,0))
         assert json.dumps(value) == before
+
+
+@pytest.mark.parametrize('implementation', ['python', 'rust'])
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('api', ['chat/completions', 'responses'])
+def test_cache_option_errors_name_the_field(tmp_path, monkeypatch, implementation, stream, api):
+    async def upstream(request):
+        body = await request.json()
+        assert body['prompt_cache_options'] == {'mode': 'manual', 'ttl': '2h'}
+        return web.json_response({'error': {
+            'type': 'Bad Request', 'code': 400, 'param': 'prompt_cache_options',
+            'message': "1 validation error: Invalid value for 'prompt_cache_options'. "
+                       "Expected supported mode and ttl. {'input': 'private-bad-value'}",
+        }}, status=400)
+
+    async def run():
+        backend = web.Application(); backend.router.add_post('/v1/' + api, upstream)
+        async with TestServer(backend) as endpoint:
+            configure(tmp_path, monkeypatch, SimpleNamespace(url=str(endpoint.make_url('')).rstrip('/')))
+            if implementation == 'rust':
+                from test_rust_http import RustClient
+                client = RustClient({})
+            else:
+                client = TestClient(TestServer(server.create_app(), handler_cancellation=True))
+            async with client:
+                body = payload(api, stream)
+                body['prompt_cache_options'] = {'mode': 'manual', 'ttl': '2h'}
+                reply = await client.post('/v1/' + api, json=body)
+                raw = await reply.text()
+                assert reply.status == 400, raw
+                error = json.loads(raw)['error']
+                assert error['code'] == 'invalid_parameter'
+                assert error['param'] == 'prompt_cache_options'
+                assert error['message'] == "Invalid value for parameter 'prompt_cache_options'."
+                assert error['request_id']
+                assert 'private-bad-value' not in raw
+    asyncio.run(run())

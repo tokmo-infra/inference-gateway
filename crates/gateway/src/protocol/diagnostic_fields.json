@@ -181,6 +181,10 @@
     },
     "stream_options": {
       "include_usage": {}
+    },
+    "prompt_cache_options": {
+      "mode": {},
+      "ttl": {}
     }
   },
   "responses": {
@@ -528,6 +532,10 @@
         "schema": {},
         "strict": {}
       }
+    },
+    "prompt_cache_options": {
+      "mode": {},
+      "ttl": {}
     }
   },
   "messages": {

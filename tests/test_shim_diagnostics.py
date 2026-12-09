@@ -94,6 +94,14 @@ class DiagnosticsTests(unittest.TestCase):
             with self.subTest(body=body):
                 self.assertEqual(self.diagnose(body), BadRequestDiagnostic(None, "req_71a-2"))
 
+    def test_cache_options_allow_only_fixed_public_paths(self):
+        for endpoint in ('chat/completions', 'responses'):
+            for parameter in ('prompt_cache_options', 'prompt_cache_options.mode', 'prompt_cache_options.ttl'):
+                self.assertEqual(self.diagnose({'error': {'param': parameter}}, endpoint=endpoint).param,
+                                 parameter)
+            self.assertIsNone(self.diagnose(
+                {'error': {'param': 'prompt_cache_options.private_key'}}, endpoint=endpoint).param)
+
 
 class VerifiedFallbackTests(unittest.TestCase):
     def setUp(self):

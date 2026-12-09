@@ -67,6 +67,7 @@ const ALLOWED: &[&str] = &[
     "thinking",
     "metadata",
     "modalities",
+    "prompt_cache_options",
 ];
 
 pub fn truthy(v: &Value) -> bool {

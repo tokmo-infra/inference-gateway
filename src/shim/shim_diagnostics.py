@@ -89,6 +89,7 @@ _SCHEMAS = {
             messages=_items(_MESSAGE),
             response_format=_fields("type", json_schema=_fields("name description strict schema")),
             stream_options=_fields("include_usage"),
+            prompt_cache_options=_fields("mode ttl"),
         ),
     },
     "responses": {
@@ -100,6 +101,7 @@ _SCHEMAS = {
             previous_input_messages=_items(_MESSAGE),
             reasoning=_fields("effort summary"),
             text=_fields("verbosity", format=_fields("type name description schema strict")),
+            prompt_cache_options=_fields("mode ttl"),
         ),
     },
     "messages": {**_CONTROLS, **_MESSAGES},

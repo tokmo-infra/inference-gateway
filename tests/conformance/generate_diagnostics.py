@@ -11,7 +11,9 @@ PARAMS = [None, 'temperature', 'messages[0].content[2].image_url.url',
     'messages.0.content.2.image_url.url', 'messages[0].tool_calls[1].function.arguments',
     'tools[0].function.parameters', 'tools[0].function.parameters.secret', 'text.format.schema',
     'input[0].output[0].text', 'metadata.secret', 'unknown', '__dict__',
-    'messages[-1].role', 'messages[01].role', 'messages[1000000].role']
+    'messages[-1].role', 'messages[01].role', 'messages[1000000].role',
+    'prompt_cache_options', 'prompt_cache_options.mode', 'prompt_cache_options.ttl',
+    'prompt_cache_options.private_key']
 DETAILS = [None, [], [{'loc':['body','messages',0,'content',2,'text']}],
     [{'loc':['body','unknown']}], [{'loc':['body','input',0,'content',0,'text']},
                                  {'loc':['body','input',1,'content',0,'text']}]]

@@ -7,6 +7,10 @@ from shim import shim
 from test_rust_http import RustClient
 from test_rust_runtime import binding, rust_environment
 from test_dynamo_http import events
+from types import SimpleNamespace
+from aiohttp.test_utils import TestClient
+from shim.shim_projection import encode_event
+from test_router_http import configure, payload
 
 @pytest.mark.parametrize('count', [2,3])
 @pytest.mark.parametrize('stop_reverse', [False,True])
@@ -52,4 +56,70 @@ def test_parallel_messages_blocks(rust_environment, monkeypatch, count, stop_rev
                 assert active is None and completed==list(range(count))
                 assert arguments=={i:json.dumps({'city':f'city-{i}'}) for i in range(count)}
                 assert actual[-2:]==frames[-2:]
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('implementation', ['python', 'rust'])
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('reason,matched,stops', [
+    ('stop_sequence', 'STOP', ['STOP']),
+    ('stop_sequence', '终止', ['UNMATCHED', '终止']),
+    ('end_turn', None, ['STOP']),
+    ('max_tokens', None, ['STOP']),
+    ('tool_use', None, ['STOP']),
+])
+def test_messages_preserves_engine_stop_pair(tmp_path, monkeypatch, implementation, stream, reason, matched, stops):
+    """The gateway must preserve the backend's actual reason and matched string."""
+    terminal = {'stop_reason': reason, 'stop_sequence': matched}
+    usage = {'input_tokens': 10, 'output_tokens': 3}
+    block = ({'type': 'tool_use', 'id': 'call_stop', 'name': 'weather', 'input': {}}
+             if reason == 'tool_use' else {'type': 'text', 'text': 'alpha '})
+    message = {'id': 'msg_stop', 'type': 'message', 'role': 'assistant',
+               'model': 'kimi-k3.1-pro', 'content': [block], 'usage': usage, **terminal}
+
+    async def backend(request):
+        body = await request.json()
+        assert body['stop_sequences'] == stops
+        if not stream:
+            return web.json_response(message)
+        frames = [
+            {'type': 'message_start', 'message': {**message, 'content': [],
+                'stop_reason': None, 'stop_sequence': None,
+                'usage': {'input_tokens': 10, 'output_tokens': 0}}},
+            {'type': 'content_block_start', 'index': 0, 'content_block': block},
+            {'type': 'content_block_stop', 'index': 0},
+            {'type': 'message_delta', 'delta': terminal, 'usage': {'output_tokens': 3}},
+            {'type': 'message_stop'},
+        ]
+        response = web.StreamResponse(headers={'content-type': 'text/event-stream'})
+        await response.prepare(request)
+        wire = b''.join(encode_event(frame['type'], frame) for frame in frames).replace(b'\n', b'\r\n')
+        # Split Unicode and event boundaries across transport chunks.
+        for offset in range(0, len(wire), 7):
+            await response.write(wire[offset:offset + 7])
+        return response
+
+    async def run():
+        app = web.Application()
+        app.router.add_post('/v1/messages', backend)
+        async with TestServer(app) as upstream:
+            configure(tmp_path, monkeypatch, SimpleNamespace(url=str(upstream.make_url('')).rstrip('/')))
+            client = (RustClient({}) if implementation == 'rust' else
+                      TestClient(TestServer(shim.create_app(), handler_cancellation=True)))
+            async with client:
+                body = payload('messages', stream)
+                body['stop_sequences'] = stops
+                response = await client.post('/v1/messages', json=body)
+                raw = await response.text()
+                assert response.status == 200, raw
+                if stream:
+                    actual = events(raw)
+                    assert actual[0]['message']['stop_sequence'] is None
+                    assert actual[-1]['type'] == 'message_stop'
+                    finals = [event for event in actual if event['type'] == 'message_delta']
+                    assert len(finals) == 1
+                    final = finals[0]['delta']
+                else:
+                    final = json.loads(raw)
+                assert {key: final[key] for key in terminal} == terminal
     asyncio.run(run())

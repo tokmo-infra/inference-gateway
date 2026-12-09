@@ -6,6 +6,7 @@ After=network.target
 Type=simple
 User=shim
 Group=shim
+SupplementaryGroups=shim-media-sock
 WorkingDirectory=/opt/shim-canary
 EnvironmentFile=/etc/shim/shim-canary.env
 Environment=SHIM_HOME=/opt/shim-canary/current

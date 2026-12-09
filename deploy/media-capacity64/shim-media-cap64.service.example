@@ -14,6 +14,7 @@ Environment=PYTHONPATH=/opt/shim-media-cap64/current/src
 ExecStartPre=/usr/bin/test "${SHIM_MEDIA_CAP64_CPU_REVIEWED}" = 1
 # This path must be pinned to a verified capacity-aware release before use.
 # Do not pass the previous service's explicit --image-workers 16/--image-queue 8.
+# This worker shares the gateway UID; remote image decoding is disabled.
 ExecStart=/opt/shim-media-cap64/current/venv/bin/python -B -m shim_media.media_service --socket ${SHIM_MEDIA_SOCKET} --spool /var/cache/shim-media-cap64/spool --image-cache-dir /var/cache/shim-media-cap64/cache --image-cache-max-bytes 137438953472 --image-cache-ttl-seconds 86400 --video-workers 4 --video-queue 2
 RuntimeDirectory=shim-media-cap64
 RuntimeDirectoryMode=0700

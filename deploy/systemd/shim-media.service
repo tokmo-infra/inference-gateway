@@ -4,11 +4,12 @@ After=local-fs.target
 
 [Service]
 Type=simple
-User=shim
-Group=shim
+DynamicUser=yes
+User=shim-media
+Group=shim-media-sock
 WorkingDirectory=/opt/shim-media
 EnvironmentFile=/etc/shim-media/shim-media.env
-ExecStart=/opt/shim-media/current/scripts/start-shim-media
+ExecStart=/opt/shim-media/current/scripts/start-shim-media --allow-remote-images
 RuntimeDirectory=shim-media
 RuntimeDirectoryMode=0750
 CacheDirectory=shim-media
@@ -21,6 +22,10 @@ TimeoutStopSec=25s
 LimitNOFILE=65536
 NoNewPrivileges=true
 PrivateTmp=true
+PrivateNetwork=true
+CapabilityBoundingSet=
+ProtectProc=invisible
+InaccessiblePaths=-/etc/shim -/var/lib/shim -/var/log/shim
 PrivateDevices=true
 ProtectHome=true
 ProtectSystem=strict

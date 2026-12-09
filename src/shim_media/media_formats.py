@@ -2,6 +2,11 @@
 import hashlib
 
 POLICY = 'shim-media-v5'
+REMOTE_IMAGE_PROFILE = 'remote-image-v1'
+DEEPSEEK_IMAGE_PROFILES = frozenset({'deepseek', REMOTE_IMAGE_PROFILE})
+HTTP_IMAGE_INPUT = 16 * 2**20
+HTTP_IMAGE_PIXELS = 24_000_000
+HTTP_IMAGE_TYPES = frozenset({'image/png', 'image/jpeg', 'image/webp', 'image/gif'})
 
 # Source admission is a preprocessing resource budget, not a model image limit.
 # DeepSeek's model-facing image is checked only after per-image normalization.
@@ -18,6 +23,8 @@ def policy_version(profile, kind=None):
     # Admission changes must not reuse cached failures or older video output.
     if profile == 'deepseek':
         return 'shim-media-ds-v6'
+    if profile == REMOTE_IMAGE_PROFILE:
+        return 'shim-media-http-image-v1'
     if profile == KIMI_PROFILE and kind == 'video':
         return 'shim-media-kimi-video-v6'
     return POLICY
@@ -33,7 +40,7 @@ def upload_digest(kind, profile, scope, mime):
     return h
 
 # The worker decides if native bytes are already within the selected profile.
-IMAGE_PROFILES = frozenset({'default', 'kimi', 'kimi-live-v1', 'deepseek', 'glm-image-v1'})
+IMAGE_PROFILES = frozenset({'default', 'kimi', 'kimi-live-v1', 'deepseek', REMOTE_IMAGE_PROFILE, 'glm-image-v1'})
 VIDEO_PROFILES = frozenset({'default', 'kimi-live-v1', 'glm-video-v1'})
 GLM_VIDEO = frozenset({'video/mp4','video/mov','video/x-matroska','video/webm'})
 VIDEO_INPUT = 150 * 2**20

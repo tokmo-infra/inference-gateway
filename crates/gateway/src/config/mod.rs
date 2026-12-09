@@ -41,6 +41,16 @@ pub struct Binding {
     pub session_affinity_header: Option<String>,
     pub upstream_api_key_env: Option<String>,
     pub responses_tools_compat: Option<bool>,
+    /// Set false to bypass optional public protocol shims on this binding.
+    pub protocol_compat: Option<bool>,
+    /// Expose explicit client controls in public response objects after backend policy.
+    pub responses_echo_controls: Option<bool>,
+    /// Backend returns reasoning_text and consumes it as inline Responses history.
+    pub responses_encrypted_reasoning: Option<bool>,
+    /// The Responses frontend rejects a wire limit even for client-only functions.
+    pub responses_rejects_max_tool_calls: Option<bool>,
+    /// The Responses frontend validates search history and resolves discovered functions.
+    pub responses_search_history: Option<bool>,
     pub model_family: Option<String>,
     /// Explicit deployment capability; model policy may impose a tighter limit.
     pub max_stop_sequences: Option<usize>,
@@ -49,6 +59,10 @@ pub struct Binding {
 }
 
 impl Binding {
+    pub fn protocol_compat(&self) -> bool {
+        self.protocol_compat.unwrap_or(true)
+    }
+
     pub fn history_owner(&self, model: &str) -> &str {
         self.responses_history
             .as_deref()
@@ -78,6 +92,31 @@ impl Binding {
                 "standalone K3 Chat profile requires its own native generic Chat-only binding"
                     .into(),
             );
+        }
+        if self.responses_encrypted_reasoning == Some(true)
+            && (!self.endpoints.iter().any(|e| e == "responses")
+                || self.history_owner(model) == "backend")
+        {
+            return Err(
+                "encrypted reasoning requires stateless or Shim-owned Responses history".into(),
+            );
+        }
+        if self.responses_echo_controls == Some(true)
+            && !self.endpoints.iter().any(|e| e == "responses")
+        {
+            return Err("control echo requires Responses".into());
+        }
+        if self.responses_rejects_max_tool_calls == Some(true)
+            && (self.target != Target::Dynamo || !self.endpoints.iter().any(|e| e == "responses"))
+        {
+            return Err("max_tool_calls workaround requires Dynamo Responses".into());
+        }
+        if self.responses_search_history == Some(true)
+            && (self.target != Target::Dynamo
+                || !self.endpoints.iter().any(|e| e == "responses")
+                || self.responses_tools_compat == Some(false))
+        {
+            return Err("search history requires Dynamo Responses tool compatibility".into());
         }
         if self.max_stop_sequences == Some(0) {
             return Err("max_stop_sequences must be positive".into());
@@ -187,6 +226,8 @@ pub struct Rules {
     #[serde(default)]
     pub canonical_models: Vec<String>,
     pub default_route: Option<String>,
+    #[serde(default)]
+    pub responses_prompt_registry: crate::protocol::prompt_registry::Registry,
     #[serde(flatten)]
     pub legacy: Map<String, Value>,
 }

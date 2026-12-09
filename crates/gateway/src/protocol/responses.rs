@@ -1,5 +1,119 @@
 use crate::error::ApiError;
-use serde_json::Value;
+use serde_json::{Value, json};
+
+/// Explicit public Responses controls, captured before applying model policy.
+/// The engine still receives its effective controls, and omitted values still
+/// use the response metadata reported by the backend.
+#[derive(Default)]
+pub struct ResponseEcho {
+    temperature: Option<Value>,
+    top_p: Option<Value>,
+    effort: Option<Value>,
+}
+
+impl ResponseEcho {
+    pub fn capture(body: &Value) -> Self {
+        let effort = body.pointer("/reasoning/effort").filter(|v| {
+            matches!(
+                v.as_str(),
+                Some("none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max")
+            )
+        });
+        Self {
+            temperature: body
+                .get("temperature")
+                .filter(|v| v.as_f64().is_some_and(|n| (0.0..=2.0).contains(&n)))
+                .cloned(),
+            top_p: body
+                .get("top_p")
+                .filter(|v| v.as_f64().is_some_and(|n| (0.0..=1.0).contains(&n)))
+                .cloned(),
+            effort: effort.cloned(),
+        }
+    }
+
+    pub fn project(&self, response: &mut Value) {
+        let Some(response) = response.as_object_mut() else {
+            return;
+        };
+        for (key, value) in [("temperature", &self.temperature), ("top_p", &self.top_p)] {
+            if let Some(value) = value {
+                response.insert(key.into(), value.clone());
+            }
+        }
+        if let Some(effort) = &self.effort {
+            let reasoning = response.entry("reasoning").or_insert(Value::Null);
+            if reasoning.is_null() {
+                *reasoning = json!({});
+            }
+            if let Some(reasoning) = reasoning.as_object_mut() {
+                reasoning.insert("effort".into(), effort.clone());
+            }
+        }
+    }
+}
+
+// Dynamo rejects a non-null max_tool_calls. The Responses limit counts built-in
+// tool calls only, so it has no effect when only client functions are declared.
+pub(crate) fn omit_builtin_tool_limit_for_client_functions(
+    body: &mut Value,
+) -> Result<(), ApiError> {
+    let Some(obj) = body.as_object_mut() else {
+        return Ok(());
+    };
+    let Some(limit) = obj.get("max_tool_calls") else {
+        return Ok(());
+    };
+    // A search result can introduce more tools. Opaque references can hide one.
+    // Preserve the limit unless the complete declaration set is visible here.
+    if [
+        "conversation",
+        "previous_response_id",
+        "prompt",
+        "previous_input_messages",
+    ]
+    .iter()
+    .any(|key| obj.get(*key).is_some_and(|v| !v.is_null()))
+        || obj
+            .get("input")
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items.iter().any(|item| {
+                    matches!(
+                        item["type"].as_str(),
+                        Some("tool_search_output" | "item_reference")
+                    )
+                })
+            })
+    {
+        return Ok(());
+    }
+    if !obj
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| {
+            !tools.is_empty()
+                && tools
+                    .iter()
+                    .all(|tool| tool.get("type").and_then(Value::as_str) == Some("function"))
+        })
+    {
+        return Ok(());
+    }
+    // Match the backend's Option<u32> wire range, with a positive lower bound.
+    if !limit.is_null()
+        && !limit
+            .as_u64()
+            .is_some_and(|n| (1..=u64::from(u32::MAX)).contains(&n))
+    {
+        return Err(ApiError::invalid(
+            "max_tool_calls",
+            "Expected a positive integer no greater than 4294967295, or null.",
+        ));
+    }
+    obj.remove("max_tool_calls");
+    Ok(())
+}
 
 fn unwrap_function(value: &mut Value, path: &str) -> Result<(), ApiError> {
     let Some(obj) = value.as_object_mut() else {

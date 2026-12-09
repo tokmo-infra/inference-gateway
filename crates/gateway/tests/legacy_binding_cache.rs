@@ -89,7 +89,7 @@ fn old_dynamo_route_with_new_request_ownership() {
 async fn router_cache_uses_old_key_and_preserves_client_subpartition() {
     let cache = LegacyBindingCache::new("old".into(), vec![b'o'; 32]).unwrap();
     let b = binding("router-contract");
-    let media = Adapter::new(false, false, "").unwrap();
+    let media = Adapter::new(false, false, "", false).unwrap();
     for (salt, want) in [(None, OLD_SALT), (Some("chosen"), OLD_SUBSALT)] {
         let mut body = json!({"model":K31,"messages":[{"role":"user","content":"complete"}]});
         if let Some(value) = salt {
@@ -99,9 +99,18 @@ async fn router_cache_uses_old_key_and_preserves_client_subpartition() {
             legacy_cache: Some(&cache),
             ..BindingScope::new("new-request", &[b'n'; 32])
         };
-        backends::prepare::request_scoped(&mut body, K31, Api::Chat, &b, scope, &media, false)
-            .await
-            .unwrap();
+        backends::prepare::request_scoped(
+            &mut body,
+            K31,
+            Api::Chat,
+            &b,
+            scope,
+            &media,
+            false,
+            &mut tokmo_gateway::transport::budget::Budget::new(1024 * 1024).reservation(),
+        )
+        .await
+        .unwrap();
         assert_eq!(body["cache_salt"], want);
     }
 }

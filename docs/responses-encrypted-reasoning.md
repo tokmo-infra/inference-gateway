@@ -1,0 +1,7 @@
+# DS4.1 Responses encrypted reasoning
+
+On the DS4.1 Dynamo binding, `include: ["reasoning.encrypted_content"]` requests a Shim-issued token for reasoning the backend actually returned. The token is available in JSON and SSE, expires after 24 hours, and is private to this Shim deployment.
+
+To continue, provide the prior items in `input` (including the reasoning item’s `id` and `encrypted_content`) followed by the new user turn. Set `store:false` and omit `previous_response_id`. A token is bound to the verified caller, model, binding, and item ID.
+
+The feature is off by default. Mount a protected secret file and set `SHIM_RESPONSES_REASONING_KEYRING_FILE` to its path. The file contains `active` (current key ID), `keys` (key IDs mapped to 32 random bytes encoded as unpadded base64url), and `callers` (approved caller IDs). Use `signed-edge:<signed tenant label>` with the legacy signer verification setup in [Stored Responses prompts](responses-prompt-registry.md), or `ingress-caller:<registry name>` for unified TLS. Use a separate secret from the legacy identity and binding secrets. On rotation, distribute the new key to all eligible replicas first, then change `active`. Keep the previous key for at least 24 hours after it stops issuing. Restart to load changes. Replicas must share the keyring and use the same caller and binding scopes; changes to those scopes invalidate existing tokens.

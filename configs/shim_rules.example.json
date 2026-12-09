@@ -4,6 +4,7 @@
   "model_alias": {},
   "model_overrides": {},
   "canonical_responses_models": [],
+  "responses_prompt_registry": [],
   "router_contract": {},
   "reject_external_media": false
 }

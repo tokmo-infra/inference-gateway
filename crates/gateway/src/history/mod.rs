@@ -854,7 +854,7 @@ impl Turn {
                         json!(self.model),
                         json!(self.previous),
                         self.items.clone(),
-                        output.clone(),
+                        crate::protocol::reasoning_tokens::stored_output(output),
                     ],
                 )
                 .await?;

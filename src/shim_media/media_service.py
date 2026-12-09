@@ -30,7 +30,9 @@ except ImportError:  # Python 3.10 uses the aiohttp runtime dependency.
 from .media_formats import (ANIM_TYPES, IMAGE_PROFILES, IMAGE_TYPES, VIDEO_INPUT, VIDEO_PROFILES,
                            VIDEO_TYPES, NATIVE_IMAGES, job_digest, upload_digest, KIMI_PROFILE,
                            KIMI_INPUT, KIMI_VIDEO_INPUT, KIMI_PROCESS_SECONDS, DEEPSEEK_INPUT, DEEPSEEK_PIXELS,
-                           DEEPSEEK_PROCESS_SECONDS, DEEPSEEK_QUEUE_SECONDS, DEEPSEEK_DECODE_MEMORY)
+                           DEEPSEEK_PROCESS_SECONDS, DEEPSEEK_QUEUE_SECONDS, DEEPSEEK_DECODE_MEMORY,
+                           REMOTE_IMAGE_PROFILE, DEEPSEEK_IMAGE_PROFILES, HTTP_IMAGE_TYPES,
+                           HTTP_IMAGE_INPUT, HTTP_IMAGE_PIXELS)
 from .video_preprocess import PROFILE as GLM_FRAMES, MAX_INPUT_BYTES as GLM_FRAME_INPUT
 from .image_cache import MediaCache, DEFAULT_MAX_BYTES, DEFAULT_TTL, READ_CHUNK, receipt_key
 
@@ -109,7 +111,9 @@ class Service:
         self.args = cfg
         self.spool = spool
         _, _, self.wait, self.timeout, self.max_input, self.reservation, self.max_spool = DEFAULT[cfg.kind]
-        scale = getattr(cfg, 'image_capacity', 16) // 16 if cfg.kind == 'image' else 1
+        image_capacity = getattr(cfg, 'image_capacity', 16)
+        scale = image_capacity // 16 if cfg.kind == 'image' else 1
+        self.remote_images = cfg.kind == 'image' and image_capacity == 16 and getattr(cfg, 'remote_images', False)
         self.decode_budget = 16 * 1024 * MIB if scale == 4 else DEEPSEEK_DECODE_MEMORY
         self.max_spool *= scale
         self.queue = deque()
@@ -418,7 +422,7 @@ class Service:
                                                         stderr=asyncio.subprocess.DEVNULL,
                                                         start_new_session=True)
             seconds = (KIMI_PROCESS_SECONDS if job.profile == KIMI_PROFILE else
-                       DEEPSEEK_PROCESS_SECONDS if job.profile == 'deepseek' else self.timeout)
+                       DEEPSEEK_PROCESS_SECONDS if job.profile in DEEPSEEK_IMAGE_PROFILES else self.timeout)
             out, _ = await asyncio.wait_for(proc.communicate(), seconds)
             result = json.loads(out) if proc.returncode == 0 else {}
             if result.get('mime') and (path/'out').is_file():
@@ -485,13 +489,16 @@ class Service:
         mime = request.headers.get('Content-Type', '').lower()
         scope = request.headers.get('X-Media-Scope', '')
         profile = request.headers.get('X-Media-Profile', 'default')
+        remote_image = profile == REMOTE_IMAGE_PROFILE
+        if remote_image and not self.remote_images:
+            return error('media_url_requires_isolated_worker', 503)
         reference = (self.args.kind == 'video' and profile == GLM_FRAMES
                      and getattr(self.args, 'reference_video', False))
         if not reference and profile not in (IMAGE_PROFILES if self.args.kind == 'image' else VIDEO_PROFILES):
             return error('invalid_media_profile',400)
         if reference and mime != 'video/mp4':
             return error('unsupported_media_type', 400)
-        if mime not in MIMES[self.args.kind]:
+        if mime not in MIMES[self.args.kind] or remote_image and mime not in HTTP_IMAGE_TYPES:
             return error('unsupported_media_type', 400)
         # Stable opaque scope, never a raw URL, message or authentication token.
         if not re.fullmatch(r'[a-f0-9]{64}', scope):
@@ -500,8 +507,9 @@ class Service:
             return error('unsupported_media_encoding', 400)
         kimi = profile == KIMI_PROFILE
         kimi_image = kimi and self.args.kind == 'image'
-        deepseek = profile == 'deepseek'
+        deepseek = profile in DEEPSEEK_IMAGE_PROFILES
         input_limit = (KIMI_INPUT if kimi_image else KIMI_VIDEO_INPUT if kimi else
+                       HTTP_IMAGE_INPUT if remote_image else
                        DEEPSEEK_INPUT if deepseek else
                        GLM_FRAME_INPUT if reference else self.max_input)
         # Keep the existing codec workspace reservation independent of upload size.
@@ -510,7 +518,7 @@ class Service:
         # the first write; the HTTP length is also enforced on every chunk.
         upload_limit = input_limit if request.content_length is None else request.content_length
         reservation = (upload_limit if kimi_image else kimi_workspace if kimi else
-                       DEEPSEEK_INPUT + 8*MIB if deepseek else self.reservation)
+                       input_limit + 8*MIB if deepseek else self.reservation)
         busy_status = 429 if kimi else 503
         # Production K31 admitted three requests per worker and waited for an
         # active slot without the generic Worker's 0.2/0.5-second queue expiry.
@@ -595,7 +603,10 @@ class Service:
                 if (response := self.reuse_upload(key, lookup_key)) is not None:
                     return response
             decode_bytes = 0
-            if deepseek:
+            if remote_image:
+                # The timed child is the first process to parse remote image bytes.
+                decode_bytes = HTTP_IMAGE_PIXELS * 16 + 64 * MIB
+            elif deepseek:
                 try:
                     decode_bytes = await asyncio.to_thread(deepseek_decode_bytes, path/'src', mime)
                 except ValueError as exc:
@@ -679,6 +690,8 @@ class Service:
         scope = request.headers.get('X-Media-Scope', '')
         profile = request.headers.get('X-Media-Profile')
         mime = request.headers.get('X-Media-Type')
+        if profile == REMOTE_IMAGE_PROFILE and not self.remote_images:
+            return error('media_url_requires_isolated_worker', 503)
         if not re.fullmatch(r'[a-f0-9]{64}', scope):
             return error('media_job_not_found', 404)
         if (job is None or job.status in RETRYABLE
@@ -757,7 +770,7 @@ class Service:
                 with suppress(asyncio.TimeoutError):
                     wait_seconds = (None if job.profile == KIMI_PROFILE else
                                     DEEPSEEK_QUEUE_SECONDS + DEEPSEEK_PROCESS_SECONDS + .3
-                                    if job.profile == 'deepseek' else self.wait + self.timeout + .3)
+                                    if job.profile in DEEPSEEK_IMAGE_PROFILES else self.wait + self.timeout + .3)
                     async with timeout(wait_seconds):
                         await job.done.wait()
             response = await self.send_result(request, job)
@@ -839,12 +852,14 @@ class Service:
 
     async def health(self, request):
         return web.json_response({'kind':self.args.kind,'workers':self.args.workers,'queue_limit':self.args.queue,
+            'remote_images':self.remote_images,
             'cleanup_pending':len(self.pending_cleanup), 'running':self.running,'queued':max(0,self.running+len(self.queue)-self.args.workers),'uploading':self.uploading,
             'max_running':self.max_running,'max_queued':self.max_queued,'reserved_bytes':self.reserved,
             'decode_reserved_bytes':self.decode_bytes,'max_decode_reserved_bytes':self.max_decode_bytes,
             'decode_budget_bytes':self.decode_budget,
             'waiting_for_decode_budget':sum(j.decode_bytes > self.decode_budget - self.decode_bytes for j in self.queue),
-            **self.counters, **(self.media_cache.health() if self.media_cache else {})})
+            **self.counters, **(self.media_cache.health() if self.media_cache else {})},
+            headers={'X-Media-Remote-Images': '1' if self.remote_images else '0'})
 
 
 def manage_media_cache(app, cache, services):
@@ -894,6 +909,8 @@ def main():
     arg.add_argument('--image-cache-max-bytes', type=int, default=os.getenv('SHIM_MEDIA_IMAGE_CACHE_MAX_BYTES', str(DEFAULT_MAX_BYTES)))
     arg.add_argument('--image-cache-ttl-seconds', type=int, default=os.getenv('SHIM_MEDIA_IMAGE_CACHE_TTL_SECONDS', str(DEFAULT_TTL)))
     arg.add_argument('--reference-video', action='store_true', help='Enable offline GLM artifact jobs on this socket')
+    arg.add_argument('--allow-remote-images', action='store_true',
+                     help='Allow remote image re-encoding on the dedicated isolated 16-slot service')
     capacity = os.environ.get('SHIM_MEDIA_IMAGE_CAPACITY', '16')
     if capacity not in ('16', '64'):
         arg.error('SHIM_MEDIA_IMAGE_CAPACITY must be 16 or 64')
@@ -903,6 +920,8 @@ def main():
         arg.add_argument('--'+kind+'-workers',type=int,default=workers)
         arg.add_argument('--'+kind+'-queue',type=int,default=queue)
     a = arg.parse_args()
+    if a.allow_remote_images and capacity != 16:
+        arg.error('--allow-remote-images is unavailable for the 64-slot worker')
     if not 0 <= a.image_cache_max_bytes <= (1 << 60) or not 0 < a.image_cache_ttl_seconds <= 365 * 86400:
         arg.error('invalid image cache capacity or TTL')
     cache_root = (a.image_cache_dir or (a.spool/'image-cache')).resolve()
@@ -930,7 +949,8 @@ def main():
             for old in spool.glob('job-*'):
                 if old.is_dir() and not old.is_symlink():shutil.rmtree(old)
             svc=Service(argparse.Namespace(kind=kind,workers=workers,queue=queue,
-                                           reference_video=a.reference_video, image_capacity=capacity),spool)
+                                           reference_video=a.reference_video, image_capacity=capacity,
+                                           remote_images=a.allow_remote_images),spool)
             services.append(svc)
             app.on_startup.append(svc.start)
             app.on_cleanup.append(svc.stop)

@@ -29,4 +29,6 @@ DeepSeek 内联静态图片先经过媒体 Worker，压缩后再验证模型输�
 
 部署该策略须同时更新 Rust Shim 和 Python Worker，并保持 `SHIM_REQUEST_MEMORY_MIB` 至少为默认的 4096。HTTP JSON 解析按请求字节的 8 倍预留内存；512 MiB 的备用节点配置会在 48 MiB 图片经 base64 编码后提前返回 429。总 HTTP 请求体仍受独立的 256 MiB 上限和并发内存预算约束。回归入口为 `tests/test_deepseek_large_images.py`；设置 `RUST_SHIM_BINARY` 才会执行真实 Rust HTTP 与全新 Worker 的历史重放检查。
 
+Rust Shim 的 Chat、Responses 和 Messages 支持从 HTTPS URL 读取图片。此能力默认关闭；启用条件、安全限制和隔离部署要求见 [远程图片 URL](docs/remote-image-urls.md)。
+
 内网与 GitHub 主线保留各自历史。2026-12-09 A1 备用和 A2 生产新连接已更新为固定制品 `720f605`，沿用 `6d6764d` 媒体 Worker；生产 K31 为匹配协议修复的 3P3D。A1 专测入口已撤除，腾讯测试复用 A2 生产链路。已验证范围及旧连接保留状态见 [本轮生产记录](docs/tencent-k31-production-20261209.md)；主线提交不等于重新构建或重新部署制品。

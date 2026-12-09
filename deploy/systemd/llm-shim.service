@@ -6,6 +6,7 @@ After=network.target
 Type=simple
 User=shim
 Group=shim
+SupplementaryGroups=shim-media-sock
 WorkingDirectory=/opt/shim
 EnvironmentFile=/etc/shim/shim.env
 ExecStart=/opt/shim/current/scripts/start-shim

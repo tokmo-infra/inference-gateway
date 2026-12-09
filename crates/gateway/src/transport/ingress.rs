@@ -629,6 +629,11 @@ impl VerifiedCaller {
         self.request_scope.is_some()
     }
     pub fn path_allowed(&self, path: &str) -> bool {
+        // Beta Chat is a wire alias, with exactly the existing Chat grant.
+        let path = match path {
+            super::DEEPSEEK_BETA_CHAT => "/v1/chat/completions",
+            _ => path,
+        };
         let listed = self
             .caller
             .policy

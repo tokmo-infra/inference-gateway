@@ -13,7 +13,8 @@ from PIL import Image, ImageOps
 import pillow_heif
 from .media_formats import (ANIM_TYPES, IMAGE_LIMIT, IMAGE_PROFILES, IMAGE_TYPES, NATIVE_IMAGES,
                            VIDEO_PROFILES, VIDEO_TYPES, KIMI_PROFILE, KIMI_PIXELS, KIMI_INPUT,
-                           DEEPSEEK_PIXELS, DEEPSEEK_MAX_EDGE)
+                           DEEPSEEK_PIXELS, DEEPSEEK_MAX_EDGE, REMOTE_IMAGE_PROFILE,
+                           DEEPSEEK_IMAGE_PROFILES, HTTP_IMAGE_TYPES, HTTP_IMAGE_PIXELS)
 from .video_preprocess import PROFILE as GLM_FRAMES, MIME as GLM_FRAMES_MIME, VideoError, preprocess_video
 
 MIB = 1024 * 1024
@@ -101,10 +102,11 @@ def ds_pad(pic, target, alpha):
 
 
 def still(mime, src, dst, profile='default'):
-    if mime not in IMAGE_TYPES:
+    remote = profile == REMOTE_IMAGE_PROFILE
+    if mime not in IMAGE_TYPES or remote and mime not in HTTP_IMAGE_TYPES:
         raise MediaError('unsupported_media_type')
     source_pixels = (KIMI_PIXELS if profile == KIMI_PROFILE else
-                     DEEPSEEK_PIXELS if profile == 'deepseek' else IMAGE_PIXELS)
+                     HTTP_IMAGE_PIXELS if remote else DEEPSEEK_PIXELS if profile in DEEPSEEK_IMAGE_PROFILES else IMAGE_PIXELS)
     with image_open(src, {IMAGE_TYPES[mime]}, source_pixels) as im:
         if getattr(im, 'is_animated', False) or getattr(im, 'n_frames', 1) > 1:
             raise MediaError('media_is_animated' if mime in ANIM_TYPES else 'unsupported_animation')
@@ -119,10 +121,10 @@ def still(mime, src, dst, profile='default'):
         orientation = im.getexif().get(274, 1)
         w,h = im.size[::-1] if orientation in (5,6,7,8) else im.size
         target = (fit(w,h,lambda x,y: cells(x,y)<=4096) if profile=='kimi' else
-                  ds_size(w,h) if profile=='deepseek' else (w,h))
+                  ds_size(w,h) if profile in DEEPSEEK_IMAGE_PROFILES else (w,h))
         limit = KIMI_INPUT if profile == KIMI_PROFILE else IMAGE_LIMIT if profile != 'default' else IMAGE_OUT
-        native = NATIVE_IMAGES | {'image/gif'} if profile=='deepseek' else NATIVE_IMAGES
-        if mime in native and target == (w,h) and src.stat().st_size <= limit:
+        native = NATIVE_IMAGES | {'image/gif'} if profile in DEEPSEEK_IMAGE_PROFILES else NATIVE_IMAGES
+        if not remote and mime in native and target == (w,h) and src.stat().st_size <= limit:
             os.link(src, dst)
             return mime, False
         if orientation != 1:
@@ -134,12 +136,12 @@ def still(mime, src, dst, profile='default'):
             if dst.stat().st_size <= limit:return 'image/png', True
             if profile in ('default', KIMI_PROFILE):raise MediaError('media_too_large')
         alpha = im.has_transparency_data
-        out_jpeg = not alpha and (profile=='deepseek' or mime=='image/jpeg' or
+        out_jpeg = not alpha and (profile in DEEPSEEK_IMAGE_PROFILES or mime=='image/jpeg' or
                                   profile=='glm-image-v1' and mime!='image/png')
         pic = im.convert('RGBA' if alpha else 'RGB')
         pic.info.clear()
         if target != pic.size:
-            if profile=='deepseek':
+            if profile in DEEPSEEK_IMAGE_PROFILES:
                 pic = ds_pad(pic, target, alpha)
             else:
                 pic.thumbnail(target, Image.Resampling.LANCZOS)
@@ -149,12 +151,12 @@ def still(mime, src, dst, profile='default'):
             else:
                 pic.save(dst, 'PNG', compress_level=1 if profile=='glm-image-v1' else 6)
             size=dst.stat().st_size
-            if size <= limit and (profile != 'deepseek' or ds_output_ok(pic.size, size)):
+            if size <= limit and (profile not in DEEPSEEK_IMAGE_PROFILES or ds_output_ok(pic.size, size)):
                 return ('image/jpeg' if out_jpeg else 'image/png'), True
             shrink = (min(.875,.95*math.sqrt(limit/size)) if profile=='glm-image-v1'
                       else .8 if profile=='kimi' else .875)
             target = tuple(max(1,int(x*shrink)) for x in pic.size)
-            if profile == 'deepseek':
+            if profile in DEEPSEEK_IMAGE_PROFILES:
                 target = ds_size(*target)
                 pic = ds_pad(pic, target, alpha)
             else:
@@ -337,7 +339,8 @@ def main():
     a = parser.parse_args()
     pillow_heif.register_heif_opener(thumbnails=False, decode_threads=1)
     Image.MAX_IMAGE_PIXELS = (KIMI_PIXELS if a.profile == KIMI_PROFILE else
-                              DEEPSEEK_PIXELS if a.profile == 'deepseek' else IMAGE_PIXELS)
+                              HTTP_IMAGE_PIXELS if a.profile == REMOTE_IMAGE_PROFILE else
+                              DEEPSEEK_PIXELS if a.profile in DEEPSEEK_IMAGE_PROFILES else IMAGE_PIXELS)
     warnings.simplefilter('error', Image.DecompressionBombWarning)
     try:
         if a.kind == 'video' and a.profile == GLM_FRAMES:

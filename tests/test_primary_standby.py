@@ -858,6 +858,158 @@ class PrimaryStandby(unittest.TestCase):
             proc.terminate()
             self.assertEqual(proc.wait(timeout=8), 0)
 
+    def test_hot_backend_origins_reload_together_with_routes_and_keep_sse(self):
+        self.serving_fixture()
+        if os.geteuid() != 0 or any(parent.stat().st_uid or parent.stat().st_mode & 0o022
+                                    for parent in self.root.parents):
+            self.skipTest('needs root-controlled TMPDIR (for example a private isolated container mount)')
+        self.write('addresses', self.interfaces[0])
+        self.write('topology', dict(self.inventory, service_ip=self.anchor,
+                                   non_identity_addresses=[self.wg], allow_hot_backend_origins=True))
+        release, calls = threading.Event(), []
+        old, new = 'http://10.88.0.3:18001', 'http://10.88.0.4:18002'
+
+        class Proxy(BaseHTTPRequestHandler):
+            def do_POST(h):
+                h.rfile.read(int(h.headers['Content-Length']))
+                origin = h.path.split('/v1/')[0]
+                calls.append(origin)
+                h.send_response(200)
+                h.send_header('Content-Type', 'text/event-stream')
+                h.end_headers()
+                def send(delta, stop=None):
+                    frame = dict(id='chat-test', object='chat.completion.chunk', model='before',
+                                 choices=[dict(index=0, delta=delta, finish_reason=stop)])
+                    h.wfile.write(b'data: ' + json.dumps(frame).encode() + b'\n\n')
+                    h.wfile.flush()
+                send({'content':origin})
+                if origin == old:
+                    release.wait(20)
+                send({}, 'stop')
+                h.wfile.write(b'data: [DONE]\n\n')
+            def log_message(self, *_args): pass
+
+        def apply(generation, target, approved):
+            cfg = rules('before', target)
+            cfg['hot_backend_origins'] = {'generation':generation,'models':{'before':[approved]}}
+            self.write('rules', cfg)
+
+        def connect():
+            conn = self.connection(self.tls, self.anchor)
+            conn.request('POST','/v1/chat/completions',json.dumps({'model':'before','stream':True,
+                         'messages':[{'role':'user','content':'test'}]}),
+                         {'x-api-key':'fixture','Content-Type':'application/json'})
+            return conn
+
+        with ThreadingHTTPServer(('127.0.0.1',0),Proxy) as server:
+            worker = threading.Thread(target=server.serve_forever,daemon=True)
+            worker.start()
+            try:
+                apply(1, old, old)
+                env = dict(self.serving_env(0), SHIM_TEST_BACKEND_PROXY=f'127.0.0.1:{server.server_port}')
+                with self.listening(env) as proc, contextlib.closing(connect()) as first:
+                    stream = first.getresponse()
+                    self.assertEqual(stream.status, 200)
+                    self.assertIn(old.encode(), stream.readline())
+                    apply(2, new, new)
+                    generation = lambda: self.get(self.mgmt,'/shim_health')[1]['hot_backend_generation']
+                    self.wait_until(lambda:generation()==2,proc)
+                    with contextlib.closing(connect()) as second:
+                        self.assertIn(new.encode(), second.getresponse().read())
+                    apply(3, 'http://10.88.0.4:18003', new)
+                    self.wait_until(lambda: 'rules reload rejected; retaining last valid snapshot' in
+                                    (self.root/'serving.log').read_text(), proc)
+                    self.assertEqual(generation(), 2)
+                    with contextlib.closing(connect()) as second:
+                        self.assertIn(new.encode(), second.getresponse().read())
+                    release.set()
+                    self.assertIn(b'[DONE]', stream.read())
+                    self.assertEqual(calls, [old,new,new])
+            finally:
+                release.set()
+                server.shutdown()
+                worker.join()
+
+    def test_staged_hot_origin_conflict_closes_ingress(self):
+        self.serving_fixture()
+        if os.geteuid() != 0 or any(parent.stat().st_uid or parent.stat().st_mode & 0o022
+                                    for parent in self.root.parents):
+            self.skipTest('needs root-controlled TMPDIR (for example a private isolated container mount)')
+        assigned = '10.88.0.9'
+        origin = f'http://{assigned}:18001'
+        self.write('addresses', self.interfaces[0])
+        self.write('topology', dict(self.inventory, service_ip=self.anchor,
+                                   non_identity_addresses=[self.wg], allow_hot_backend_origins=True))
+        cfg = rules('before', origin)
+        cfg['hot_backend_origins'] = {'generation':1,'models':{'before':[origin]}}
+        self.write('rules', cfg)
+        env = dict(self.serving_env(0), SHIM_PRIMARY_STANDBY_MODE='stage')
+        with self.listening(env) as proc:
+            self.write('addresses', [*self.interfaces[0], assigned])
+            self.assertNotEqual(proc.wait(timeout=8), 0)
+            self.assertIn('hot backend origins must be distinct private IPv4 origins outside Shim addresses',
+                          (self.root/'serving.log').read_text())
+            self.assertFalse(self.reachable(self.anchor, self.tls))
+
+    def test_maintenance_canary_no_vip_and_only_limited_chat(self):
+        self.serving_fixture()
+        address, source = '127.0.0.2', '127.0.0.1'
+        self.write('addresses', [address])
+        self.write('topology', dict(self.inventory, a1_61_addresses=[address],
+                   maintenance_canary={'address':address,'source':source,'model':'before',
+                   'caller':'fixture','binding_profile':'fixture','binding_version':'1',
+                   'binding_namespace':'fixture'}))
+        model = rules('before')
+        model['backend_bindings']['before'].update(target='dynamo-contract', measured_usage=True,
+                                                   endpoints=['chat/completions'])
+        self.write('rules',model)
+        calls = []
+        class Proxy(BaseHTTPRequestHandler):
+            def do_POST(h):
+                calls.append(json.loads(h.rfile.read(int(h.headers['Content-Length']))))
+                data = json.dumps({'id':'chat-canary','object':'chat.completion','choices':[{'index':0,
+                                  'message':{'role':'assistant','content':'ok'},'finish_reason':'stop'}],
+                                  'usage':{'prompt_tokens':1,'completion_tokens':1,'total_tokens':2,
+                                           'prompt_tokens_details':{'cached_tokens':0}}}).encode()
+                h.send_response(200)
+                h.send_header('Content-Type','application/json')
+                h.send_header('Content-Length',str(len(data)))
+                h.end_headers()
+                h.wfile.write(data)
+            def log_message(self,*_args): pass
+
+        self.ctx.check_hostname = False  # Same generated CA; fixture cert SAN is 127.0.0.1 only.
+        body = {'model':'before','max_tokens':8,'messages':[{'role':'user','content':'fixture'}]}
+        def post(path='/v1/chat/completions', data=body, key='fixture', socksource=source):
+            with contextlib.closing(http.client.HTTPSConnection(address,self.tls,context=self.ctx,
+                                   source_address=(socksource,0),timeout=4)) as conn:
+                conn.request('POST',path,json.dumps(data),{'x-api-key':key,'Content-Type':'application/json'})
+                response = conn.getresponse()
+                return response.status,response.read()
+
+        with ThreadingHTTPServer((source,0),Proxy) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            env = dict(self.serving_env(1),SHIM_PRIMARY_STANDBY_MODE='maintenance-canary',
+                       SHIM_TEST_BACKEND_PROXY=f'127.0.0.1:{server.server_port}')
+            try:
+                with self.listening(env):
+                    self.assertFalse(self.reachable(address,self.http))
+                    self.assertFalse(self.reachable(address,self.mgmt))
+                    self.assertFalse(self.reachable(source,self.tls))
+                    self.assertEqual(post()[0],200)
+                    self.assertEqual(len(calls),1)
+                    self.assertIs(calls[0]['store'],False)
+                    self.assertEqual(post('/v1/responses')[0],404)
+                    self.assertEqual(post(key='wrong')[0],403)
+                    self.assertEqual(post(socksource='127.0.0.3')[0],404)
+                    for extra in ({'store':True},{'tools':[]},{'max_tokens':0},{'previous_response_id':'x'}):
+                        self.assertEqual(post(data=dict(body,**extra))[0],400,extra)
+                    self.assertEqual(len(calls),1)
+            finally:
+                server.shutdown()
+                worker.join()
+
     def test_multi_reload_and_drain_sse_when_anchor_is_lost(self):
         self.serving_fixture()
         self.write('addresses', self.interfaces[0])

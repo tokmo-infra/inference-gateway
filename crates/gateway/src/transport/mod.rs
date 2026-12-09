@@ -6,6 +6,7 @@ pub mod http_accept;
 pub mod ingress;
 pub mod ledger;
 pub mod listener;
+pub mod maintenance_canary;
 pub mod metrics;
 mod plain_compat;
 pub mod tls;
@@ -48,6 +49,7 @@ use tokio::{
 };
 type Result<T> = std::result::Result<T, ApiError>;
 const DEEPSEEK_BETA_CHAT: &str = "/beta/chat/completions";
+pub type SelectedOriginCheck = Box<dyn Fn(&str) -> std::result::Result<(), String> + Send + Sync>;
 pub struct App {
     pub moonshot_messages_path: bool,
     pub tls_callers: Option<Arc<tls_callers::Metrics>>,
@@ -57,6 +59,7 @@ pub struct App {
     pub failure_log: Option<failure_log::FailureLog>,
     pub failure_log_unavailable: bool,
     pub rules: arc_swap::ArcSwap<Rules>,
+    pub selected_origin_check: Option<SelectedOriginCheck>,
     pub client: reqwest::Client,
     pub media: media::Adapter,
     pub history: Option<Arc<Cluster>>,
@@ -730,7 +733,7 @@ fn authorized(
 async fn health(State(app): State<Arc<App>>) -> Json<Value> {
     let rules = app.rules.load();
     Json(
-        json!({"ok":true,"runtime":"rust","pid":std::process::id(),"workers":app.workers,"model_routes":rules.model_routes,"max_inflight":app.inflight.limit(),"inflight":app.inflight.active(),"request_memory_bytes":app.body_budget.used(),"stream_memory_bytes":app.stream_budget.used()}),
+        json!({"ok":true,"runtime":"rust","pid":std::process::id(),"workers":app.workers,"model_routes":rules.model_routes,"hot_backend_generation":rules.hot_backend_origins.as_ref().map(|h| h.generation),"max_inflight":app.inflight.limit(),"inflight":app.inflight.active(),"request_memory_bytes":app.body_budget.used(),"stream_memory_bytes":app.stream_budget.used()}),
     )
 }
 async fn metrics(State(app): State<Arc<App>>) -> String {
@@ -821,7 +824,19 @@ async fn handle(
     } else {
         Api::from_endpoint(request.uri().path()).unwrap()
     };
-    let authorization = authorized(&app, &request, source, listener);
+    let authorization = authorized(&app, &request, source, listener).and_then(|caller| {
+        if let Some(canary) = request.extensions().get::<maintenance_canary::Canary>()
+            && !canary.allowed_caller(caller.as_ref())
+        {
+            return Err(ApiError {
+                status: 404,
+                code: "model_not_found".into(),
+                message: "The requested model is not available.".into(),
+                param: None,
+            });
+        }
+        Ok(caller)
+    });
     if listener == ingress::Listener::Tls
         && matches!(api, Api::Messages | Api::CountTokens)
         && !matches!(authorization, Ok(Some(_)))
@@ -1090,9 +1105,11 @@ async fn process_inner(
     obs.diagnostic.stage = "request_read";
     obs.stage("read_request");
     let caller = obs.caller.clone();
+    let canary = parts.extensions.get::<maintenance_canary::Canary>();
     let cap = caller
         .as_ref()
-        .map_or(256 * 1024 * 1024, ingress::VerifiedCaller::body_limit);
+        .map_or(256 * 1024 * 1024, ingress::VerifiedCaller::body_limit)
+        .min(if canary.is_some() { maintenance_canary::BODY_CAP } else { usize::MAX });
     if let Some(n) = content_length(&parts.headers) {
         if n > cap as u64 {
             return Err(body_too_large());
@@ -1144,6 +1161,9 @@ async fn process_inner(
     obs.diagnostic.stage = "request_validation";
     if !body.is_object() {
         return Err(ApiError::invalid("", "Request body must be an object."));
+    }
+    if let Some(canary) = canary {
+        canary.check(&mut body, &parts.uri)?;
     }
     let anonymous = caller
         .as_ref()
@@ -1680,6 +1700,14 @@ async fn process_inner(
         tx.upstream();
     }
     let mut upstream = wait(preparation_deadline, async {
+        if rules.hot_backend_origins.is_some() {
+            // Consult the request's snapshot even if a reload has removed this origin.
+            let verify = app.selected_origin_check.as_ref().ok_or_else(ApiError::backend)?;
+            verify(&up).map_err(|error| {
+                eprintln!("hot backend dispatch refused: {error}");
+                ApiError::backend()
+            })?;
+        }
         app.client
             .post(url)
             .headers(bound.headers)

@@ -4,10 +4,12 @@ use socket2::{Domain, Protocol, Socket, Type};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     env, fs, io,
+    io::Read,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
 };
-use tokmo_gateway::config::Rules;
+use tokmo_gateway::{config::{Rules, Target}, transport::maintenance_canary::Canary};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -18,6 +20,9 @@ struct Inventory {
     #[serde(default)]
     non_identity_addresses: Vec<IpAddr>,
     direct_backend_origins: Vec<String>,
+    #[serde(default)]
+    allow_hot_backend_origins: bool,
+    maintenance_canary: Option<Canary>,
     http_port: u16,
     tls_port: u16,
     management_port: u16,
@@ -96,6 +101,7 @@ enum Mode {
     Stage,
     Primary,
     Maintenance,
+    Canary,
 }
 
 pub struct Candidate {
@@ -219,6 +225,20 @@ fn origin(s: &str) -> Result<(String, IpAddr, u16), String> {
     Ok((scheme.into(), addr.ip(), addr.port()))
 }
 
+fn canary_private(ip: Ipv4Addr) -> bool {
+    #[cfg(test)]
+    if ip.is_loopback() && env::var_os("SHIM_TEST_LOCAL_ADDRESSES").is_some() {
+        return true;
+    }
+    ip.is_private()
+}
+
+fn ip_is_forbidden_canary_source(inv: &Inventory, ip: Ipv4Addr) -> bool {
+    let ip = IpAddr::V4(ip);
+    ip == inv.service_ip || inv.a1_61_addresses.contains(&ip)
+        || inv.non_identity_addresses.contains(&ip)
+}
+
 impl Candidate {
     fn new(inv: Inventory, node: &str, mode: &str) -> Result<Self, String> {
         let (node, mode) =
@@ -227,8 +247,9 @@ impl Candidate {
                 ("A1/61", "stage") => (Node::A1, Mode::Stage),
                 ("A2/62", "primary") => (Node::A2, Mode::Primary),
                 ("A1/61", "maintenance-owner") => (Node::A1, Mode::Maintenance),
+                ("A1/61", "maintenance-canary") => (Node::A1, Mode::Canary),
                 _ => return Err(
-                    "expected stage on either node, primary on A2/62 or maintenance-owner on A1/61"
+                    "expected stage on either node, primary on A2/62 or maintenance-owner/maintenance-canary on A1/61"
                         .into(),
                 ),
             };
@@ -250,6 +271,18 @@ impl Candidate {
                 "service address, exclusive node identities and non-identity addresses must be distinct unicast IPs"
                     .into(),
             );
+        }
+        if mode == Mode::Canary {
+            let peer = inv.maintenance_canary.as_ref().ok_or("missing maintenance_canary policy")?;
+            if !inv.a1_61_addresses.contains(&IpAddr::V4(peer.address))
+                || !canary_private(peer.address) || !canary_private(peer.source)
+                || peer.address == peer.source
+                || peer.source.octets()[3] == 0 || peer.source.octets()[3] == 255
+                || ip_is_forbidden_canary_source(&inv, peer.source)
+                || !peer.valid_labels()
+            {
+                return Err("maintenance canary requires a private node address, distinct approved peer and nonempty binding labels".into());
+            }
         }
         let mut origins = HashSet::new();
         for entry in &inv.direct_backend_origins {
@@ -333,7 +366,14 @@ impl Candidate {
         .map(Some)
     }
 
+    pub fn canary(&self) -> Option<&Canary> {
+        (self.mode == Mode::Canary).then(|| self.inventory.maintenance_canary.as_ref()).flatten()
+    }
+
     pub fn plan(&self, check: bool) -> Result<BindPlan, String> {
+        if let Some(canary) = self.canary() {
+            return Ok(self.plan_from_ips([], [canary.address.into()]));
+        }
         if self.is_serving() {
             return self.reviewed_plan();
         }
@@ -477,20 +517,97 @@ impl Candidate {
         Ok(self.plan_from_ips(http, tls))
     }
 
+    pub fn read_rules(&self, path: &Path) -> Result<Vec<u8>, super::Error> {
+        if !self.inventory.allow_hot_backend_origins {
+            return Ok(fs::read(path)?);
+        }
+        // Enabling this makes publishing rules an egress approval action. Only
+        // root can replace the file or any directory traversed to open it.
+        const MAX_BYTES: u64 = 4 * 1024 * 1024;
+        if !path.is_absolute() || fs::canonicalize(path)? != path {
+            return Err("hot backend origins require a canonical absolute rules path".into());
+        }
+        for parent in path.ancestors().skip(1) {
+            let meta = fs::symlink_metadata(parent)?;
+            if !meta.is_dir() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+                return Err("hot backend origin rules require root-controlled directories".into());
+            }
+        }
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+            return Err("hot backend origin rules require a root-controlled regular file".into());
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_BYTES {
+            return Err("hot backend origin rules exceed the size limit".into());
+        }
+        Ok(bytes)
+    }
+
     pub fn rules(&self, rules: &Rules) -> Result<(), String> {
+        let local = if rules.hot_backend_origins.is_some() && self.inventory.allow_hot_backend_origins {
+            Some(local_addresses()?)
+        } else {
+            None
+        };
+        if let Some(c) = self.canary() {
+            let binding = rules.backend_bindings.get(&c.model).ok_or("missing canary binding")?;
+            if rules.backend_bindings.len() != 1 || !rules.model_alias.is_empty()
+                || binding.target != Target::Dynamo || binding.endpoints != ["chat/completions"]
+                || binding.version != c.binding_version || binding.namespace != c.binding_namespace
+                || binding.profile != c.binding_profile || binding.session_affinity_header.is_some()
+            {
+                return Err("maintenance canary requires its one explicitly approved Chat-only Dynamo binding".into());
+            }
+        }
+        self.validate_routes(rules, local.as_ref())
+    }
+
+    fn validate_routes(&self, rules: &Rules, local: Option<&LocalAddresses>) -> Result<(), String> {
         if rules.default_route.is_some() {
             return Err("default_route is forbidden in primary-standby mode".into());
         }
-        for route in rules.model_routes.values() {
+        let mut extra = HashMap::new();
+        if let Some(hot) = &rules.hot_backend_origins {
+            let local = local.ok_or("hot backend origins must be enabled in the pinned topology")?;
+            if hot.generation == 0 || hot.generation > (1 << 53) - 1 || hot.models.len() > 128 {
+                return Err("invalid hot backend origin generation or model count".into());
+            }
+            let inv = &self.inventory;
+            for (model, approved) in &hot.models {
+                if !rules.backend_bindings.contains_key(model) || approved.is_empty() || approved.len() > 32 {
+                    return Err("hot backend origins require a bound model and 1–32 origins".into());
+                }
+                let mut origins = HashSet::new();
+                for entry in approved {
+                    let o = origin(entry)?;
+                    if !matches!(o.1, IpAddr::V4(ip) if ip.is_private())
+                        || o.1 == inv.service_ip
+                        || inv.a1_61_addresses.contains(&o.1)
+                        || inv.a2_62_addresses.contains(&o.1)
+                        || inv.non_identity_addresses.contains(&o.1)
+                        || local.0.contains_key(&o.1)
+                        || !origins.insert(o)
+                    {
+                        return Err("hot backend origins must be distinct private IPv4 origins outside Shim addresses".into());
+                    }
+                }
+                extra.insert(model, origins);
+            }
+        }
+        for (model, route) in &rules.model_routes {
             let urls = route
                 .as_array()
                 .map_or_else(|| std::slice::from_ref(route), Vec::as_slice);
             for value in urls {
-                if !self
-                    .origins
-                    .contains(&origin(value.as_str().ok_or("invalid model route")?)?)
-                {
-                    return Err("model route is not a reviewed direct backend origin".into());
+                let o = origin(value.as_str().ok_or("invalid model route")?)?;
+                if !self.origins.contains(&o) && !extra.get(model).is_some_and(|set| set.contains(&o)) {
+                    return Err("model route is not a reviewed direct backend origin for this binding".into());
                 }
             }
         }
@@ -557,11 +674,37 @@ impl Candidate {
     }
     pub fn verify_interfaces(&self, plan: &BindPlan) -> Result<(), String> {
         let local = self.checked_addresses()?;
-        if self.is_serving() {
+        if self.canary().is_some() {
+            if local.0.contains_key(&self.inventory.service_ip) {
+                return Err("maintenance canary cannot run on the VIP owner".into());
+            }
+            self.verify_plan_addresses(&local, plan, false)?;
+        } else if self.is_serving() {
             self.verify_local(&local, plan)?;
         }
         Ok(())
     }
+    pub fn verify_running(&self, plan: &BindPlan, rules: &Rules) -> Result<(), String> {
+        self.verify_interfaces(plan)?;
+        // A backend address must also stay nonlocal after its approval is loaded.
+        if rules.hot_backend_origins.is_some() {
+            self.validate_routes(rules, Some(&local_addresses()?))?;
+        }
+        Ok(())
+    }
+
+    pub fn verify_selected_origin(&self, selected: &str) -> Result<(), String> {
+        let selected = origin(selected)?;
+        if local_addresses()?.0.contains_key(&selected.1) {
+            return Err("selected backend origin is assigned to the local Shim host".into());
+        }
+        Ok(())
+    }
+
+    pub fn monitors_running(&self) -> bool {
+        self.is_serving() || self.inventory.allow_hot_backend_origins
+    }
+
     fn checked_addresses(&self) -> Result<LocalAddresses, String> {
         let local = local_addresses()?;
         if self
@@ -574,7 +717,7 @@ impl Candidate {
         Ok(local)
     }
     pub fn monitor_bind_allowed(&self, ip: IpAddr) -> bool {
-        if !self.is_serving() {
+        if !self.is_serving() || self.canary().is_some() {
             ip.is_loopback()
         } else {
             self.identities(self.node).0.contains(&ip)
@@ -587,7 +730,7 @@ impl Candidate {
     /// The only missing address a standby may tolerate is the unassigned VIP.
     /// A down or duplicate VIP is not the same as an absent VIP.
     pub fn standby_readiness(&self, plan: &BindPlan) -> Result<bool, String> {
-        if !self.is_serving() {
+        if !self.is_serving() || self.canary().is_some() {
             return Err(
                 "standby probe requires the node's intended serving mode, not stage".into(),
             );
@@ -689,6 +832,8 @@ mod tests {
             a1_61_addresses: vec![ip("192.0.2.30")],
             non_identity_addresses: vec![ip("192.0.2.90"), ip("2001:db8::90")],
             direct_backend_origins: vec!["https://[2001:db8::1]:443".into()],
+            allow_hot_backend_origins: false,
+            maintenance_canary: None,
             http_port: 18080,
             tls_port: 18443,
             management_port: 18081,
@@ -755,6 +900,41 @@ mod tests {
         }
         assert!(local_addresses().unwrap().usable(ip("127.0.0.1")));
     }
+    #[test]
+    fn hot_origins_require_opt_in_and_approval_for_each_binding() {
+        use serde_json::json;
+        let mut inventory = inventory();
+        inventory.non_identity_addresses.push(ip("10.17.0.61"));
+        let model = json!({"target":"dynamo-contract", "profile":"default", "version":"1",
+            "namespace":"test", "endpoints":["chat/completions"]});
+        let mut value = json!({"model_routes":{"alpha":"http://10.17.0.85:18000"},
+            "backend_bindings":{"alpha":model},
+            "hot_backend_origins":{"generation":1,"models":{"alpha":["http://10.17.0.85:18000"]}}});
+        let read = |value: &serde_json::Value| serde_json::from_value::<Rules>(value.clone()).unwrap();
+        let local: LocalAddresses = [ip("10.17.0.86")].into_iter().collect();
+        let off = Candidate::new(inventory, "A2/62", "stage").unwrap();
+        assert!(off.rules(&read(&value)).is_err());
+        let mut inv = off.inventory;
+        inv.allow_hot_backend_origins = true;
+        let candidate = Candidate::new(inv, "A2/62", "stage").unwrap();
+        assert!(candidate.validate_routes(&read(&value), Some(&local)).is_ok());
+        value["model_routes"]["alpha"] = json!(["http://10.17.0.85:18000", "http://10.17.0.85:18001"]);
+        assert!(candidate.validate_routes(&read(&value), Some(&local)).is_err());
+        for url in ["http://10.17.0.61:18000", "http://10.17.0.86:18000", "http://host:18000",
+            "http://192.0.2.55:18000", "http://127.0.0.1:99", "http://169.254.0.1:80",
+            "http://10.17.0.85:18000/path", "http://10.17.0.85:18000?q=x"]
+        {
+            value["model_routes"]["alpha"] = json!(url);
+            value["hot_backend_origins"]["models"]["alpha"] = json!([url]);
+            assert!(candidate.validate_routes(&read(&value), Some(&local)).is_err(), "{url}");
+        }
+        value["model_routes"]["alpha"] = json!("http://10.17.0.85:18000");
+        value["hot_backend_origins"]["models"] = json!({"beta":["http://10.17.0.85:18000"]});
+        value["model_routes"]["beta"] = value["model_routes"]["alpha"].clone();
+        value["backend_bindings"]["beta"] = value["backend_bindings"]["alpha"].clone();
+        assert!(candidate.validate_routes(&read(&value), Some(&local)).is_err());
+    }
+
     #[test]
     fn inventory_does_not_accept_a_shim_or_ambiguous_backend_origin() {
         for endpoint in [

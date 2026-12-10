@@ -12,6 +12,29 @@
 
 候选的标准离线回归：python3 tests/fixtures/unified_ingress_smoke.py PATH_TO_GATEWAY deploy/history/migrate.py --large --drain 65。脚本只启动回环端口、一次性证书、合成凭据与模拟后端。有本地媒体依赖时加 --media-worker，离线检查真实 Unix socket 编解码。它不能证明真实 New API、GPU、历史权属、带宽或生产网络已验收。
 
+### Dynamo 推理前缀：默认共享，按绑定开启 caller 隔离
+
+Rust 统一入口只对 `dynamo-contract` 的出站 `X-Tenant-ID` 应用此策略。对 Shim 管理历史或明确无状态的绑定，普通已登记 caller 默认共享部署与 binding namespace 的前缀。键仍是原 `shim-binding/v1` HMAC（purpose 为 `cache-namespace`，输入依次为部署 tenant、binding namespace）。使用同一绑定密钥、tenant 和 namespace 时，与旧无注册表 HTTP 线路的键逐字节相同。这里只选择前缀分区，实际命中还取决于输入和引擎中是否仍有该前缀。
+
+在 `SHIM_RULES_PATH` 的 `backend_bindings["deepseek-v4.1-flash-1017"]` **现有对象中**增加以下字段即可按 caller 隔离（示例是字段片段）：
+
+```json
+{ "isolate_prefix_cache_per_caller": true }
+```
+
+删除字段或设置 JSON 布尔值 `false` 即关闭隔离。保留其余规则，在同目录写完完整 JSON 后原子替换原文件；进程约每 2 秒检查一次。开关与同文件的 binding 配置一起校验、一起生效，已开始读请求体的推理仍使用原规则快照。类型错误（如字符串 `"false"` 或 `null`）、非法绑定等使整次更新失败，继续使用上一份有效规则；管理端 `/shim_health` 的 `rules_error` 可供检查。部署 tenant 和密钥仍是启动材料，不随这个开关轮换。
+
+| 入口 / 原有授权 | 缺省或 `false`：前缀分区 | `true`：前缀分区 |
+| --- | --- | --- |
+| 普通已登记 caller（含 TLS keyed） | 当前部署 + binding namespace | 原 `ingress-channel/v1` caller tenant + binding namespace |
+| 已匹配且显式批准 `legacy_binding_cache` | 原 legacy tenant、密钥与 namespace | 前缀单独改用当前 caller 的键；匿名兼容来源用原请求级 tenant |
+| 匿名 `plain_source_compat`，无 legacy 授权 | 每请求独立 | 每请求独立 |
+| 无注册表的固定 tenant 入口 | 原固定 tenant | 同左；无可信 caller 可再细分，不使用客户端 Bearer 或自报头作身份 |
+
+已在旧注册 TLS 私有分区预热的内容不会搬迁或双读。若需继续命中那个分区，应使用相同密钥、部署、caller 名及 namespace 并显式设为 `true`；共享模式可复用原部署共享分区，不能同时复用各 caller 的私有预热。单独改变 binding namespace 本来就会改变历史 contract scope，切换前缀策略本身无需改 namespace。
+
+普通 caller 的 `X-Dynamo-Session-ID` 仍按 caller 派生；显式 legacy 的旧 session 线路及其限制也保持原样。两种模式都不改变 `bound.scope`、Conversation owner、写入/续写授权、凭证与模型 ACL。该规则不改写 Router/legacy 的 salt、媒体键或独立后端的 native history；非 Dynamo 绑定配置 `true` 会被拒绝。Dynamo 若声明或默认使用 backend 历史 owner，不会被默认切入部署共享分区；启用 Responses 的 Dynamo binding 仍必须由 Shim 管理历史。
+
 ### 公网 TLS 的连接期限
 
 | 阶段 | 旧 Python 现役值 | 统一 Rust |

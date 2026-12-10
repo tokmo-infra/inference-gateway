@@ -3,6 +3,8 @@ Optional crossover uses the actual historical Python TLS source and core binary 
 """
 from contextlib import ExitStack, closing, contextmanager
 import hashlib
+import hmac
+from http.client import HTTPSConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -57,6 +59,104 @@ def configure(root, url=None):
 
 def headers(actor):
     return {'X-Session-ID':'same-affinity', **({'Authorization':'Bearer key-'+actor} if actor else {})}
+
+
+def test_dynamo_prefix_rules_reload_without_repartitioning_history(lab, tmp_path):
+    gateway, _, tls, trust, seen, _ = lab
+    env = configure(tmp_path)
+    callers = {'a': policy('key-a', shared=False), 'b': policy('key-b', shared=False),
+               'legacy': policy('key-legacy')}
+    write(tmp_path/'callers', {'callers': callers})
+    path = tmp_path/'rules'
+    rules = json.loads(path.read_bytes())
+    binding = rules['backend_bindings'][DS]
+    flag = 'isolate_prefix_cache_per_caller'
+    binding[flag] = False
+    write(path, rules)
+    inline = dict(model=DS, input='shared bytes', store=False)
+
+    def opaque(key, purpose, *parts):
+        data = json.dumps(['shim-binding/v1', purpose, *parts], separators=(',', ':')).encode()
+        return 'v1.' + hmac.new(key, data, hashlib.sha256).hexdigest()
+
+    active_key = (tmp_path/'key').read_bytes()
+    old_key = (tmp_path/'old-binding').read_bytes()
+    shared = opaque(active_key, 'cache-namespace', 'fixture', DS)
+    old = opaque(old_key, 'cache-namespace', 'old-core', DS)
+    tenants = {a: opaque(active_key, 'ingress-channel/v1', 'fixture', a) for a in callers}
+    private = {a: opaque(active_key, 'cache-namespace', t, DS) for a, t in tenants.items()}
+    logical = '["x-session-id","same-affinity"]'
+    def check(actor, expected, namespace=DS):
+        hdr = {**headers(actor), 'X-Tenant-ID':'spoof', 'X-Dynamo-Session-ID':'spoof'}
+        status, data = request(tls, RESP, inline, hdr, trust)
+        assert status == 200, data
+        body, wire = seen[-1]
+        assert body['store'] is False and 'cache_salt' not in body
+        key, tenant = (old_key, 'old-core') if actor == 'legacy' else (active_key, tenants[actor])
+        assert wire['x-tenant-id'] == expected
+        assert wire['x-dynamo-session-id'] == opaque(key, 'session', tenant, namespace, logical)
+
+    def history(root):
+        follow = dict(inline, previous_response_id=root)
+        before = len(seen)
+        assert request(tls, RESP, follow, headers('b'), trust)[0] == 404
+        assert len(seen) == before
+        assert request(tls, RESP, follow, headers('a'), trust)[0] == 200
+        assert 'owner-only' in json.dumps(seen[-1][0]['input'])
+
+    def reload(marker):
+        log = tmp_path/'log'
+        before = log.read_text().count(marker)
+        write(path, rules)  # rename a complete document over the running process's file
+        wait(lambda: log.read_text().count(marker) > before)
+
+    with gateway(BIN, extra_env=env):
+        check('a', shared); check('b', shared); check('legacy', old)
+        status, data = request(tls, RESP, dict(inline, input='owner-only', store=True), headers('a'), trust)
+        assert status == 200, data
+        root = json.loads(data)['id']
+        history(root)
+
+        # 100 Continue is emitted when the handler polls the body, after it took its rules snapshot.
+        with closing(HTTPSConnection('127.0.0.1', tls, context=trust, timeout=8)) as conn:
+            raw = json.dumps(inline).encode()
+            conn.putrequest('POST', RESP)
+            for name, value in {**headers('a'), 'Content-Type':'application/json',
+                                'Expect':'100-continue', 'Content-Length':str(len(raw))}.items():
+                conn.putheader(name, value)
+            conn.endheaders()
+            with conn.sock.makefile('rb') as interim:
+                assert interim.readline().split()[1] == b'100' and interim.readline() == b'\r\n'
+            binding[flag] = True
+            reload('rules reloaded and validated')
+            for actor in callers:
+                check(actor, private[actor])
+            conn.send(raw)
+            reply = conn.getresponse()
+            assert reply.status == 200, reply.read()
+            reply.read()
+            assert seen[-1][1]['x-tenant-id'] == shared
+        history(root)
+
+        binding[flag] = 'false'  # invalid type; no field of this candidate may be installed
+        binding['namespace'] = 'wrong-namespace'
+        reload('rules reload rejected')
+        for actor in callers:
+            check(actor, private[actor])
+        history(root)
+
+        # A valid namespace change takes effect too, including on the legacy session path.
+        namespace = 'reloaded-namespace'
+        binding.update({flag: True, 'namespace': namespace})
+        reload('rules reloaded and validated')
+        for actor in callers:
+            check(actor, opaque(active_key, 'cache-namespace', tenants[actor], namespace), namespace)
+
+        del binding[flag]
+        binding['namespace'] = DS
+        reload('rules reloaded and validated')
+        check('b', shared); check('a', shared); check('legacy', old)
+        history(root)
 
 
 def test_tls_callers_share_prefix_and_media_conversions_but_not_history(lab, tmp_path):

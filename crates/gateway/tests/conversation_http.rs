@@ -40,7 +40,8 @@ async fn authorized_conversation_replays_committed_json_and_stream_turns() {
     let unblock = release.clone();
     let (backend,bt)=serve(Router::new().route("/v1/responses", post(move |headers:http::HeaderMap, Json(b):Json<Value>| {let tx=tx.clone();let unblock=unblock.clone();async move{
   assert!(!headers.contains_key("idempotency-key"));
-  assert!(b["conversation"].is_null());assert_eq!(b["store"],false);tx.send(b.clone()).unwrap();
+  assert!(b["conversation"].is_null());assert_eq!(b["store"],false);
+  tx.send((headers["x-tenant-id"].to_str().unwrap().to_owned(), b.clone())).unwrap();
   let input = b["input"].as_array().and_then(|items| items.last()).unwrap_or(&b["input"]).to_string();
   if input.contains("hold-unique") { unblock.notified().await; }
   if input.contains("broken-unique") { return http::StatusCode::NOT_FOUND.into_response(); }
@@ -114,7 +115,7 @@ async fn authorized_conversation_replays_committed_json_and_stream_turns() {
         bandwidth: None,
     });
     let (url, gt) = serve(transport::public_router(app.clone(), Listener::Tls)).await;
-    let (second, gt2) = serve(transport::public_router(app, Listener::Tls)).await;
+    let (second, gt2) = serve(transport::public_router(app.clone(), Listener::Tls)).await;
     let base = format!("{url}/v1/conversations");
     let post = |k: &str, b: &Value| {
         client
@@ -173,6 +174,27 @@ async fn authorized_conversation_replays_committed_json_and_stream_turns() {
     bad["previous_response_id"] = json!("resp_something");
     assert_eq!(post(key, &bad).await.unwrap().status(), 400);
     assert!(rx.try_recv().is_err());
+    // Both accounts can infer. Changing the prefix policy on this generic Dynamo
+    // binding must neither transfer ownership nor invalidate an existing conversation.
+    let mut shared_prefix = None;
+    for isolated in [false, true, false] {
+        let mut rules = (**app.rules.load()).clone();
+        rules.backend_bindings.get_mut("fixture").unwrap().isolate_prefix_cache_per_caller = isolated;
+        app.rules.store(Arc::new(rules));
+        let mut prefixes = Vec::new();
+        for actor in [key, other] {
+            let inline = json!({"model":"fixture","input":"same public prefix","store":false});
+            assert_eq!(post(actor, &inline).await.unwrap().status(), 200);
+            prefixes.push(rx.try_recv().unwrap().0);
+        }
+        assert_eq!(prefixes[0] != prefixes[1], isolated);
+        let shared = shared_prefix.get_or_insert_with(|| prefixes[0].clone());
+        assert_eq!(prefixes[0] != *shared, isolated);
+        assert_eq!(client.get(&get).bearer_auth(key).send().await.unwrap().status(), 200);
+        assert_eq!(client.get(&get).bearer_auth(other).send().await.unwrap().status(), 404);
+        assert_eq!(post(other, &req).await.unwrap().status(), 404);
+        assert!(rx.try_recv().is_err());
+    }
     let retryable = || {
         client
             .post(format!("{url}/v1/responses"))
@@ -187,7 +209,8 @@ async fn authorized_conversation_replays_committed_json_and_stream_turns() {
     assert!(status.is_success(), "{status} {v}");
     assert_eq!(v["conversation"]["id"], id);
     assert_eq!(v["store"], true);
-    let seen = rx.try_recv().unwrap();
+    let (prefix, seen) = rx.try_recv().unwrap();
+    assert_eq!(Some(prefix), shared_prefix);
     assert!(seen["input"].to_string().contains("first-turn"));
     let dup = retryable().await.unwrap();
     assert_eq!(dup.status(), 409);
@@ -208,7 +231,7 @@ async fn authorized_conversation_replays_committed_json_and_stream_turns() {
     .await
     .unwrap();
     assert!(s.contains("response.completed") && s.contains(id), "{s}");
-    let seen = rx.try_recv().unwrap()["input"].to_string();
+    let seen = rx.try_recv().unwrap().1["input"].to_string();
     for marker in ["first-turn", "remembered-answer", "second-turn"] {
         assert!(seen.contains(marker), "{seen}");
     }
@@ -221,14 +244,14 @@ async fn authorized_conversation_replays_committed_json_and_stream_turns() {
     .error_for_status()
     .unwrap();
     assert!(
-        rx.try_recv().unwrap()["input"]
+        rx.try_recv().unwrap().1["input"]
             .to_string()
             .contains("second-turn")
     );
     let holding = json!({"model":"fixture","conversation":id,"input":"hold-unique"});
     let held = tokio::spawn(post(key, &holding));
     let input = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
-    assert!(input["input"].to_string().contains("hold-unique"));
+    assert!(input.1["input"].to_string().contains("hold-unique"));
     let busy = post(key, &json!({"model":"fixture","conversation":id,"input":"busy-unique","stream":true})).await.unwrap();
     assert_eq!(busy.status(), 409);
     assert_eq!(busy.json::<Value>().await.unwrap()["error"]["code"], "conversation_busy");
@@ -251,7 +274,7 @@ async fn authorized_conversation_replays_committed_json_and_stream_turns() {
     assert!(duplicate["error"]["message"].as_str().unwrap().contains("no commit"));
     assert!(rx.try_recv().is_err());
     assert_eq!(post(key, &json!({"model":"fixture","conversation":id,"input":"after-restart"})).await.unwrap().status(), 200);
-    let replay = rx.try_recv().unwrap()["input"].to_string();
+    let replay = rx.try_recv().unwrap().1["input"].to_string();
     assert!(replay.contains("hold-unique") && !replay.contains("broken-unique") && !replay.contains("busy-unique"));
     gt.abort();
     gt2.abort();

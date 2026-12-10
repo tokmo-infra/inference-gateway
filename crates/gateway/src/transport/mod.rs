@@ -1401,6 +1401,9 @@ async fn process_inner(
         preparation_deadline = Some(preparation_deadline.map_or(limit, |d| d.min(limit)));
     }
     let mut scope = backends::BindingScope::new(tenant, &app.key);
+    if caller.is_some() && !anonymous {
+        scope.deployment_cache_tenant = Some(&app.tenant);
+    }
     if legacy_cache {
         scope.legacy_cache = Some(app.legacy_cache.as_ref().ok_or_else(ApiError::backend)?);
     }

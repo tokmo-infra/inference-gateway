@@ -85,6 +85,59 @@ fn old_dynamo_route_with_new_request_ownership() {
     assert!(route(&binding, split, &h).session.is_none()); // Not forwarded by the legacy HTTP edge.
 }
 
+#[test]
+fn dynamo_prefix_policy_changes_only_the_prefix_header() {
+    let mut b = binding("dynamo-contract");
+    b.measured_usage = true;
+    b.responses_history = Some("shim".into());
+    b.validate(DS).unwrap();
+    let scope = BindingScope {
+        deployment_cache_tenant: Some("old"),
+        ..BindingScope::new("caller-a", &[b'o'; 32])
+    };
+    let mut h = HeaderMap::new();
+    h.insert("x-session-id", HeaderValue::from_static("logical"));
+    let route = |b: &Binding, s| backends::bind_scoped(b, DS, s, "request", &h).unwrap();
+    let shared = route(&b, scope);
+    assert_eq!(shared.headers["x-tenant-id"], OLD_SALT); // Existing fixed-deployment wire bytes.
+    let private = route(&b, BindingScope::new(scope.tenant, scope.key));
+    assert_ne!(private.headers["x-tenant-id"], OLD_SALT);
+    assert_eq!(shared.session, private.session);
+    assert_eq!(shared.scope, private.scope);
+
+    // Native history may use the same header; never widen such a binding.
+    b.responses_history = None; // defaults to backend for this model
+    b.validate(DS).unwrap();
+    assert_eq!(route(&b, scope).headers, private.headers);
+    b.responses_history = Some("shim".into());
+    let legacy = LegacyBindingCache::new("old".into(), vec![b'o'; 32]).unwrap();
+    let split = BindingScope {
+        legacy_cache: Some(&legacy),
+        deployment_cache_tenant: Some("different"),
+        ..scope
+    };
+    let old = route(&b, split);
+    assert_eq!(old.headers["x-tenant-id"], OLD_SALT);
+    assert_eq!(old.session.as_deref(), Some(OLD_SESSION));
+    b.isolate_prefix_cache_per_caller = true;
+    for (s, session) in [(scope, &private.session), (split, &old.session)] {
+        let bound = route(&b, s);
+        assert_eq!(bound.headers["x-tenant-id"], private.headers["x-tenant-id"]);
+        assert_eq!(bound.scope, private.scope);
+        assert_eq!(&bound.session, session);
+    }
+    for target in [Target::Legacy, Target::Router] {
+        b.target = target;
+        b.measured_usage = false;
+        b.session_affinity_header = None;
+        b.router_media_disabled = true;
+        b.isolate_prefix_cache_per_caller = false;
+        b.validate(DS).unwrap();
+        b.isolate_prefix_cache_per_caller = true;
+        assert!(b.validate(DS).unwrap_err().contains("isolate_prefix_cache_per_caller"));
+    }
+}
+
 #[tokio::test]
 async fn router_cache_uses_old_key_and_preserves_client_subpartition() {
     let cache = LegacyBindingCache::new("old".into(), vec![b'o'; 32]).unwrap();

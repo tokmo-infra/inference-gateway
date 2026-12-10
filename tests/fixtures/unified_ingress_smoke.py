@@ -279,8 +279,10 @@ def suite(binary, migrate, large=False, drain=0, log_failure=False, media_worker
             for who in ("a", "a", "b"):
                 assert http(CHAT + "?discard=secret",who,chat(),headers=fake)[0] == 200
             calls = upstream.calls[-3:]
-            for label in ["x-tenant-id", "x-dynamo-session-id"]:
-                assert calls[0][1][label] == calls[1][1][label] != calls[2][1][label]
+            prefixes = [h["x-tenant-id"] for _, h, _ in calls]
+            sessions = [h["x-dynamo-session-id"] for _, h, _ in calls]
+            assert prefixes[0] == prefixes[1] == prefixes[2] != "fake"
+            assert sessions[0] == sessions[1] != sessions[2] and "fake" not in sessions
             assert all(path == CHAT and not set(h).intersection({"x-tokmo-caller-key","authorization","cookie","x-shim-history-tenant"}) for path,h,_ in calls)
             try_glm = http(CHAT,"a",chat(FLASH, reasoning_effort="none"))
             assert try_glm[0] == 200, try_glm

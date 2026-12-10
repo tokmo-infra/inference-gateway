@@ -39,6 +39,9 @@ pub struct Binding {
     pub dynamo_chat_video: bool,
     pub timeout_seconds: Option<f64>,
     pub session_affinity_header: Option<String>,
+    /// Use the authenticated caller's original Dynamo prefix partition instead of the shared one.
+    #[serde(default)]
+    pub isolate_prefix_cache_per_caller: bool,
     pub upstream_api_key_env: Option<String>,
     pub responses_tools_compat: Option<bool>,
     /// Set false to bypass optional public protocol shims on this binding.
@@ -83,6 +86,9 @@ impl Binding {
     }
     pub fn validate(&self, model: &str) -> Result<(), String> {
         use crate::models::kimi_k3_chat;
+        if self.isolate_prefix_cache_per_caller && self.target != Target::Dynamo {
+            return Err("isolate_prefix_cache_per_caller requires dynamo-contract".into());
+        }
         if self.profile == kimi_k3_chat::PROFILE
             && !(kimi_k3_chat::selected(model, self)
                 && self.endpoints == ["chat/completions"]

@@ -324,7 +324,7 @@ pub async fn request_scoped(
     }
     labels.extend(rewrites);
     if binding.target == Target::Router {
-        let (tenant, key) = scope.cache();
+        let (tenant, key) = scope.legacy_or_active();
         let mut parts = vec![tenant, binding.namespace.as_str()];
         if !body["cache_salt"].is_null() {
             let salt = body["cache_salt"]

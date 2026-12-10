@@ -1476,6 +1476,8 @@ async fn process_inner(
             None
         };
     let prepared = wait(preparation_deadline, async {
+        let optional_hosted_text = ds41_responses && binding.responses_optional_hosted_text
+            && !managed_conversation && !stored_prompt && tools::optional_hosted::apply(&mut body);
         let beta_prefix = beta_chat && crate::models::deepseek::prepare_beta_prefix(&mut body)?;
         let legacy_functions = api == Api::Chat
             && binding.target == Target::Dynamo
@@ -1628,6 +1630,9 @@ async fn process_inner(
         .await?;
         if beta_prefix {
             labels.push("deepseek-beta-prefix".into());
+        }
+        if optional_hosted_text {
+            labels.push("responses-optional-hosted:text-only".into());
         }
         if legacy_functions {
             labels.push("chat-legacy-functions".into());

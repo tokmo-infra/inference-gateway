@@ -45,6 +45,9 @@ pub struct Binding {
     /// DeepSeek performance profile: turn reasoning off when the caller did not select it.
     #[serde(default)]
     pub default_thinking_off: bool,
+    /// DS4.1 only: allow text responses when every declared hosted tool is optional and unavailable.
+    #[serde(default)]
+    pub responses_optional_hosted_text: bool,
     pub upstream_api_key_env: Option<String>,
     pub responses_tools_compat: Option<bool>,
     /// Set false to bypass optional public protocol shims on this binding.
@@ -89,6 +92,11 @@ impl Binding {
     }
     pub fn validate(&self, model: &str) -> Result<(), String> {
         use crate::models::kimi_k3_chat;
+        if self.responses_optional_hosted_text && !(crate::backends::prepare::ds41_dynamo_options(model, self)
+            && self.protocol_compat() && self.responses_tools_compat.unwrap_or(true)
+            && self.endpoints.iter().any(|e| e == "responses")) {
+            return Err("optional hosted text requires the reviewed DS4.1 Dynamo Responses binding".into());
+        }
         if self.isolate_prefix_cache_per_caller && self.target != Target::Dynamo {
             return Err("isolate_prefix_cache_per_caller requires dynamo-contract".into());
         }

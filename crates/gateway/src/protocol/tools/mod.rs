@@ -1,5 +1,6 @@
 //! Request-local client-executed tools; no code or shell command is executed.
 mod grammar;
+pub(crate) mod optional_hosted;
 mod streaming;
 use crate::error::ApiError;
 use serde_json::{Value, json};

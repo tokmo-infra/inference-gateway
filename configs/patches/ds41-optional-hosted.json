@@ -1,0 +1,6 @@
+[
+  {"op":"test","path":"/backend_bindings/deepseek-v4.1-flash-1017/target","value":"dynamo-contract"},
+  {"op":"test","path":"/backend_bindings/deepseek-v4.1-flash-1017/profile","value":"performance-default-v1"},
+  {"op":"test","path":"/backend_bindings/deepseek-v4.1-flash-1017/version","value":"20261205-t01"},
+  {"op":"add","path":"/backend_bindings/deepseek-v4.1-flash-1017/responses_optional_hosted_text","value":true}
+]

@@ -13,6 +13,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::Semaphore;
+pub(crate) mod conversation_retry;
+mod conversations;
 pub mod events;
 pub mod unix;
 pub const MAX_HISTORY: usize = 64 * 1024 * 1024;
@@ -123,6 +125,7 @@ fn verify(key: &[u8], label: &[u8], value: &[u8], tag: &str) -> bool {
 pub struct LocalHistory {
     db: Connection,
     lock: File,
+    directory: PathBuf,
     ttl: f64,
     exclusive: bool,
 }
@@ -218,28 +221,28 @@ impl LocalHistory {
             CREATE INDEX IF NOT EXISTS session_expiry ON sessions(expires);
             CREATE TABLE IF NOT EXISTS turns(id TEXT PRIMARY KEY,root TEXT NOT NULL REFERENCES sessions(root) ON DELETE CASCADE,parent TEXT,input BLOB NOT NULL,output BLOB NOT NULL);
             CREATE INDEX IF NOT EXISTS turns_root ON turns(root);").map_err(db_error)?;
-        if !exclusive {
-            FileExt::unlock(&lock).map_err(|_| unavailable())?;
+        if exclusive || cfg!(test) {
+            conversations::init(&db)?;
+            conversation_retry::init(&db)?;
         }
-        Ok(Self {
-            db,
-            lock,
-            ttl,
-            exclusive,
-        })
+        if !exclusive { FileExt::unlock(&lock).map_err(|_| unavailable())?; }
+        Ok(Self { db, lock, directory: path.to_owned(), ttl, exclusive })
     }
     pub fn dispatch(&mut self, op: &str, args: &[Value]) -> Result<Value> {
-        if self.exclusive {
-            return self.operation(op, args);
-        }
+        self.locked(|local| local.operation(op, args))
+    }
+    fn locked<T>(&mut self, run: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.exclusive { return run(self); }
         self.lock.lock_exclusive().map_err(|_| unavailable())?;
-        let result = self.operation(op, args);
+        let result = run(self);
         let unlock = FileExt::unlock(&self.lock).map_err(|_| unavailable());
         result.and_then(|v| unlock.map(|_| v))
     }
     fn operation(&mut self, op: &str, args: &[Value]) -> Result<Value> {
         if op == "cleanup" {
-            self.db.execute("DELETE FROM sessions WHERE root IN (SELECT root FROM sessions WHERE expires<=? LIMIT 8)",[now()]).map_err(db_error)?;
+            let wall = now();
+            self.db.execute("DELETE FROM sessions WHERE root IN (SELECT root FROM sessions WHERE expires<=? LIMIT 8)",[wall]).map_err(db_error)?;
+            if self.exclusive || cfg!(test) { self.cleanup_conversations(wall)?; }
             return Ok(Value::Null);
         }
         if args.len() < 3 {
@@ -476,8 +479,11 @@ impl Cluster {
         if !socket.is_absolute() || strict_local && peer_node.is_some() {
             return Err(unavailable());
         }
-        let unix = unix::Client::new(socket, node.clone(), &key, identity_key.as_deref())?;
+        let mut unix = unix::Client::new(socket, node.clone(), &key, identity_key.as_deref())?;
         unix.call("hello", vec![]).await?;
+        if strict_local {
+            unix.conversations = unix.call("conv_cap", vec![]).await.is_ok_and(|v| v == 1);
+        }
         Ok(Arc::new(Self {
             local: Storage::Unix(unix),
             node,
@@ -540,15 +546,19 @@ impl Cluster {
             Storage::Inline(local) => local.clone(),
         };
         let op = op.to_owned();
-        // Cancellation only drops the waiter; the owning closure keeps both locks until commit.
         tokio::task::spawn_blocking(move || {
-            local
-                .lock()
-                .map_err(|_| unavailable())?
-                .dispatch(&op, &args)
-        })
-        .await
-        .map_err(|_| unavailable())?
+            local.lock().map_err(|_| unavailable())?.dispatch(&op, &args)
+        }).await.map_err(|_| unavailable())?
+    }
+    #[cfg(test)]
+    async fn with_local<T: Send + 'static>(
+        &self,
+        run: impl FnOnce(&mut LocalHistory) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let Storage::Inline(local) = &self.local else { return Err(unavailable()); };
+        let local = local.clone();
+        tokio::task::spawn_blocking(move || local.lock().map_err(|_| unavailable())?.locked(run))
+            .await.map_err(|_| unavailable())?
     }
     pub async fn call(&self, op: &str, args: Vec<Value>) -> Result<Value> {
         let id = args.first().and_then(Value::as_str).ok_or_else(missing)?;
@@ -727,11 +737,39 @@ pub struct Turn {
     pub cluster: Arc<Cluster>,
     pub id: String,
     pub previous: Option<String>,
-    scope: String,
-    model: String,
-    items: Value,
+    storage: TurnStorage,
     pub store: bool,
 }
+enum TurnStorage {
+    Legacy {
+        scope: String,
+        model: String,
+        items: Value,
+    },
+    Conversation(Arc<conversations::PendingTurn>),
+}
+
+fn request_store(body: &Value) -> Result<bool> {
+    body.get("store")
+        .map_or(Some(true), Value::as_bool)
+        .ok_or_else(|| ApiError::invalid("store", "Expected a boolean."))
+}
+
+fn request_items(body: &Value) -> Result<Vec<Value>> {
+    match body.get("input") {
+        None | Some(Value::Null) => Ok(vec![]),
+        Some(Value::String(s)) => Ok(vec![json!({"role":"user","content":s})]),
+        Some(Value::Array(a)) => Ok(a.clone()),
+        _ => Err(ApiError::invalid("input", "Expected a string or an array.")),
+    }
+}
+
+fn unsupported_history_field(field: &str) -> ApiError {
+    let mut e = ApiError::invalid(field, "This parameter is not supported with Shim history.");
+    e.code = "unsupported_parameter".into();
+    e
+}
+
 impl Turn {
     pub async fn prepare(
         cluster: Arc<Cluster>,
@@ -740,10 +778,7 @@ impl Turn {
         headers: &http::HeaderMap,
         trusted_scope: Option<&str>,
     ) -> Result<Option<Self>> {
-        let store = body
-            .get("store")
-            .map_or(Some(true), Value::as_bool)
-            .ok_or_else(|| ApiError::invalid("store", "Expected a boolean."))?;
+        let store = request_store(body)?;
         let previous = match body.get("previous_response_id").filter(|v| !v.is_null()) {
             Some(v) => Some(
                 v.as_str()
@@ -758,25 +793,20 @@ impl Turn {
             ),
             None => None,
         };
+        if body.get("conversation").is_some_and(|v| !v.is_null()) {
+            return Err(unsupported_history_field("conversation"));
+        }
         if !store && previous.is_none() {
             return Ok(None);
         }
-        for field in [
-            "conversation",
-            "background",
-            "previous_input_messages",
-            "prompt",
-        ] {
+        for field in ["background", "previous_input_messages", "prompt"] {
             if body.get(field).is_some_and(|v| {
                 !v.is_null()
                     && !(field == "background" && v == false)
                     && !(field == "previous_input_messages"
                         && v.as_array().is_some_and(Vec::is_empty))
             }) {
-                let mut e =
-                    ApiError::invalid(field, "This parameter is not supported with Shim history.");
-                e.code = "unsupported_parameter".into();
-                return Err(e);
+                return Err(unsupported_history_field(field));
             }
         }
         body.as_object_mut()
@@ -790,12 +820,7 @@ impl Turn {
         } else {
             cluster.scope(headers)?
         };
-        let items = match body.get("input") {
-            None | Some(Value::Null) => json!([]),
-            Some(Value::String(s)) => json!([{"role":"user","content":s}]),
-            Some(Value::Array(a)) => json!(a),
-            _ => return Err(ApiError::invalid("input", "Expected a string or an array.")),
-        };
+        let items = request_items(body)?;
         let id = cluster.allocate(previous.as_deref(), &scope, model).await?;
         let mut past = if let Some(previous) = &previous {
             cluster
@@ -806,7 +831,7 @@ impl Turn {
         };
         past.as_array_mut()
             .ok_or_else(unavailable)?
-            .extend(items.as_array().unwrap().iter().cloned());
+            .extend(items.iter().cloned());
         if encode(&past).len() > MAX_HISTORY {
             return Err(too_large());
         }
@@ -817,11 +842,21 @@ impl Turn {
             cluster,
             id,
             previous,
-            scope,
-            model: model.to_owned(),
-            items,
+            storage: TurnStorage::Legacy {
+                scope,
+                model: model.to_owned(),
+                items: Value::Array(items),
+            },
             store,
         }))
+    }
+    // Blocking serialization can outlive its HTTP waiter. Hold the admitted
+    // conversation snapshot until that task has released the expanded input.
+    pub(crate) fn serialization_guard(&self) -> Option<impl Send + use<>> {
+        match &self.storage {
+            TurnStorage::Conversation(pending) => Some(Arc::clone(pending)),
+            TurnStorage::Legacy { .. } => None,
+        }
     }
     pub fn project(&self, response: &mut Value) -> Result<()> {
         if !response.is_object() {
@@ -830,34 +865,54 @@ impl Turn {
         response["id"] = json!(self.id);
         response["previous_response_id"] = json!(self.previous);
         response["store"] = json!(self.store);
+        if let TurnStorage::Conversation(pending) = &self.storage {
+            response["conversation"] = json!({"id":pending.conversation_id()});
+        }
         Ok(())
     }
+    pub(crate) fn is_conversation(&self) -> bool {
+        matches!(&self.storage, TurnStorage::Conversation(_))
+    }
     pub async fn persist(&self, response: &Value) -> Result<()> {
+        if self.is_conversation() && matches!(&self.cluster.local, Storage::Unix(_))
+            && (response["usage"]["input_tokens"].as_u64().is_none()
+                || response["usage"]["output_tokens"].as_u64().is_none())
+        {
+            return Err(ApiError::backend());
+        }
         // A token-budget terminal response is a valid history turn. It is
         // distinct from a failed/cancelled/truncated transport stream.
-        if self.store
-            && matches!(
-                response["status"].as_str(),
-                Some("completed" | "incomplete")
-            )
-        {
-            let output = response
-                .get("output")
-                .filter(|v| v.is_array())
-                .ok_or_else(unavailable)?;
-            self.cluster
-                .call(
-                    "write",
-                    vec![
-                        json!(self.id),
-                        json!(self.scope),
-                        json!(self.model),
-                        json!(self.previous),
-                        self.items.clone(),
-                        crate::protocol::reasoning_tokens::stored_output(output),
-                    ],
-                )
-                .await?;
+        if !matches!(response["status"].as_str(), Some("completed" | "incomplete")) {
+            return Ok(());
+        }
+        if !self.store && matches!(&self.storage, TurnStorage::Legacy { .. }) {
+            return Ok(());
+        }
+        let output = response
+            .get("output")
+            .filter(|v| v.is_array())
+            .ok_or_else(unavailable)?;
+        match &self.storage {
+            TurnStorage::Legacy { scope, model, items } => {
+                let output = crate::protocol::reasoning_tokens::stored_output(output);
+                self.cluster
+                    .call(
+                        "write",
+                        vec![
+                            json!(self.id),
+                            json!(scope),
+                            json!(model),
+                            json!(self.previous),
+                            items.clone(),
+                            output,
+                        ],
+                    )
+                    .await?;
+            }
+            // A conversation opts into item persistence independently of store.
+            TurnStorage::Conversation(pending) => {
+                self.cluster.append_conversation(pending.clone(), output).await?;
+            }
         }
         Ok(())
     }

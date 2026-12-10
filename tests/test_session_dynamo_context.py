@@ -17,7 +17,7 @@ def test_dynamo_worker_session_context(tmp_path, dynamo_http, api):
     candidate.mkdir()
     binding = dict(target="dynamo-contract", namespace="ds-session-test", profile="compat-v1", version="1",
                    endpoints=list(PATHS), session_affinity_header="X-Session-ID", measured_usage=True,
-                   responses_history="shim")
+                   responses_history="shim", isolate_prefix_cache_per_caller=True)
     (candidate / "rules.json").write_text(json.dumps({"model_routes": {DS: dynamo_http["url"]},
                                                      "backend_bindings": {DS: binding}}))
     credentials = {name: "fixture-key-" + name for name in ("channel-a", "channel-b")}

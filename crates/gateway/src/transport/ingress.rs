@@ -632,6 +632,12 @@ impl VerifiedCaller {
         // Beta Chat is a wire alias, with exactly the existing Chat grant.
         let path = match path {
             super::DEEPSEEK_BETA_CHAT => "/v1/chat/completions",
+            path if path
+                .strip_prefix(super::conversations::ID_PREFIX)
+                .is_some_and(|id| !id.is_empty() && !id.contains('/')) =>
+            {
+                super::conversations::ITEM_PATH
+            }
             _ => path,
         };
         let listed = self
@@ -642,6 +648,10 @@ impl VerifiedCaller {
             .map(|v| v.iter().any(|s| s == path));
         match path {
             "/v1/models" | "/v1/chat/completions" | "/v1/responses" => listed.unwrap_or(true),
+            super::conversations::COLLECTION_PATH => listed.unwrap_or(false),
+            super::conversations::ITEM_PATH => {
+                listed.unwrap_or(false) && self.path_allowed(super::conversations::COLLECTION_PATH)
+            }
             // Each TLS Messages endpoint requires its own exact ACL entry.
             "/v1/messages" | "/v1/messages/count_tokens" => {
                 listed.unwrap_or(self.listener == Listener::Plain)

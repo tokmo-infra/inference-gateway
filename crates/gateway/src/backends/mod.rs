@@ -95,6 +95,8 @@ pub struct BindingScope<'a> {
     pub tenant: &'a str,
     pub key: &'a [u8],
     pub legacy_cache: Option<&'a LegacyBindingCache>,
+    /// Available to registered callers; never replaces the identity used for history or sessions.
+    pub deployment_cache_tenant: Option<&'a str>,
 }
 impl<'a> BindingScope<'a> {
     pub fn new(tenant: &'a str, key: &'a [u8]) -> Self {
@@ -102,9 +104,10 @@ impl<'a> BindingScope<'a> {
             tenant,
             key,
             legacy_cache: None,
+            deployment_cache_tenant: None,
         }
     }
-    fn cache(&self) -> (&str, &[u8]) {
+    fn legacy_or_active(&self) -> (&str, &[u8]) {
         self.legacy_cache
             .map_or((self.tenant, self.key), |c| (&c.tenant, &c.key))
     }
@@ -202,8 +205,16 @@ pub fn bind_scoped(
     );
     let mut session = None;
     if binding.target == Target::Dynamo {
-        let (tenant, key) = scope.cache();
-        let cache = opaque_id(key, "cache-namespace", &[tenant, &binding.namespace]);
+        // Only this header selects the prefix partition on the reviewed Dynamo contract.
+        // Isolation overrides even an explicit legacy cache grant for the prefix alone.
+        let (prefix_tenant, prefix_key) = if binding.isolate_prefix_cache_per_caller {
+            (scope.tenant, scope.key)
+        } else if scope.legacy_cache.is_some() || binding.history_owner(model) == "backend" {
+            scope.legacy_or_active()
+        } else {
+            (scope.deployment_cache_tenant.unwrap_or(scope.tenant), scope.key)
+        };
+        let cache = opaque_id(prefix_key, "cache-namespace", &[prefix_tenant, &binding.namespace]);
         headers.insert("x-tenant-id", HeaderValue::from_str(&cache).unwrap());
         if let Some(logical) = logical_session_key(
             client,
@@ -211,6 +222,7 @@ pub fn bind_scoped(
                 scope.legacy_cache.is_none() || name.eq_ignore_ascii_case("x-session-id")
             }),
         )? {
+            let (tenant, key) = scope.legacy_or_active();
             let value = opaque_id(key, "session", &[tenant, &binding.namespace, &logical]);
             headers.insert(
                 "x-dynamo-session-id",

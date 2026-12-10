@@ -54,3 +54,7 @@ Dynamo 的真实 usage 投影、工具恢复和流终态校验先完成，再提
 ## Recover using a client-held transcript
 
 On a definite HTTP 404 with error.code=response_not_found and error.param=previous_response_id, a caller that retained the conversation can start a fresh root. Send the original instructions and model, omit previous_response_id, and provide the complete ordered input, including prior assistant outputs, tool calls, matching call IDs/results, and the current turn once. Set store=true to allow later continuation. Persist the new response ID only on successful completion. This is a new generation, not a transparent restoration of the old ID. Do not retry automatically on an ambiguous timeout or partial stream; do not re-execute tools to reconstruct their outputs. A caller without the transcript must stay on the authorized legacy path or start over.
+
+## Tokmo Conversations 候选
+
+调用协议、启用条件和恢复方式见 [Tokmo Conversations 联调](tokmo-conversations.md)。这组路径使用同一个历史权威进程；原有 Responses 的 previous_response_id 流程仍按上述约定工作。

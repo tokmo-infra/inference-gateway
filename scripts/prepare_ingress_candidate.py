@@ -13,7 +13,8 @@ K3 = "kimi-k3"
 PRO = "kimi-k3.1-pro"
 K3_CHAT_PROFILE = "kimi-k3-legacy-chat-v1"
 ENDPOINTS = {"chat/completions", "responses", "messages", "messages/count_tokens"}
-PATHS = {"/v1/models"} | {"/v1/" + e for e in ENDPOINTS}
+CONVERSATION_PATHS = {"/v1/conversations", "/v1/conversations/{id}"}
+PATHS = {"/v1/models"} | {"/v1/" + e for e in ENDPOINTS} | CONVERSATION_PATHS
 SCOPE = {"key_sha256", "src_cidrs", "allow_keyless_src", "paths", "models"}
 COUNTS = {"max_concurrency", "max_pending", "max_queue"}
 FLAGS = {"allow_keyless_src", "deepseek_large_media", "force_include_usage"}
@@ -182,6 +183,12 @@ def check_acl_and_limits(row, name, rules, aliases):
     paths = strings(row.get("paths"), f"{name}: paths", empty=True)
     models = strings(row.get("models"), f"{name}: models", empty=True)
     require(set(paths) <= PATHS, f"{name}: unsupported path")
+    if CONVERSATION_PATHS.intersection(paths):
+        require(CONVERSATION_PATHS | {"/v1/responses"} <= set(paths)
+                and row.get("listeners") == ["tls"] and row.get("key_sha256")
+                and not row.get("allow_keyless_src") and not row.get("plain_source_compat")
+                and models and all(rules["backend_bindings"].get(m, {}).get("responses_history") == "shim"
+                               for m in models), f"{name}: Conversations requires dedicated keyed TLS and Shim history")
     require(all(m in rules["backend_bindings"] and aliases.get(m.lower(), m) == m for m in models),
             f"{name}: model ACL must use bound canonical names")
     for field in FLAGS & row.keys():

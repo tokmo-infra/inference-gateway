@@ -4,7 +4,7 @@
 import argparse
 from contextlib import ExitStack, closing, contextmanager
 from hashlib import sha256
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPSConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -13,6 +13,7 @@ import re
 import secrets
 import signal
 import socket
+import ssl
 import sqlite3
 import subprocess
 import sys
@@ -206,6 +207,12 @@ def run(args, root, origin):
         models=[MODEL], wg_history_channels={label: [sha256(token.encode()).hexdigest()]
                                             for label, token in tokens.items()},
     )))
+    if args.conversations:
+        for who in ("tokmo", "other"):
+            tokens[who] = secrets.token_hex(32)
+            callers["callers"][who] = dict(listeners=["tls"], src_cidrs=[HOST+"/32"],
+                key_sha256=[sha256(tokens[who].encode()).hexdigest()], models=[MODEL],
+                paths=["/v1/conversations", "/v1/conversations/{id}", RESPONSES])
     for name, value in (("rules.json", rules), ("callers.json", callers)):
         (root / name).write_text(json.dumps(value))
     (root / "openssl.cnf").write_text("[req]\ndistinguished_name=dn\nx509_extensions=ext\n"
@@ -289,6 +296,18 @@ def run(args, root, origin):
         for path in local.values():
             assert not os.path.lexists(path), f"gateway touched {path}"
         assert set(root.rglob("responses.sqlite3")) == {generation / "responses.sqlite3"}
+
+    @contextmanager
+    def conversation_http(port, path, payload=None, idem=None, who="tokmo"):
+        ctx = ssl.create_default_context(cafile=str(root / "tls.crt"))
+        headers = {"Authorization": "Bearer " + tokens[who], "Content-Type": "application/json"}
+        if idem is not None:
+            headers["Idempotency-Key"] = idem * 64
+        with closing(HTTPSConnection(HOST, port, timeout=TIMEOUT, context=ctx)) as conn:
+            conn.request("GET" if payload is None else "POST", path,
+                         None if payload is None else json.dumps(payload), headers)
+            with conn.getresponse() as reply:
+                yield reply
 
     def check_disk():
         with closing(sqlite3.connect((generation / "responses.sqlite3").as_uri() + "?mode=ro",
@@ -389,6 +408,43 @@ def run(args, root, origin):
         success(b, "continue original JSON branch", parent=child_b, ancestors=("root from A", "child from B"))
         check_disk()
         passed("same authority generation reopened after SIGKILL with all acknowledged writes")
+        if args.conversations:
+            collection = "/v1/conversations"
+            with conversation_http(atls, collection, {"metadata": {"source": "fixture"}}, "a") as reply:
+                created = json.load(reply)
+                assert reply.status == 200 and created["object"] == "conversation"
+            conv_id = created["id"]
+            item = f"{collection}/{conv_id}"
+            with conversation_http(btls, item) as reply:
+                assert reply.status == 200 and json.load(reply) == created
+            with conversation_http(btls, item, who="other") as reply:
+                assert reply.status == 404
+            request = dict(model=MODEL, conversation=conv_id, input="tokmo JSON on A")
+            with conversation_http(atls, RESPONSES, request, "b") as reply:
+                result = json.load(reply)
+                assert reply.status == 200 and result["usage"]["input_tokens"] == 7, (reply.status, result)
+            request2 = dict(model=MODEL, conversation={"id": conv_id}, input=LONG, stream=True)
+            before = len(origin.observed())
+            origin.release.clear()
+            try:
+                with conversation_http(btls, RESPONSES, request2, "c") as reply:
+                    assert reply.status == 200
+                    events = sse(reply)
+                    assert next(events)["type"] == "response.created"
+                    origin_call(before, ("tokmo JSON on A", LONG))
+                    with conversation_http(atls, RESPONSES, request, "d") as busy:
+                        assert busy.status == 409 and json.load(busy)["error"]["code"] == "conversation_busy"
+                    origin.release.set()
+                    terminal = next(events)
+                    assert terminal["type"] == "response.completed" and terminal["response"]["usage"]["output_tokens"] == 2
+                    assert all(event is None for event in events)
+            finally:
+                origin.release.set()
+            with conversation_http(atls, RESPONSES, request2, "c") as duplicate:
+                error = json.load(duplicate)["error"]
+                assert duplicate.status == 409 and error["code"] == "idempotency_conflict" and "committed" in error["message"]
+            assert len(origin.observed()) == before + 1
+            passed("Tokmo Conversations JSON on A and SSE on B shared one authority over two real TLS gateways")
 
     no_local_history()
     passed("competing authority refused the live generation; only one SQLite store exists")
@@ -400,6 +456,7 @@ def main():
     parser.add_argument("--gateway-a", type=Path, required=True)
     parser.add_argument("--gateway-b", type=Path, help="defaults to the same build as A")
     parser.add_argument("--authority", type=Path, required=True)
+    parser.add_argument("--conversations", action="store_true", help="also verify Tokmo Conversations on both TLS listeners")
     args = parser.parse_args()
     if not __debug__:
         parser.error("run without -O; the fixture relies on assertions")

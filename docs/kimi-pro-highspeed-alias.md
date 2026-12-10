@@ -1,0 +1,5 @@
+# High Speed name on the Kimi Pro cluster
+
+Apply [the JSON Patch](../configs/patches/kimi-pro-highspeed-alias.json) to the reviewed rules snapshot for the Kimi Pro router binding. The alias map precondition is intentional: if it has changed, review the newer map before merging. The patch adds one name; it does not create a model binding or change the route, cache namespace, or caller registry. Both names resolve to the canonical Pro model before authorization. Chat responses report kimi-k3.1-pro. This alias does not select a separate performance tier.
+
+Stage the rules on the idle slot, recording the previous rules and manifest. Keep the updated rules checksum in the release manifest and verify the running gateway has loaded the change. Check one JSON and one SSE request using the alias, ordinary Pro, and an unknown name. Match the successful request IDs to the canonical Pro upstream in the usage ledger. A traffic rollback selects the previous slot for new connections; preserve existing connections and do not stop their process. To undo just the alias, restore the matching rules and manifest on the unselected slot.

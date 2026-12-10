@@ -1,0 +1,6 @@
+[
+  {"op":"test","path":"/backend_bindings/kimi-k3.1-pro/target","value":"router-contract"},
+  {"op":"test","path":"/backend_bindings/kimi-k3.1-pro/profile","value":"official-first-v1"},
+  {"op":"test","path":"/model_alias","value":{"deepseek-4.1-flash":"deepseek-v4.1-flash-1017","deepseek-v4.1-flash":"deepseek-v4.1-flash-1017"}},
+  {"op":"add","path":"/model_alias/kimi-k3.1-pro-highspeed","value":"kimi-k3.1-pro"}
+]

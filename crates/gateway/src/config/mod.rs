@@ -42,6 +42,9 @@ pub struct Binding {
     /// Use the authenticated caller's original Dynamo prefix partition instead of the shared one.
     #[serde(default)]
     pub isolate_prefix_cache_per_caller: bool,
+    /// DeepSeek performance profile: turn reasoning off when the caller did not select it.
+    #[serde(default)]
+    pub default_thinking_off: bool,
     pub upstream_api_key_env: Option<String>,
     pub responses_tools_compat: Option<bool>,
     /// Set false to bypass optional public protocol shims on this binding.

@@ -193,7 +193,7 @@ pub async fn request_scoped(
                 Some(binding.kimi_stream_include_usage),
             )?),
             Family::DeepSeek if binding.profile == models::deepseek_controls::PROFILE => {
-                labels.push(models::deepseek_controls::apply(body, api)?.into());
+                labels.push(models::deepseek_controls::apply_profile(body, api, binding.default_thinking_off)?.into());
             }
             Family::DeepSeek => models::deepseek::apply(body, api),
             Family::Generic => (),

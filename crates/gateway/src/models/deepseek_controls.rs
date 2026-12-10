@@ -58,6 +58,10 @@ fn number(
 }
 
 pub fn apply(body: &mut Value, api: Api) -> Result<&'static str, ApiError> {
+    apply_profile(body, api, false)
+}
+
+pub fn apply_profile(body: &mut Value, api: Api, default_off: bool) -> Result<&'static str, ApiError> {
     if api == Api::CountTokens {
         return Ok("deepseek-count");
     }
@@ -164,6 +168,30 @@ pub fn apply(body: &mut Value, api: Api) -> Result<&'static str, ApiError> {
         ]
         .iter()
         .any(|k| kwargs.contains_key(*k));
+    let default_disabled = default_off && explicit_mode.is_none() && public_effort.is_none()
+        && nested_effort.is_none() && nested_mode.is_none() && !chat_null
+        && !["thinking", "enable_thinking"].iter().any(|k| kwargs.get(*k).is_some_and(Value::is_boolean))
+        && !obj.get("thinking_token_budget").is_some_and(|v| !v.is_null());
+    if default_disabled {
+        match api {
+            Api::Chat | Api::Responses => {
+                kwargs.insert("thinking".into(), json!(false));
+                kwargs.insert("enable_thinking".into(), json!(false));
+                obj.insert("chat_template_kwargs".into(), Value::Object(kwargs));
+                if api == Api::Responses {
+                    config.insert("effort".into(), json!("none"));
+                    obj.insert(container.into(), Value::Object(config));
+                }
+            }
+            Api::Messages => { obj.insert("thinking".into(), json!({"type":"disabled"})); }
+            Api::CountTokens => unreachable!(),
+        }
+        if !explicit {
+            obj.insert("temperature".into(), json!(0.1));
+            obj.insert("top_p".into(), json!(1.));
+        }
+        return Ok("deepseek-default-thinking-off");
+    }
     if !explicit {
         obj.insert("temperature".into(), json!(0.1));
         obj.insert("top_p".into(), json!(1.));
@@ -231,4 +259,27 @@ pub fn apply(body: &mut Value, api: Api) -> Result<&'static str, ApiError> {
         obj.remove("frequency_penalty");
     }
     Ok("deepseek-explicit-official")
+}
+
+#[cfg(test)]
+mod default_tests {
+    use super::*;
+    #[test]
+    fn default_applies_only_to_unspecified_reasoning() {
+        for api in [Api::Chat, Api::Responses, Api::Messages] {
+            let mut plain = json!({"temperature":0.7,"chat_template_kwargs":{"other":1}});
+            apply_profile(&mut plain, api, true).unwrap();
+            assert_eq!(plain["temperature"],0.7);
+            assert_eq!(plain["chat_template_kwargs"]["other"],1);
+            if api == Api::Messages { assert_eq!(plain["thinking"]["type"],"disabled"); }
+            else { assert_eq!(plain["chat_template_kwargs"]["enable_thinking"],false); assert_eq!(plain["chat_template_kwargs"]["thinking"],false); }
+            let mut on = json!({"thinking":{"type":"enabled"}});
+            apply_profile(&mut on,api,true).unwrap();
+            if api == Api::Messages {assert_eq!(on["thinking"]["type"],"adaptive");} else {assert_eq!(on["chat_template_kwargs"]["thinking"],true);}
+        }
+        for v in [json!({"reasoning_effort":"high"}),json!({"chat_template_args":{"enable_thinking":true}}),json!({"thinking_token_budget":100})] {
+            let mut a=v.clone();let mut b=v;apply_profile(&mut a,Api::Chat,true).unwrap();apply(&mut b,Api::Chat).unwrap();assert_eq!(a,b);
+        }
+        let mut old=json!({}); apply(&mut old,Api::Chat).unwrap();assert!(old.get("chat_template_kwargs").is_none());
+    }
 }

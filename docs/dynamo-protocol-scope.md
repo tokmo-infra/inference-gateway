@@ -16,3 +16,5 @@
 031 的 prefix 为 DeepSeek beta 协议。真实采样和思考档位、模型特有的缓存计量、能否按指定函数生成、密钥和历史授权均保留；62 既有 WG 历史通道仍限已审核的凭证、绑定与隔离分区。080–119 需要托管工具执行器；token 分数需要引擎提供，不能在 Shim 补造。模板和媒体的启用条件见各自文档。
 
 用 cargo test -p tokmo-gateway --test dynamo_protocol_scope --test ds41_options --test tls_messages 验证。TLS 用例在同一进程上原子替换规则并验证重新启用，同时核对模型 ACL 不变。
+
+DeepSeek 的 performance-default-v1 绑定可设置 `default_thinking_off: true`。只在调用方未指定思考时，Chat/Responses 向模板传递两个 false 开关，Responses 另传 reasoning.effort=none，Messages 传 thinking.type=disabled。显式档位、模板控制和已有推理预算优先；采样参数本身不表示要求思考。省略或关闭该开关恢复原行为。此规则不更改缓存命名空间。

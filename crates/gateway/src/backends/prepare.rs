@@ -140,6 +140,9 @@ pub async fn request_scoped(
     body["model"] = json!(model);
     let mut labels = vec!["backend-contract".into()];
     let dynamo = binding.target == Target::Dynamo;
+    if dynamo && binding.protocol_compat() {
+        super::protocol_options::normalize(body, api)?;
+    }
     if api == Api::Chat && dynamo && binding.protocol_compat() {
         chat_compat_options(body, ds41_dynamo_options(model, binding), &mut labels)?;
     }

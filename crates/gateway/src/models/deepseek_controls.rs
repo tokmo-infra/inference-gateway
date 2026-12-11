@@ -180,7 +180,11 @@ pub fn apply_profile(body: &mut Value, api: Api, default_off: bool) -> Result<&'
         .or_else(|| kwargs.get("enable_thinking").and_then(Value::as_bool))
         .or(nested_mode)
         .unwrap_or(grade != "none");
-    let explicit = alias.is_some() || CONTROLS.iter().any(|k| obj.contains_key(*k))
+    // A present Responses reasoning object requests reasoning even without an effort.
+    // Null and omission retain the binding default; explicit disable/none still wins.
+    let responses_reasoning = api == Api::Responses
+        && obj.get("reasoning").is_some_and(Value::is_object);
+    let explicit = responses_reasoning || alias.is_some() || CONTROLS.iter().any(|k| obj.contains_key(*k))
         || config.contains_key("effort")
         || [
             "thinking",
@@ -190,7 +194,7 @@ pub fn apply_profile(body: &mut Value, api: Api, default_off: bool) -> Result<&'
         ]
         .iter()
         .any(|k| kwargs.contains_key(*k));
-    let default_disabled = default_off && explicit_mode.is_none() && public_effort.is_none()
+    let default_disabled = default_off && !responses_reasoning && explicit_mode.is_none() && public_effort.is_none()
         && nested_effort.is_none() && nested_mode.is_none() && !chat_null
         && !["thinking", "enable_thinking"].iter().any(|k| kwargs.get(*k).is_some_and(Value::is_boolean))
         && !obj.get("thinking_token_budget").is_some_and(|v| !v.is_null());
@@ -286,6 +290,20 @@ pub fn apply_profile(body: &mut Value, api: Api, default_off: bool) -> Result<&'
 #[cfg(test)]
 mod default_tests {
     use super::*;
+    #[test]
+    fn responses_reasoning_requests_override_only_the_binding_default() {
+        for options in [json!({}), json!({"summary":"concise"}), json!({"mode":"standard"}), json!({"context":"current_turn"})] {
+            let mut body = json!({"reasoning":options});
+            apply_profile(&mut body, Api::Responses, true).unwrap();
+            assert_eq!(body["chat_template_kwargs"]["enable_thinking"], true);
+            assert_eq!(body["reasoning"]["effort"], "high");
+        }
+        for mut body in [json!({}), json!({"reasoning":null}), json!({"reasoning":{"effort":"none"}}), json!({"reasoning":{},"thinking":{"type":"disabled"}})] {
+            apply_profile(&mut body, Api::Responses, true).unwrap();
+            assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+        }
+    }
+
     #[test]
     fn chat_switch_matches_explicit_mode_and_preserves_other_fields() {
         for flag in [true, false] {

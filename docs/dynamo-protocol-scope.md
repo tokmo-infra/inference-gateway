@@ -18,3 +18,7 @@
 用 cargo test -p tokmo-gateway --test dynamo_protocol_scope --test ds41_options --test tls_messages 验证。TLS 用例在同一进程上原子替换规则并验证重新启用，同时核对模型 ACL 不变。
 
 DeepSeek 的 performance-default-v1 绑定可设置 `default_thinking_off: true`。只在调用方未指定思考时，Chat/Responses 向模板传递两个 false 开关，Responses 另传 reasoning.effort=none，Messages 传 thinking.type=disabled。显式档位、模板控制和已有推理预算优先；采样参数本身不表示要求思考。省略或关闭该开关恢复原行为。此规则不更改缓存命名空间。
+
+第 11 轮补充：启用协议兼容的 Dynamo 绑定将 Chat 的 safety_identifier 映射为旧接口的 user（两个标识不同则拒绝），空 prompt_cache_options 使用现有自动前缀缓存。两者均不作为租户、路由或缓存分区。带 TTL/模式的缓存要求以及输入/输出审核策略不能由这个适配器执行。Messages 和 CountTokens 以相同方式接收空 container 与内联 text/plain 文档；source.type=text 的 data 是字面文本，不猜测 base64。文档仍位于原 user 消息的位置。结构化引用、执行容器和技能不在此适配范围。Responses 把弃用的 reasoning.generate_summary 转为 summary；拒绝同时指定互相矛盾的值。
+
+DeepSeek performance-default-v1 的 default_thinking_off 仅决定**省略**思考控制时的行为。显式 Responses reasoning 对象（包括空对象）不被默认关闭覆盖，显式禁用和 effort=none 仍优先。要让省略参数的验收请求也按官方默认思考，使用单独的模型绑定并设 default_thinking_off=false，避免改变其他使用方。返回真实 reasoning_text 不意味着后台生成了不同详略的摘要。

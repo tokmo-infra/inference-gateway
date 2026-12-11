@@ -1,4 +1,5 @@
 //! Backend metadata is derived only from validated configuration and identity.
+mod protocol_options;
 pub mod prepare;
 use crate::{
     config::{Binding, Target},

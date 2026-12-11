@@ -105,10 +105,21 @@ pub(crate) fn messages(b: &mut Value) -> Result<(), ApiError> {
                 let err = || {
                     ApiError::invalid(
                         "messages.content.citations",
-                        "Expected a char_location matching an earlier text document.",
+                        "Expected a matching document citation or valid prior web search citation.",
                     )
                 };
                 for c in part["citations"].as_array().ok_or_else(err)? {
+                    // This is metadata on client-supplied history, never an instruction to fetch
+                    // the URL or accept the opaque index as a trusted tool result.
+                    if c["type"] == "web_search_result_location" {
+                        let valid = c["cited_text"].is_string()
+                            && c["encrypted_index"].as_str().is_some_and(|s| !s.is_empty())
+                            && (c["title"].is_null() || c["title"].is_string())
+                            && c["url"].as_str().and_then(|s| url::Url::parse(s).ok())
+                                .is_some_and(|u| matches!(u.scheme(), "http" | "https") && u.host().is_some());
+                        if !valid { return Err(err()); }
+                        continue;
+                    }
                     if c["type"] != "char_location" {
                         return Err(err());
                     }
@@ -186,6 +197,12 @@ mod tests {
             inline,
             json!({"input":"inline","background":false,"store":false})
         );
+    }
+    #[test]
+    fn prior_web_citation_is_metadata_only() {
+        let input=json!({"messages":[{"role":"assistant","content":[{"type":"text","text":"Here is the news.","citations":[{"type":"web_search_result_location","url":"https://example.com/news","title":"Example News","cited_text":"Example news.","encrypted_index":"AAAAAAA="}]}]}]});
+        let mut bad=input.clone(); bad["messages"][0]["content"][0]["citations"][0]["encrypted_index"]=json!(true); assert!(messages(&mut bad).is_err());
+        let mut valid=input; messages(&mut valid).unwrap(); assert_eq!(valid["messages"][0]["content"][0],json!({"type":"text","text":"Here is the news."}));
     }
     #[test]
     fn history_offsets_are_unicode_chars_and_never_invent_a_quote() {

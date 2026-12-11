@@ -115,8 +115,9 @@ pub(super) struct ToolIntro {
     current: u64,
 }
 impl ToolIntro {
-    pub fn project(&mut self, v: &mut Value, out: &mut Vec<u8>) -> Result<(), ProtocolFailure> {
+    pub fn project(&mut self, v: &mut Value) -> Result<Option<[Value; 3]>, ProtocolFailure> {
         use serde_json::json;
+        let mut before = None;
         let visible = |v: &Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
         match v["type"].as_str() {
             Some("content_block_start") => {
@@ -139,13 +140,11 @@ impl ToolIntro {
                         "Requesting a tool.".into()
                     };
                     let i = self.next;
-                    for e in [
+                    before = Some([
                         json!({"type":"content_block_start","index":i,"content_block":{"type":"text","text":""}}),
                         json!({"type":"content_block_delta","index":i,"delta":{"type":"text_delta","text":text}}),
                         json!({"type":"content_block_stop","index":i}),
-                    ] {
-                        out.extend(encode_event(e["type"].as_str().unwrap(), &e));
-                    }
+                    ]);
                     self.next = i
                         .checked_add(1)
                         .ok_or(ProtocolFailure("content index overflow"))?;
@@ -171,6 +170,6 @@ impl ToolIntro {
             }
             _ => (),
         }
-        Ok(())
+        Ok(before)
     }
 }

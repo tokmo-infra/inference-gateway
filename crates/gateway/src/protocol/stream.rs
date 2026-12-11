@@ -438,7 +438,14 @@ impl Projector {
                 let mut output = Vec::new();
                 for (name, mut value, prefix) in frames {
                     if let Some(intro) = self.forced_tool_intro.as_mut() {
-                        intro.project(&mut value, &mut output)?;
+                        if let Some(before) = intro.project(&mut value)? {
+                            // The opening message may still be waiting for measured usage.
+                            // Insertions must pass through exactly the same queue as upstream events.
+                            for item in before {
+                                let kind = item["type"].as_str().unwrap().to_owned();
+                                output.extend(if self.native { self.native_event(&kind, item)? } else { self.event(&kind, item)? });
+                            }
+                        }
                     }
                     let result = if self.native {
                         self.native_event(&name, value)?

@@ -101,6 +101,24 @@ fn incomplete_blocks_never_become_successful_message_stop() {
 }
 
 #[test]
+fn forced_tool_intro_waits_for_the_same_measured_start_as_the_tool() {
+    let mut p = Projector::new(Api::Messages, false, true, false);
+    p.enable_forced_tool_intro();
+    for e in [json!({"type":"message_start","message":{"id":"m"}}), event("start",0), event("delta",0), event("stop",0)] {
+        assert!(feed(&mut p, &e).is_empty());
+    }
+    let end=json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"input_tokens":10,"output_tokens":4,"cache_read_input_tokens":0}});
+    let mut wire=feed(&mut p,&end);
+    wire.extend(feed(&mut p,&json!({"type":"message_stop"})));
+    p.feed(&[], true).unwrap();
+    let events:Vec<Value>=std::str::from_utf8(&wire).unwrap().lines().filter_map(|s|s.strip_prefix("data: ")).map(|s|serde_json::from_str(s).unwrap()).collect();
+    let types:Vec<_>=events.iter().map(|v|v["type"].as_str().unwrap()).collect();
+    assert_eq!(types,["message_start","content_block_start","content_block_delta","content_block_stop","content_block_start","content_block_delta","content_block_stop","message_delta","message_stop"]);
+    assert_eq!(events[1]["content_block"]["type"],"text");
+    assert_eq!(events[4]["content_block"]["name"],"weather");
+}
+
+#[test]
 fn forced_tool_intro_is_once_before_real_tools_and_preserves_payloads() {
     for (enabled, model_text) in [(false, ""), (true, ""), (true, "I will check.")] {
         let mut p = Projector::new(Api::Messages, false, true, false);

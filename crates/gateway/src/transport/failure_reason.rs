@@ -38,12 +38,15 @@ static DISK_BUDGET: LazyLock<Option<u64>> = LazyLock::new(|| {
 });
 static QUEUE: LazyLock<mpsc::SyncSender<Value>> = LazyLock::new(|| {
     let (sender, receiver) = mpsc::sync_channel::<Value>(256);
+    let shared=std::env::var_os("SHIM_SHARED_DIAGNOSTIC_DIR").is_some();
     let directory = std::env::var_os("SHIM_FAILURE_REASON_DIR");
-    PERSISTENT.store(directory.is_some(), Ordering::Relaxed);
+    PERSISTENT.store(shared || directory.is_some(), Ordering::Relaxed);
     let _ = std::thread::Builder::new()
         .name("shim-failure-reasons".into())
         .spawn(move || {
+            let pool=super::shared_diagnostics::Pool::configured("reasons");
             let mut writer = match *DISK_BUDGET {
+                _ if shared => Ok(None),
                 Some(max_bytes) => directory
                     .map(|d| files::Writer::new(d.into(), max_bytes))
                     .transpose(),
@@ -55,7 +58,7 @@ static QUEUE: LazyLock<mpsc::SyncSender<Value>> = LazyLock::new(|| {
                     ),
                 )),
             };
-            AVAILABLE.store(writer.is_ok(), Ordering::Relaxed);
+            AVAILABLE.store(pool.is_ok() && writer.is_ok(), Ordering::Relaxed);
             if let Err(error) = &writer {
                 eprintln!("Shim failure reason writer unavailable: {error}");
             }
@@ -64,7 +67,7 @@ static QUEUE: LazyLock<mpsc::SyncSender<Value>> = LazyLock::new(|| {
                     Ok(value) => value,
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        if let Ok(Some(writer)) = &mut writer {
+                        if let Ok(Some(p))=&pool {if p.write(None).is_err(){ERRORS.fetch_add(1,Ordering::Relaxed);AVAILABLE.store(false,Ordering::Relaxed);}} else if let Ok(Some(writer)) = &mut writer {
                             if writer.prune(files::now(), 0).is_err() {
                                 ERRORS.fetch_add(1, Ordering::Relaxed);
                                 AVAILABLE.store(false, Ordering::Relaxed);
@@ -77,7 +80,7 @@ static QUEUE: LazyLock<mpsc::SyncSender<Value>> = LazyLock::new(|| {
                 let encoded = serde_json::to_writer(&mut line, &value);
                 line.push(b'\n');
                 let success = encoded.is_ok()
-                    && match &mut writer {
+                    && if shared {pool.as_ref().is_ok_and(|p|p.as_ref().is_some_and(|p|p.write(Some(&line)).is_ok()))} else {match &mut writer {
                         Ok(Some(writer)) => writer.append(&line, files::now()).is_ok(),
                         Ok(None) => {
                             let mut output = b"[shim failure] ".to_vec();
@@ -85,7 +88,7 @@ static QUEUE: LazyLock<mpsc::SyncSender<Value>> = LazyLock::new(|| {
                             std::io::stderr().lock().write_all(&output).is_ok()
                         }
                         Err(_) => false,
-                    };
+                    }};
                 AVAILABLE.store(success, Ordering::Relaxed);
                 if success {
                     WRITTEN.fetch_add(1, Ordering::Relaxed);
@@ -112,7 +115,7 @@ pub fn metrics() -> String {
         u8::from(PERSISTENT.load(Ordering::Relaxed)),
         u8::from(AVAILABLE.load(Ordering::Relaxed)),
         files::RETENTION_SECONDS,
-        DISK_BUDGET.unwrap_or(0),
+        if std::env::var_os("SHIM_SHARED_DIAGNOSTIC_DIR").is_some(){super::shared_diagnostics::CAP}else{DISK_BUDGET.unwrap_or(0)},
     )
 }
 pub struct Context {

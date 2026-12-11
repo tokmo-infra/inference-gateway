@@ -230,6 +230,9 @@ impl FailureLog {
                 "invalid failure log directory or node",
             ));
         }
+        let pool = super::shared_diagnostics::Pool::configured("raw")?;
+        let shared = pool.is_some();
+        let lock = if shared {None} else {
         let meta = fs::symlink_metadata(&dir)?;
         if !meta.is_dir()
             || meta.permissions().mode() & 0o777 != 0o700
@@ -244,6 +247,7 @@ impl FailureLog {
         FileExt::try_lock_exclusive(&lock)?;
         check_segments(&dir, max_file, backups)?;
         private_file(&dir.join("failures.jsonl"))?;
+Some(lock)};
         let counters = Arc::new(Counters::default());
         let worker = counters.clone();
         let (sender, receiver) = mpsc::sync_channel::<Record>(64);
@@ -251,7 +255,8 @@ impl FailureLog {
             .name("shim-failure-log".into())
             .spawn(move || {
                 let _lock = lock;
-                if expire(&dir, backups, SystemTime::now()).is_err() {
+                let maintenance = || match &pool { Some(p) => p.write(None),None=>expire(&dir,backups,SystemTime::now()) };
+                if maintenance().is_err() {
                     worker.errors.fetch_add(1, Ordering::Relaxed);
                 }
                 loop {
@@ -259,7 +264,7 @@ impl FailureLog {
                         Ok(record) => record,
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if expire(&dir, backups, SystemTime::now()).is_err() {
+                            if maintenance().is_err() {
                                 worker.errors.fetch_add(1, Ordering::Relaxed);
                             }
                             continue;
@@ -272,8 +277,7 @@ impl FailureLog {
                         }
                     }
                     record.materialize();
-                    match expire(&dir, backups, SystemTime::now())
-                        .and_then(|_| append(&dir, max_file, backups, &mut record.metadata))
+                    match if let Some(p)=&pool { encode(max_file,&mut record.metadata).and_then(|(line,omitted)|p.write(Some(&line)).map(|_| omitted)) }else{ maintenance().and_then(|_|append(&dir,max_file,backups,&mut record.metadata)) }
                     {
                         Ok(false) => {
                             worker.written.fetch_add(1, Ordering::Relaxed);
@@ -293,7 +297,7 @@ impl FailureLog {
             counters,
             budget: Budget::new(max_memory),
             max_body,
-            disk_budget: max_file * (backups as u64 + 1),
+            disk_budget: if shared {super::shared_diagnostics::CAP} else {max_file * (backups as u64 + 1)},
         })
     }
     pub fn record(
@@ -415,25 +419,7 @@ fn expire(dir: &Path, backups: usize, now: SystemTime) -> io::Result<()> {
 }
 
 fn append(dir: &Path, max: u64, backups: usize, record: &mut Value) -> io::Result<bool> {
-    let mut encoded = serde_json::to_vec(record)?;
-    let omitted = encoded.len() as u64 >= max;
-    if omitted {
-        for name in PARTS {
-            if record
-                .as_object_mut()
-                .unwrap()
-                .remove(&format!("{name}_body_b64"))
-                .is_some()
-            {
-                record[format!("{name}_body_capture")] = json!("record_over_limit");
-            }
-        }
-        encoded = serde_json::to_vec(record)?;
-        if encoded.len() as u64 >= max {
-            return Err(io::Error::other("failure log record exceeds limit"));
-        }
-    }
-    encoded.push(b'\n');
+    let (encoded, omitted) = encode(max,record)?;
     let path = dir.join("failures.jsonl");
     let numbered = |i| dir.join(format!("failures.jsonl.{i}"));
     let mut file = private_file(&path)?;
@@ -549,4 +535,27 @@ mod tests {
         assert_eq!(line["request_body_capture"], "record_over_limit");
         assert!(line.get("request_body_b64").is_none());
     }
+}
+
+fn encode(max:u64,record:&mut Value)->io::Result<(Vec<u8>,bool)>{
+    let mut encoded = serde_json::to_vec(record)?;
+    let omitted = encoded.len() as u64 >= max;
+    if omitted {
+        for name in PARTS {
+            if record
+                .as_object_mut()
+                .unwrap()
+                .remove(&format!("{name}_body_b64"))
+                .is_some()
+            {
+                record[format!("{name}_body_capture")] = json!("record_over_limit");
+            }
+        }
+        encoded = serde_json::to_vec(record)?;
+        if encoded.len() as u64 >= max {
+            return Err(io::Error::other("failure log record exceeds limit"));
+        }
+    }
+    encoded.push(b'\n');
+    Ok((encoded,omitted))
 }

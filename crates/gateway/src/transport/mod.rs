@@ -2221,3 +2221,5 @@ async fn peer(State(app): State<Arc<App>>, request: Request) -> Response {
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }
+
+mod shared_diagnostics;

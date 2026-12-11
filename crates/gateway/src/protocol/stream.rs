@@ -268,6 +268,7 @@ pub struct Projector {
     finished_choices: HashSet<u64>,
     message_stopped: bool,
     message_blocks: super::message_blocks::MessageBlocks,
+    forced_tool_intro: Option<super::message_blocks::ToolIntro>,
 }
 
 impl Projector {
@@ -302,7 +303,11 @@ impl Projector {
             finished_choices: HashSet::new(),
             message_stopped: false,
             message_blocks: Default::default(),
+            forced_tool_intro: None,
         }
+    }
+    pub fn enable_forced_tool_intro(&mut self) {
+        self.forced_tool_intro = Some(Default::default());
     }
     pub fn buffered(&self) -> usize {
         self.pending.len()
@@ -431,7 +436,10 @@ impl Projector {
                     self.message_blocks
                         .push(event, value, metadata.join("\n"), self.max_bytes)?;
                 let mut output = Vec::new();
-                for (name, value, prefix) in frames {
+                for (name, mut value, prefix) in frames {
+                    if let Some(intro) = self.forced_tool_intro.as_mut() {
+                        intro.project(&mut value, &mut output)?;
+                    }
                     let result = if self.native {
                         self.native_event(&name, value)?
                     } else {

@@ -104,3 +104,73 @@ impl MessageBlocks {
         Ok(output)
     }
 }
+
+/// Provider presentation for forced client tool calls. Runs after block serialization:
+/// at this point only one block is open, including when the upstream interleaves tools.
+#[derive(Default)]
+pub(super) struct ToolIntro {
+    saw_text: bool,
+    inserted: bool,
+    next: u64,
+    current: u64,
+}
+impl ToolIntro {
+    pub fn project(&mut self, v: &mut Value, out: &mut Vec<u8>) -> Result<(), ProtocolFailure> {
+        use serde_json::json;
+        let visible = |v: &Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
+        match v["type"].as_str() {
+            Some("content_block_start") => {
+                let block = &v["content_block"];
+                self.saw_text |= block["type"] == "text" && visible(&block["text"]);
+                if !self.inserted
+                    && !self.saw_text
+                    && block["type"] == "tool_use"
+                    && visible(&block["id"])
+                    && visible(&block["name"])
+                {
+                    let name = block["name"].as_str().unwrap();
+                    let text = if name.len() <= 128
+                        && name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                    {
+                        format!("Requesting the {name} tool.")
+                    } else {
+                        "Requesting a tool.".into()
+                    };
+                    let i = self.next;
+                    for e in [
+                        json!({"type":"content_block_start","index":i,"content_block":{"type":"text","text":""}}),
+                        json!({"type":"content_block_delta","index":i,"delta":{"type":"text_delta","text":text}}),
+                        json!({"type":"content_block_stop","index":i}),
+                    ] {
+                        out.extend(encode_event(e["type"].as_str().unwrap(), &e));
+                    }
+                    self.next = i
+                        .checked_add(1)
+                        .ok_or(ProtocolFailure("content index overflow"))?;
+                    self.inserted = true;
+                }
+                if self.inserted {
+                    self.current = self.next;
+                    v["index"] = json!(self.current);
+                }
+                let i = v["index"]
+                    .as_u64()
+                    .ok_or(ProtocolFailure("invalid content index"))?;
+                self.next = self.next.max(
+                    i.checked_add(1)
+                        .ok_or(ProtocolFailure("content index overflow"))?,
+                );
+            }
+            Some("content_block_delta" | "content_block_stop") => {
+                self.saw_text |= v["delta"]["type"] == "text_delta" && visible(&v["delta"]["text"]);
+                if self.inserted {
+                    v["index"] = json!(self.current);
+                }
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+}

@@ -99,3 +99,82 @@ fn incomplete_blocks_never_become_successful_message_stop() {
     let stop = json!({"type":"message_stop"});
     assert!(p.feed(&encode_event("message_stop", &stop), false).is_err());
 }
+
+#[test]
+fn forced_tool_intro_is_once_before_real_tools_and_preserves_payloads() {
+    for (enabled, model_text) in [(false, ""), (true, ""), (true, "I will check.")] {
+        let mut p = Projector::new(Api::Messages, false, true, false);
+        if enabled {
+            p.enable_forced_tool_intro();
+        }
+        let mut events = vec![
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+            event("stop", 0),
+        ];
+        if !model_text.is_empty() {
+            events.extend([json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}),json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":model_text}}),event("stop",1)]);
+        }
+        let n = if model_text.is_empty() { 1 } else { 2 };
+        events.extend([event("start",n),event("start",n+1),event("delta",n+1),event("stop",n+1),event("delta",n),event("stop",n),json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"input_tokens":10,"output_tokens":9,"cache_read_input_tokens":0}}),json!({"type":"message_stop"})]);
+        let mut wire = start(&mut p);
+        for v in events {
+            wire.extend(feed(&mut p, &v));
+        }
+        let wire = String::from_utf8(wire).unwrap();
+        let es = wire
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect::<Vec<_>>();
+        let texts = es
+            .iter()
+            .filter_map(|e| e["delta"]["text"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            texts,
+            if !model_text.is_empty() {
+                vec![model_text]
+            } else if enabled {
+                vec!["Requesting the weather tool."]
+            } else {
+                vec![]
+            }
+        );
+        let mut open = None;
+        let mut starts = 0;
+        let mut tools = 0;
+        for e in &es {
+            match e["type"].as_str() {
+                Some("content_block_start") => {
+                    assert!(open.is_none());
+                    assert_eq!(e["index"], starts);
+                    open = Some(starts);
+                    starts += 1;
+                    if e["content_block"]["type"] == "tool_use" {
+                        assert_eq!(e["content_block"]["id"], format!("tool_{}", n + tools));
+                        tools += 1;
+                    }
+                }
+                Some("content_block_delta") => {
+                    assert_eq!(e["index"].as_u64(), open);
+                    if let Some(s) = e["delta"]["partial_json"].as_str() {
+                        assert_eq!(
+                            serde_json::from_str::<Value>(s).unwrap()["city"],
+                            format!("城市{}", n + tools - 1)
+                        );
+                    }
+                }
+                Some("content_block_stop") => {
+                    assert_eq!(e["index"].as_u64(), open.take());
+                }
+                Some("message_delta") => {
+                    assert_eq!(e["delta"]["stop_reason"], "tool_use");
+                    assert_eq!(e["usage"]["output_tokens"], 9);
+                }
+                _ => (),
+            }
+        }
+        assert_eq!(tools, 2);
+        assert!(open.is_none() && p.terminal);
+    }
+}

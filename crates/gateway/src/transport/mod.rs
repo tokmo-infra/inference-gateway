@@ -1697,6 +1697,8 @@ async fn process_inner(
     .await?;
     let (mut body, labels, restore, turn, up, legacy_functions, has_media) = prepared;
     obs.stream = body["stream"] == true;
+    let forced_tool_intro = obs.stream && api == Api::Messages && binding.deepseek_stateless_compat
+        && body["tool_choice"]["type"] == "any";
     let kimi_summary = api == Api::Responses
         && family == Family::Kimi
         && crate::protocol::kimi_summary::requested(&body);
@@ -1919,6 +1921,7 @@ async fn process_inner(
             include,
         );
         projector.kimi_router_chat = kimi_router_chat;
+        if forced_tool_intro { projector.enable_forced_tool_intro(); }
         projector.kimi_summary = kimi_summary;
         projector.cache_writes = cache_writes;
         if kimi_stateless {

@@ -7,6 +7,7 @@ mod message_blocks;
 pub mod legacy_chat;
 pub mod prompt_registry;
 pub mod reasoning_tokens;
+mod request_errors;
 pub mod request_shape;
 pub mod responses;
 pub mod stream;

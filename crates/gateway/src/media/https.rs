@@ -1,5 +1,6 @@
 //! Bounded, public HTTPS image retrieval.
 use super::{Result, alias, error};
+use crate::error::ApiError;
 use crate::transport::bandwidth::Bandwidth;
 use http::{HeaderName, StatusCode, header};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
@@ -190,9 +191,9 @@ impl Fetcher {
             .map_or((DEADLINE, MAX_BYTES), |f| (f.deadline, f.max_bytes));
         #[cfg(not(test))]
         let (deadline, max_bytes) = (DEADLINE, MAX_BYTES);
-        tokio::time::timeout(deadline, self.download(url, path, max_bytes))
-            .await
-            .map_err(|_| error("media_url_timeout", 504, path))?
+        let mut phase = "resolving the image host";
+        let result = tokio::time::timeout(deadline, self.download(url, path, max_bytes, &mut phase)).await;
+        result.map_err(|_| fetch_timeout(path, phase))?
     }
 
     async fn download(
@@ -200,8 +201,10 @@ impl Fetcher {
         mut url: Url,
         path: &str,
         max_bytes: usize,
+        phase: &mut &'static str,
     ) -> Result<(String, Vec<u8>)> {
         for hop in 0..=MAX_REDIRECTS {
+            *phase = "resolving the image host";
             let host = url.host_str().unwrap(); // target() validated this hop.
             let client = reqwest::Client::builder()
                 .use_rustls_tls()
@@ -227,13 +230,14 @@ impl Fetcher {
             #[cfg(not(test))]
             let client = self.pin(client, host, path).await?;
             let failed = || error("media_url_fetch_failed", 502, path);
-            let transport = |e: reqwest::Error| {
+            let transport = |e: reqwest::Error, step: &str| {
                 if e.is_timeout() {
-                    error("media_url_timeout", 504, path)
+                    fetch_timeout(path, step)
                 } else {
                     failed()
                 }
             };
+            *phase = "connecting or waiting for the image response headers";
             let mut response = client
                 .build()
                 .map_err(|_| failed())?
@@ -241,7 +245,7 @@ impl Fetcher {
                 .header(header::ACCEPT_ENCODING, "identity")
                 .send()
                 .await
-                .map_err(transport)?;
+                .map_err(|e| transport(e, phase))?;
 
             let status = response.status();
             if matches!(
@@ -261,7 +265,7 @@ impl Fetcher {
                 continue;
             }
             if status != StatusCode::OK {
-                return Err(failed());
+                return Err(ApiError { message: format!("The image host returned HTTP {}; a direct image URL must return 200.", status.as_u16()), ..failed() });
             }
             if response.headers().contains_key(header::CONTENT_ENCODING)
                 && !one_header(response.headers(), header::CONTENT_ENCODING)
@@ -286,10 +290,13 @@ impl Fetcher {
                 return Err(too_large());
             }
             let mut bytes = Vec::new();
-            while let Some(chunk) = response.chunk().await.map_err(transport)? {
+            loop {
+                *phase = "reading the image response body";
+                let Some(chunk) = response.chunk().await.map_err(|e| transport(e, phase))? else { break };
                 // Apply backpressure before retaining this chunk or polling the next.
                 // Charge even a chunk that pushes the response over the size cap.
                 if let Some(bandwidth) = &self.bandwidth {
+                    *phase = "waiting for gateway media bandwidth";
                     bandwidth.take(chunk.len()).await;
                 }
                 if chunk.len() > max_bytes - bytes.len() {
@@ -298,7 +305,11 @@ impl Fetcher {
                 bytes.extend_from_slice(&chunk);
             }
             if !image_signature(&mime, &bytes) {
-                return Err(error("invalid_media", 400, path));
+                return Err(ApiError::bad_request(
+                    "invalid_media",
+                    Some(path.into()),
+                    "The URL did not return image data that matches the response Content-Type. Use a direct URL to a supported image.",
+                ));
             }
             return Ok((mime, bytes));
         }
@@ -317,6 +328,13 @@ impl Fetcher {
             return Err(blocked(path));
         }
         Ok(client.dns_resolver(Arc::new(PinnedDns(host.to_owned(), addresses))))
+    }
+}
+
+fn fetch_timeout(path: &str, phase: &str) -> ApiError {
+    ApiError {
+        message: format!("Remote image retrieval timed out while {phase}. Retry or provide the image inline."),
+        ..error("media_url_timeout", 504, path)
     }
 }
 

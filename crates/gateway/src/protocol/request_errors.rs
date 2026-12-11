@@ -1,0 +1,295 @@
+//! Translate known rejections without returning backend prose or request values.
+use super::{Api, diagnostics, errors::Classified};
+use crate::error::ApiError;
+use regex::Regex;
+use serde_json::Value;
+use std::sync::LazyLock;
+
+fn reject(code: &str, param: Option<String>, message: impl Into<String>) -> Classified {
+    Classified {
+        class: if code == "context_length_exceeded" {
+            "context"
+        } else {
+            "param"
+        },
+        error: ApiError::bad_request(code, param, message),
+    }
+}
+
+fn at(code: &str, param: &str, message: impl Into<String>) -> Classified {
+    reject(code, Some(param.into()), message)
+}
+
+static EMPTY_NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^Function name at index ([0-9]{1,6}) cannot be empty$").unwrap());
+static LONG_NAME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^Function name at index ([0-9]{1,6}) exceeds ([0-9]{1,4}) character limit, got [0-9]{1,10} characters$").unwrap()
+});
+static BAD_NAME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?s)^Function at index ([0-9]{1,6}) has an invalid name: ".{0,256}"[.] *[[:space:]]*Only a-z, A-Z, 0-9, underscores, and dashes are allowed[.]$"#).unwrap()
+});
+static BAD_SCHEMA: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?s)^Function parameters at index ([0-9]{1,6}) for ".{0,128}" must be a JSON Schema object$"#).unwrap()
+});
+static OUTPUT_LIMIT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^Max( completion)? tokens must (?:not exceed ([0-9]{1,10}), got ([0-9]{1,10})|be greater than 0, got 0)$").unwrap()
+});
+static PROMPT_LIMIT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"^This model's maximum context length is ([0-9]{1,10}) tokens[.] However, your ",
+        r"(?:prompt contains|messages resulted in) ([0-9]{1,10}) (?:input )?tokens(?:[,. ]|$)",
+    ))
+    .unwrap()
+});
+static SERVER_TOOL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"^tools\[([0-9]{1,6})\]: server tool type ".{1,256}" is not supported$"#).unwrap()
+});
+static CONTENT_BLOCK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"^(messages\[[0-9]{1,6}\][.]content\[[0-9]{1,6}\]): content block type ".{1,256}" is not supported$"#).unwrap()
+});
+
+static TOOL_ARGUMENTS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^`(messages\[[0-9]{1,6}\]\.tool_calls\[[0-9]{1,6}\]\.function\.arguments)` must be a valid JSON object string(?:: |$)").unwrap()
+});
+
+fn chat_error(text: &str) -> Option<Classified> {
+    if let Some(c) = TOOL_ARGUMENTS.captures(text) {
+        return Some(at("invalid_tool_arguments", &c[1], "Tool call arguments in message history must be a string containing a valid JSON object."));
+    }
+    for (reason, field) in [("Messages array cannot be empty", "messages"), ("Stop sequences array cannot be empty", "stop")] {
+        if text == reason {
+            return Some(at("invalid_parameter", field, format!("{field} must not be an empty array.")));
+        }
+    }
+    for (pattern, code, field, message) in [
+        (
+            &*EMPTY_NAME,
+            "invalid_tool_name",
+            "name",
+            "Function name must be a non-empty string.",
+        ),
+        (
+            &*BAD_NAME,
+            "invalid_tool_name",
+            "name",
+            "Function name may only contain ASCII letters, digits, underscores, and hyphens.",
+        ),
+        (&*LONG_NAME, "invalid_tool_name", "name", ""),
+        (
+            &*BAD_SCHEMA,
+            "invalid_tool_schema",
+            "parameters",
+            "Function parameters must be a JSON Schema object.",
+        ),
+    ] {
+        if let Some(c) = pattern.captures(text) {
+            let index: u32 = c[1].parse().ok()?;
+            let message = if let Some(limit) = c.get(2) {
+                format!(
+                    "Function name must be at most {} characters for this model route.",
+                    limit.as_str().parse::<u32>().ok()?
+                )
+            } else {
+                message.into()
+            };
+            return Some(at(
+                code,
+                &format!("tools[{index}].function.{field}"),
+                message,
+            ));
+        }
+    }
+    if text == r#"tool_choice is "required" but tools is empty"# {
+        return Some(at(
+            "invalid_tool_choice",
+            "tool_choice",
+            "A required tool choice needs at least one tool in tools.",
+        ));
+    }
+    if text.starts_with(r#"tool named ""#)
+        && text.ends_with(r#"" in tool_choice is not present in tools"#)
+    {
+        return Some(at(
+            "invalid_tool_choice",
+            "tool_choice",
+            "The selected tool must be defined in tools.",
+        ));
+    }
+    let c = OUTPUT_LIMIT.captures(text)?;
+    let field = if c.get(1).is_some() {
+        "max_completion_tokens"
+    } else {
+        "max_tokens"
+    };
+    let message = if let Some(limit) = c.get(2) {
+        let limit: u32 = limit.as_str().parse().ok()?;
+        let actual: u32 = c[3].parse().ok()?;
+        if limit == 0 || actual <= limit {
+            return None;
+        }
+        format!("{field} must be at most {limit}; received {actual}.")
+    } else {
+        format!("{field} must be greater than 0.")
+    };
+    Some(at("max_tokens_out_of_range", field, message))
+}
+
+pub(super) fn classify(api: Api, body: Option<&Value>, text: &str) -> Option<Classified> {
+    if let Some(error) = body.and_then(|b| structured_error(api, b)) {
+        return Some(error);
+    }
+    if text.len() > 4096 {
+        return None;
+    }
+    let text = text.trim();
+    let text = text.strip_prefix("Validation: ").unwrap_or(text);
+    if api == Api::Chat
+        && let Some(error) = chat_error(text)
+    {
+        return Some(error);
+    }
+    if let Some(c) = PROMPT_LIMIT.captures(text) {
+        return context_error(api, c[1].parse().ok()?, Some(c[2].parse().ok()?));
+    }
+    if matches!(api, Api::Messages | Api::CountTokens) {
+        if let Some(c) = SERVER_TOOL.captures(text) {
+            let index: u32 = c[1].parse().ok()?;
+            return Some(at(
+                "unsupported_tool_type",
+                &format!("tools[{index}].type"),
+                "This endpoint does not support the selected server tool type. Use a client tool with name and input_schema, or remove this tool.",
+            ));
+        }
+        if let Some(c) = CONTENT_BLOCK.captures(text) {
+            return Some(at(
+                "unsupported_content_type",
+                &format!("{}.type", &c[1]),
+                "This model route does not support this message content block type. Remove the block or use a supported type.",
+            ));
+        }
+    }
+    if api == Api::Responses
+        && matches!(
+            text,
+            "Failed to convert responses request: File input content is not yet supported"
+                | "Failed to convert responses request: File function call output content is not yet supported"
+        )
+    {
+        return Some(at(
+            "unsupported_content_type",
+            "input",
+            "This model route does not support file content in input. Remove the file block or choose a route that supports it.",
+        ));
+    }
+    if let Some(detail) =
+        text.strip_prefix("Failed to deserialize the JSON body into the target type: ")
+    {
+        return Some(schema_error(api, detail));
+    }
+    None
+}
+
+fn context_error(api: Api, limit: u64, actual: Option<u64>) -> Option<Classified> {
+    if limit == 0 || actual.is_some_and(|n| n < limit) {
+        return None;
+    }
+    let field = if api == Api::Responses {
+        "input"
+    } else {
+        "messages"
+    };
+    let message = match actual {
+        Some(n) => format!(
+            "The request uses or requires {n} tokens and this route has a context limit of {limit} tokens. Leave room for generation by shortening the input or reducing the requested output length."
+        ),
+        None => format!(
+            "The request exceeds this route's context budget of {limit} tokens. Shorten the input or reduce the requested output length."
+        ),
+    };
+    Some(at("context_length_exceeded", field, message))
+}
+
+fn structured_error(api: Api, body: &Value) -> Option<Classified> {
+    // Dynamo's structured public details can survive a generic "Invalid request".
+    let details = body
+        .get("error")
+        .and_then(|e| e.get("details"))
+        .or_else(|| body.get("details"));
+    if let Some(d) = details.filter(|d| d["type"] == "context_length") {
+        let actual = match d.get("actual") {
+            None | Some(Value::Null) => None,
+            Some(n) => Some(n.as_u64()?),
+        };
+        return context_error(api, d["limit"].as_u64()?, actual);
+    }
+    let detail = body["detail"]
+        .as_array()
+        .filter(|v| v.len() == 1)?
+        .first()?;
+    let path = diagnostics::detail_parameter(body, api)?;
+    let (code, message) = match detail["type"].as_str()? {
+        "missing" | "value_error.missing" => (
+            "missing_required_parameter",
+            "Provide this required parameter.",
+        ),
+        "string_type" | "type_error.str" => ("invalid_parameter_type", "Expected a string."),
+        "int_type" | "int_parsing" | "type_error.integer" => {
+            ("invalid_parameter_type", "Expected an integer.")
+        }
+        "bool_type" | "bool_parsing" | "type_error.bool" => {
+            ("invalid_parameter_type", "Expected a boolean.")
+        }
+        "list_type" | "type_error.list" => ("invalid_parameter_type", "Expected an array."),
+        "dict_type" | "type_error.dict" => ("invalid_parameter_type", "Expected an object."),
+        _ => return None,
+    };
+    Some(at(code, &path, message))
+}
+
+fn schema_error(api: Api, detail: &str) -> Classified {
+    let (head, tail) = detail.split_once(": ").unwrap_or(("", detail));
+    let path = diagnostics::public_path(head, api);
+    let rest = if path.is_some() { tail } else { detail };
+    if api == Api::Chat && path.as_deref() == Some("tool_choice") {
+        return reject(
+            "invalid_tool_choice",
+            path,
+            "Use auto, none, required, or a correctly formed tool selection allowed by the route.",
+        );
+    }
+    if api == Api::Chat && rest.starts_with("invalid user message content:") {
+        let path = path
+            .as_ref()
+            .and_then(|p| diagnostics::public_path(&format!("{p}.content"), api))
+            .or(path)
+            .or_else(|| Some("messages".into()));
+        return reject(
+            "invalid_content",
+            path,
+            "User message content must be a string or an array of supported content blocks. Check each block's type and required fields.",
+        );
+    }
+    // Serde may quote a field name. Publish it only if it is on the public schema.
+    if let Some(field) = rest.strip_prefix("missing field ").and_then(|s| {
+        s.strip_prefix('\x60')
+            .and_then(|s| s.split_once('\x60'))
+            .map(|(field, _)| field)
+    }) {
+        let full = path
+            .as_ref()
+            .map_or_else(|| field.to_owned(), |p| format!("{p}.{field}"));
+        if let Some(full) = diagnostics::public_path(&full, api) {
+            return at(
+                "missing_required_parameter",
+                &full,
+                "Provide this required parameter.",
+            );
+        }
+    }
+    let message = if path.is_some() {
+        "This value does not match the request schema. Check the field's type and required fields."
+    } else {
+        "The JSON body does not match this endpoint's request schema. Check field names, types, and required fields."
+    };
+    reject("invalid_request_schema", path, message)
+}

@@ -311,6 +311,7 @@ async fn https_download_charges_chunks_to_the_shared_bucket_under_its_deadline()
     // A partial response still consumes budget while the origin stalls.
     let err = fetcher.fetch(url("slow"), "fixture").await.unwrap_err();
     assert_eq!(err.code, "media_url_timeout");
+    assert!(err.message.contains("reading the image response body"));
     let charged = png.len() + b"partial".len();
     assert_eq!(
         bandwidth.charged_bytes.load(Ordering::Relaxed),
@@ -322,6 +323,7 @@ async fn https_download_charges_chunks_to_the_shared_bucket_under_its_deadline()
     bandwidth.take(256 * 1024 - charged).await;
     let err = fetcher.fetch(url("paced"), "fixture").await.unwrap_err();
     assert_eq!((err.status, err.code.as_str()), (504, "media_url_timeout"));
+    assert!(err.message.contains("waiting for gateway media bandwidth"));
 }
 
 async fn worker_result(axum::extract::Path(mode): axum::extract::Path<String>) -> Response {
@@ -1136,12 +1138,22 @@ async fn ds41_urls_and_inline_images_have_equal_wire_payloads_on_all_three_proto
         let charged = bandwidth.charged_bytes.load(Ordering::Relaxed);
         let failed = client.post(&endpoint).json(&body).send().await.unwrap();
         let status = failed.status();
+        assert_eq!(failed.headers()["x-request-id"], failed.headers()["x-tokmo-request-id"]);
+        if api == Api::Messages {
+            assert_eq!(failed.headers()["x-tokmo-error-code"], "invalid_media");
+        }
         let raw = failed.text().await.unwrap();
         assert_eq!(status, StatusCode::BAD_REQUEST, "{api:?}: {raw}");
-        assert!(
-            raw.contains("invalid media") && !raw.contains("never-echo"),
-            "{raw}"
-        );
+        assert!(!raw.contains("never-echo"));
+        let response: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(response["error"]["type"], "invalid_request_error");
+        assert_eq!(response["error"]["message"], "The URL did not return image data that matches the response Content-Type. Use a direct URL to a supported image.");
+        assert!(response["error"]["param"].is_string());
+        if api == Api::Messages {
+            assert_eq!(response["type"], "error");
+        } else {
+            assert_eq!(response["error"]["code"], "invalid_media");
+        }
         assert_eq!(seen.lock().unwrap().len(), before);
         assert_eq!(
             bandwidth.charged_bytes.load(Ordering::Relaxed) - charged,

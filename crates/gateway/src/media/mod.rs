@@ -38,7 +38,10 @@ fn error(code: &str, status: u16, path: &str) -> ApiError {
     ApiError {
         status,
         code: code.into(),
-        message: code.replace('_', " "),
+        message: match code {
+            "invalid_media" => "The media at this field is missing, malformed, or does not match its declared format. Check the media source and format, then resend it.".into(),
+            _ => code.replace('_', " "),
+        },
         param: Some(path.into()),
     }
 }

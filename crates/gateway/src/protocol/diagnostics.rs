@@ -32,8 +32,10 @@ fn valid_field(s: &str) -> bool {
             .enumerate()
             .all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || i > 0 && b.is_ascii_digit())
 }
-fn explicit(value: &Value, schema: &Value) -> Option<String> {
-    let text = value.as_str().filter(|s| !s.is_empty() && s.len() <= 160)?;
+fn explicit(text: &str, schema: &Value) -> Option<String> {
+    if text.is_empty() || text.len() > 160 {
+        return None;
+    }
     static RE: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"^([a-zA-Z_][a-zA-Z0-9_]*)(.*)$").unwrap());
     static TAIL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -67,12 +69,17 @@ fn explicit(value: &Value, schema: &Value) -> Option<String> {
     checked(&parts, schema)?;
     Some(text.into())
 }
+pub(super) fn public_path(path: &str, api: Api) -> Option<String> {
+    explicit(path, &SCHEMAS[api.endpoint()])
+}
+
 pub fn parameter(body: &Value, api: Api) -> Option<String> {
-    let schema = &SCHEMAS[api.endpoint()];
     let value = &body["error"]["param"];
-    if let Some(path) = explicit(value, schema) {
-        return Some(path);
-    }
+    value.as_str().and_then(|v| public_path(v, api)).or_else(|| detail_parameter(body, api))
+}
+
+pub(super) fn detail_parameter(body: &Value, api: Api) -> Option<String> {
+    let schema = &SCHEMAS[api.endpoint()];
     let details = body["detail"]
         .as_array()
         .filter(|v| !v.is_empty() && v.len() <= 16)?;

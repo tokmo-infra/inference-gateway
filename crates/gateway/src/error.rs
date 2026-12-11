@@ -12,11 +12,15 @@ pub struct ApiError {
 impl ApiError {
     pub fn invalid(param: impl Into<String>, message: impl Into<String>) -> Self {
         let param = param.into();
+        Self::bad_request("invalid_value", (!param.is_empty()).then_some(param), message)
+    }
+
+    pub fn bad_request(code: &str, param: Option<String>, message: impl Into<String>) -> Self {
         Self {
             status: 400,
-            code: "invalid_value".into(),
+            code: code.into(),
             message: message.into(),
-            param: (!param.is_empty()).then_some(param),
+            param,
         }
     }
 

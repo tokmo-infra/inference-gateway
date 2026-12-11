@@ -159,7 +159,11 @@ pub fn apply_profile(body: &mut Value, api: Api, default_off: bool) -> Result<&'
             ("chat_template_kwargs.thinking_mode", nested_mode),
         ] {
             if other.is_some_and(|v| v != flag) {
-                return Err(ApiError::invalid("enable_thinking", format!("Conflicts with {param}.")));
+                return Err(ApiError::bad_request(
+                    "conflicting_parameters",
+                    Some("enable_thinking".into()),
+                    format!("enable_thinking conflicts with {param}. Send one thinking control or set both to the same mode."),
+                ));
             }
         }
     }

@@ -176,11 +176,19 @@ fn transport(e: reqwest::Error, request_id: &str, stage: &'static str) -> ApiErr
         io.map(|v| v.0),
         io.and_then(|v| v.1)
     );
-    if e.is_timeout() {
-        timeout()
+    let timed_out = e.is_timeout();
+    let mut result = if timed_out { timeout() } else { ApiError::backend() };
+    let (code, step) = if stage == "upstream_read" {
+        ("upstream_read_failed", "reading the upstream response body")
+    } else if e.is_connect() {
+        ("upstream_connect_failed", "establishing the upstream connection")
     } else {
-        ApiError::backend()
-    }
+        ("upstream_send_failed", "sending the request or waiting for upstream response headers")
+    };
+    if !timed_out { result.code = code.into(); }
+    let failure = if timed_out { "timed out" } else { "failed" };
+    result.message = format!("The gateway {failure} while {step}.");
+    result
 }
 
 #[cfg(test)]
@@ -264,13 +272,21 @@ fn error_response(
     record: Option<&mut failure_log::Record>,
 ) -> Response {
     let status = StatusCode::from_u16(error.status).unwrap_or(StatusCode::BAD_GATEWAY);
-    let data = json_bytes(error.envelope(matches!(api, Api::Messages | Api::CountTokens)));
+    let messages = matches!(api, Api::Messages | Api::CountTokens);
+    let mut envelope = error.envelope(messages);
+    if messages && status == StatusCode::BAD_REQUEST && error.param.is_some() {
+        envelope["error"]["param"] = json!(error.param);
+    }
+    let data = json_bytes(envelope);
     let mut response =
         (status, [("content-type", "application/json")], data.clone()).into_response();
     response.headers_mut().insert("x-request-id", header(id));
     response
         .headers_mut()
         .insert("x-tokmo-request-id", header(id));
+    if messages && status == StatusCode::BAD_REQUEST {
+        response.headers_mut().insert("x-tokmo-error-code", header(&error.code));
+    }
     response
         .headers_mut()
         .insert("server", HeaderValue::from_static("tokmo"));
@@ -1161,8 +1177,13 @@ async fn process_inner(
     obs.diagnostic.stage = "json_parse";
     obs.stage("validate_request");
     let (mut body, mut reservation) = cpu(&app, move || {
-        let body: Value = serde_json::from_slice(&raw)
-            .map_err(|_| ApiError::invalid("", "Invalid JSON request body."))?;
+        let body: Value = serde_json::from_slice(&raw).map_err(|_| {
+            ApiError::bad_request(
+                "invalid_json",
+                None,
+                "Send a valid JSON request body within the supported nesting depth.",
+            )
+        })?;
         Ok((body, reservation))
     })
     .await?;
@@ -1853,20 +1874,21 @@ async fn process_inner(
             None,
         )
         .await?;
-        obs.diagnostic.upstream_body(&raw, api);
         let raw = Bytes::from(raw);
-        let error = errors::from_body(status.as_u16(), &raw).error;
+        obs.diagnostic.upstream_body(&raw, api);
+        let error = errors::from_http_body(status.as_u16(), &raw, api, clipped).error;
         obs.error_code = Some(error.code.clone());
         if let Some((_, record)) = &mut obs.failure {
             record.stage("upstream_http");
             record.error(&error);
             record.upstream_body(&raw, clipped);
         }
-        if status == 400 {
-            let mut envelope = error.envelope(matches!(api, Api::Messages | Api::CountTokens));
-            let parsed = serde_json::from_slice(&raw).unwrap_or(Value::Null);
-            envelope["error"]["param"] =
-                json!(crate::protocol::diagnostics::parameter(&parsed, api));
+        if status == 400 || status == 422 && error.status == 400 {
+            let messages = matches!(api, Api::Messages | Api::CountTokens);
+            let mut envelope = error.envelope(messages);
+            if messages {
+                envelope["error"]["param"] = json!(error.param);
+            }
             envelope["error"]["request_id"] = json!(obs.id);
             let data = json_bytes(envelope);
             let mut output = (
@@ -1879,6 +1901,11 @@ async fn process_inner(
             output
                 .headers_mut()
                 .insert("x-tokmo-request-id", header(&obs.id));
+            if messages && error.status == 400 {
+                output
+                    .headers_mut()
+                    .insert("x-tokmo-error-code", header(&error.code));
+            }
             capture_response(obs.failure.as_mut().map(|(_, r)| r), &output, &data);
             return Ok((output, None));
         }

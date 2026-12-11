@@ -215,9 +215,9 @@ fn string(value: &Value) -> String {
         .map(str::to_owned)
         .unwrap_or_else(|| value.to_string())
 }
-pub fn from_body(status: u16, raw: &[u8]) -> Classified {
-    let text = match serde_json::from_slice::<Value>(raw) {
-        Ok(Value::Object(v)) => v
+fn body_text(parsed: Option<&Value>, raw: &[u8]) -> String {
+    match parsed {
+        Some(Value::Object(v)) => v
             .get("error")
             .and_then(|e| e.get("message"))
             .filter(|v| !v.is_null())
@@ -229,8 +229,49 @@ pub fn from_body(status: u16, raw: &[u8]) -> Classified {
             .map(string)
             .unwrap_or_else(|| String::from_utf8_lossy(raw).into_owned()),
         _ => String::from_utf8_lossy(raw).into_owned(),
-    };
-    classify(status, &text)
+    }
+}
+
+pub fn from_body(status: u16, raw: &[u8]) -> Classified {
+    let parsed = serde_json::from_slice(raw).ok();
+    classify(status, &body_text(parsed.as_ref(), raw))
+}
+
+pub fn from_http_body(status: u16, raw: &[u8], api: Api, clipped: bool) -> Classified {
+    if clipped {
+        return classify(status, "");
+    }
+    let parsed = serde_json::from_slice::<Value>(raw).ok();
+    let text = body_text(parsed.as_ref(), raw);
+    if matches!(status, 400 | 422)
+        && let Some(classified) = super::request_errors::classify(api, parsed.as_ref(), &text)
+    {
+        return classified;
+    }
+    let mut classified = classify(status, &text);
+    if matches!(status, 400 | 422) {
+        if classified.class == "context" && api == Api::Responses {
+            classified.error.param = Some("input".into());
+        } else if matches!(classified.class, "invalid" | "param") {
+            // A field name mentioned in free text is not necessarily the rejected parameter.
+            let path = parsed
+                .as_ref()
+                .and_then(|body| super::diagnostics::parameter(body, api));
+            if path.is_none() || classified.error.param != path {
+                classified = classify(status, "");
+                classified.error.param = path;
+            }
+        }
+    }
+    if classified.class == "invalid" {
+        classified.error.message = match &classified.error.param {
+            Some(p) => format!("The upstream rejected field '{p}' (HTTP {status}). No more specific validation reason is available. Use the request ID when contacting support."),
+            None => format!("The upstream rejected this request (HTTP {status}). The gateway could not identify a specific field from the error. Use the request ID when contacting support."),
+        };
+    } else if classified.class == "upstream" && (500..=599).contains(&status) {
+        classified.error.message = format!("The upstream returned HTTP {status} while processing this request. Use the request ID to trace the upstream failure.");
+    }
+    classified
 }
 fn code(values: &[&Value]) -> Option<u16> {
     values.iter().find_map(|v| {
@@ -377,5 +418,116 @@ pub fn neutral_stream_error(api: Api) -> Value {
             json!({"type":"error","code":"server_error","message":GENERIC,"param":null})
         }
         _ => classify(502, "").error.envelope(false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn classify_http(api: Api, body: &str) -> Classified {
+        from_http_body(400, body.as_bytes(), api, false)
+    }
+
+    #[test]
+    fn maps_tool_name_and_output_limit_errors_to_safe_public_fields() {
+        let empty = classify_http(
+            Api::Chat,
+            r#"{"message":"Validation: Function name at index 3 cannot be empty"}"#,
+        );
+        assert_eq!(empty.error.code, "invalid_tool_name");
+        assert_eq!(empty.error.param.as_deref(), Some("tools[3].function.name"));
+        assert_eq!(
+            empty.error.message,
+            "Function name must be a non-empty string."
+        );
+
+        let cap = classify_http(
+            Api::Chat,
+            r#"{"message":"Validation: Max tokens must not exceed 1048576, got 10216308"}"#,
+        );
+        assert_eq!(cap.error.code, "max_tokens_out_of_range");
+        assert_eq!(cap.error.param.as_deref(), Some("max_tokens"));
+        assert!(cap.error.message.contains("1048576"));
+        assert!(cap.error.message.contains("10216308"));
+    }
+
+    #[test]
+    fn tool_arguments_expose_only_the_indexed_field() {
+        let text = "Validation: `messages[2].tool_calls[1].function.arguments` must be a valid JSON object string: private diagnostic";
+        let body = json!({"message":text}).to_string();
+        let error = classify_http(Api::Chat, &body).error;
+        assert_eq!(error.code, "invalid_tool_arguments");
+        assert_eq!(error.param.as_deref(), Some("messages[2].tool_calls[1].function.arguments"));
+        assert!(!error.message.contains("private"));
+        assert_ne!(classify_http(Api::Responses, &body).error.code, "invalid_tool_arguments");
+    }
+
+    #[test]
+    fn maps_structured_context_and_endpoint_specific_rejections() {
+        let context = classify_http(
+            Api::Chat,
+            r#"{"message":"Invalid request","details":{"type":"context_length","limit":1048576,"actual":1605601}}"#,
+        );
+        assert_eq!(context.error.code, "context_length_exceeded");
+        assert_eq!(context.error.param.as_deref(), Some("messages"));
+        assert!(context.error.message.contains("1605601"));
+
+        let server_tool = classify_http(
+            Api::Messages,
+            r#"{"message":"Validation: tools[2]: server tool type \"computer_20250124\" is not supported"}"#,
+        );
+        assert_eq!(server_tool.error.code, "unsupported_tool_type");
+        assert_eq!(server_tool.error.param.as_deref(), Some("tools[2].type"));
+
+        let file = classify_http(
+            Api::Responses,
+            r#"{"message":"Validation: Failed to convert responses request: File input content is not yet supported"}"#,
+        );
+        assert_eq!(file.error.code, "unsupported_content_type");
+        assert_eq!(file.error.param.as_deref(), Some("input"));
+    }
+
+    #[test]
+    fn keeps_unknown_or_clipped_upstream_errors_generic() {
+        let unknown = classify_http(
+            Api::Chat,
+            r#"{"message":"secret prompt and api_key=sk-test must not escape"}"#,
+        );
+        assert_eq!(unknown.error.code, "invalid_request");
+        assert_eq!(unknown.error.param, None);
+        assert!(!unknown.error.message.contains("sk-test"));
+
+        let established = classify_http(
+            Api::Chat,
+            r#"{"error":{"param":"prompt_cache_options","message":"Invalid value for 'prompt_cache_options'. private-value"}}"#,
+        );
+        assert_eq!(established.error.code, "invalid_parameter");
+        assert_eq!(established.error.param.as_deref(), Some("prompt_cache_options"));
+        assert_eq!(established.error.message, "Invalid value for parameter 'prompt_cache_options'.");
+
+        let ambiguous = classify_http(
+            Api::Chat,
+            r#"{"error":{"param":"messages","message":"Invalid value for 'temperature'. private-value"}}"#,
+        );
+        assert_eq!(ambiguous.error.code, "invalid_request");
+        assert_eq!(ambiguous.error.param.as_deref(), Some("messages"));
+        assert!(!ambiguous.error.message.contains("private-value"));
+
+        let clipped = from_http_body(
+            400,
+            br#"{"message":"secret clipped backend detail"#,
+            Api::Chat,
+            true,
+        );
+        assert_eq!(clipped.error.code, "invalid_request");
+        assert_eq!(clipped.error.param, None);
+        assert!(!clipped.error.message.contains("secret"));
+
+        let server = from_http_body(500, br#"{"message":"backend stack trace"}"#, Api::Chat, false);
+        assert_eq!(server.error.status, 500);
+        assert_eq!(server.error.code, "upstream_error");
+        assert_eq!(server.error.message, "The upstream returned HTTP 500 while processing this request. Use the request ID to trace the upstream failure.");
+        assert!(unknown.error.message.contains("could not identify a specific field"));
     }
 }

@@ -888,16 +888,19 @@ async fn remote_images_follow_the_inline_worker_capability() {
     assert_eq!(blocked.code, "media_url_not_supported");
     assert_eq!(body, original);
     body["model"] = json!("glm-5.3-flash");
+    let native_video = json!({"type":"video_url", "video_url":{"url":"native-opaque-video"}});
+    body["messages"][0]["content"].as_array_mut().unwrap().push(native_video.clone());
     adapter
         .transform(
             &mut body,
             Api::Chat,
-            "worker",
+            "remote-images-worker",
             Some(&scope),
             &mut budget.reservation(),
         )
         .await
         .unwrap();
+    assert_eq!(body["messages"][0]["content"].as_array().unwrap().last(), Some(&native_video));
     assert_eq!(
         body["messages"][0]["content"][0]["image_url"]["url"],
         format!("data:image/png;base64,{PNG}")

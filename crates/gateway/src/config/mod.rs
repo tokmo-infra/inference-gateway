@@ -176,7 +176,7 @@ impl Binding {
         {
             return Err("K31 requires official-first-v1".into());
         }
-        if !matches!(self.media_owner(), "backend" | "worker")
+        if !matches!(self.media_owner(), "backend" | "worker" | "remote-images-worker")
             || (self.target != Target::Legacy && self.media_owner() != "worker")
         {
             return Err("contract bindings require Shim-owned media".into());

@@ -852,7 +852,8 @@ impl Adapter {
         // A native legacy binding retains its backend's media capabilities,
         // including URL inputs. Worker-specific restrictions apply only when
         // this service owns preprocessing.
-        if owner != "worker" {
+        let remote_only = owner == "remote-images-worker";
+        if owner != "worker" && !remote_only {
             return Ok(vec![]);
         }
         let model = body["model"].as_str().unwrap_or("").to_owned();
@@ -864,7 +865,15 @@ impl Adapter {
                 | "deepseek-4.1-flash"
                 | "glm-5.3-flash"
         );
-        let slots = slots(body, api);
+        let mut slots = slots(body, api);
+        if remote_only {
+            // Keep native inline images, video and their limits on this binding.
+            slots.retain(|slot| {
+                let part = body.pointer(&slot.pointer).unwrap();
+                let mode = part["type"].as_str().unwrap();
+                kind(mode) == Some("image") && remote_reference(part, url_field(mode)).is_some()
+            });
+        }
         let kimi = model == "kimi-k3.1-pro";
         let glm = model == "glm-5.3-flash";
         let deepseek = inline_supported && !kimi && !glm;

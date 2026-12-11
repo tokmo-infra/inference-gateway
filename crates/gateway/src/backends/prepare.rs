@@ -144,7 +144,7 @@ pub async fn request_scoped(
         if binding.deepseek_stateless_compat && matches!(api, Api::Messages | Api::CountTokens) {
             models::deepseek_stateless::messages(body)?;
         }
-        super::protocol_options::normalize(body, api)?;
+        super::protocol_options::normalize(body, api, binding.deepseek_stateless_compat)?;
     }
     if api == Api::Chat && dynamo && binding.protocol_compat() {
         chat_compat_options(body, ds41_dynamo_options(model, binding), &mut labels)?;

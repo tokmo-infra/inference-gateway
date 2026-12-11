@@ -10,7 +10,7 @@ fn unsupported(field: &str, message: &str) -> ApiError {
     }
 }
 
-pub(super) fn normalize(body: &mut Value, api: Api) -> Result<(), ApiError> {
+pub(super) fn normalize(body: &mut Value, api: Api, cache_30m_hint: bool) -> Result<(), ApiError> {
     let Some(obj) = body.as_object_mut() else {
         return Err(ApiError::invalid("", "Expected an object."));
     };
@@ -64,7 +64,16 @@ pub(super) fn normalize(body: &mut Value, api: Api) -> Result<(), ApiError> {
             let opts = value
                 .as_object()
                 .ok_or_else(|| ApiError::invalid("prompt_cache_options", "Expected an object."))?;
-            if !opts.is_empty() {
+            // These two provider shapes use the normal automatic cache. They
+            // must not alter partitioning or assert a minimum residence time.
+            let advisory = cache_30m_hint
+                && opts.len() == 2
+                && matches!(
+                    opts.get("mode").and_then(Value::as_str),
+                    Some("explicit" | "implicit")
+                )
+                && opts.get("ttl").and_then(Value::as_str) == Some("30m");
+            if !opts.is_empty() && !advisory {
                 return Err(unsupported(
                     "prompt_cache_options",
                     "This backend uses automatic prefix caching and cannot enforce per-request cache mode or TTL.",
@@ -177,7 +186,7 @@ mod tests {
     #[test]
     fn ids_and_automatic_caching_never_change_the_cache_partition() {
         let mut body = json!({"safety_identifier":"a","prompt_cache_options":{},"prompt_cache_key":"shared","messages":[]});
-        normalize(&mut body, Api::Chat).unwrap();
+        normalize(&mut body, Api::Chat, false).unwrap();
         assert_eq!(
             body,
             json!({"user":"a","prompt_cache_key":"shared","messages":[]})
@@ -197,7 +206,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                normalize(&mut invalid, Api::Chat)
+                normalize(&mut invalid, Api::Chat, false)
                     .unwrap_err()
                     .param
                     .as_deref(),
@@ -207,11 +216,38 @@ mod tests {
     }
 
     #[test]
+    fn thirty_minute_hints_leave_the_normal_wire_request_unchanged() {
+        let base = json!({"messages":[],"prompt_cache_key":"shared","user":"a"});
+        for mode in ["implicit", "explicit"] {
+            let mut b = base.clone();
+            b["prompt_cache_options"] = json!({"mode":mode,"ttl":"30m"});
+            assert!(normalize(&mut b.clone(), Api::Chat, false).is_err());
+            normalize(&mut b, Api::Chat, true).unwrap();
+            assert_eq!(b, base);
+        }
+        for opts in [
+            json!({"ttl":"30m"}),
+            json!({"mode":"pin","ttl":"30m"}),
+            json!({"mode":"explicit","ttl":"1h"}),
+            json!({"mode":"explicit","ttl":"30m","required":true}),
+        ] {
+            let mut b = json!({"messages":[],"prompt_cache_options":opts});
+            assert_eq!(
+                normalize(&mut b, Api::Chat, true)
+                    .unwrap_err()
+                    .param
+                    .as_deref(),
+                Some("prompt_cache_options")
+            );
+        }
+    }
+
+    #[test]
     fn text_documents_preserve_position_and_literal_bytes_without_decoding() {
         let doc = json!({"type":"document","title":"Title","context":"Facts","source":{"type":"text","media_type":"text/plain","data":"SGVsbG8="}});
         for api in [Api::Messages, Api::CountTokens] {
             let mut body = json!({"container":{},"messages":[{"role":"user","content":[doc,{"type":"text","text":"question"}]}]});
-            normalize(&mut body, api).unwrap();
+            normalize(&mut body, api, false).unwrap();
             assert!(body.get("container").is_none());
             assert_eq!(
                 body["messages"][0]["content"],
@@ -226,7 +262,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                normalize(&mut b, Api::Messages)
+                normalize(&mut b, Api::Messages, false)
                     .unwrap_err()
                     .param
                     .as_deref(),
@@ -237,12 +273,12 @@ mod tests {
     #[test]
     fn deprecated_summary_selects_the_requested_format() {
         let mut body = json!({"reasoning":{"generate_summary":"detailed","effort":"low"}});
-        normalize(&mut body, Api::Responses).unwrap();
+        normalize(&mut body, Api::Responses, false).unwrap();
         assert_eq!(
             body,
             json!({"reasoning":{"summary":"detailed","effort":"low"}})
         );
         let mut bad = json!({"reasoning":{"generate_summary":"auto","summary":"concise"}});
-        assert!(normalize(&mut bad, Api::Responses).is_err());
+        assert!(normalize(&mut bad, Api::Responses, false).is_err());
     }
 }

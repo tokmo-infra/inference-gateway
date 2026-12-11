@@ -142,6 +142,28 @@ pub fn apply_profile(body: &mut Value, api: Api, default_off: bool) -> Result<&'
     } else {
         None
     };
+    // WorkBuddy sends this Chat switch alongside reasoning_effort. Treat it as
+    // an explicit mode, before applying effort or the binding's default.
+    let alias = if api == Api::Chat {
+        obj.remove("enable_thinking")
+            .map(|v| v.as_bool().ok_or_else(|| ApiError::invalid("enable_thinking", "Expected a boolean.")))
+            .transpose()?
+    } else {
+        None
+    };
+    if let Some(flag) = alias {
+        for (param, other) in [
+            ("thinking.type", explicit_mode),
+            ("chat_template_kwargs.thinking", kwargs.get("thinking").and_then(Value::as_bool)),
+            ("chat_template_kwargs.enable_thinking", kwargs.get("enable_thinking").and_then(Value::as_bool)),
+            ("chat_template_kwargs.thinking_mode", nested_mode),
+        ] {
+            if other.is_some_and(|v| v != flag) {
+                return Err(ApiError::invalid("enable_thinking", format!("Conflicts with {param}.")));
+            }
+        }
+    }
+    let explicit_mode = explicit_mode.or(alias);
     // null is deliberately not treated as omission. Chat effort:null retains
     // the deployed compatibility meaning (off); an explicit mode still wins.
     let chat_null = api == Api::Chat && obj.get("reasoning_effort").is_some_and(Value::is_null);
@@ -158,7 +180,7 @@ pub fn apply_profile(body: &mut Value, api: Api, default_off: bool) -> Result<&'
         .or_else(|| kwargs.get("enable_thinking").and_then(Value::as_bool))
         .or(nested_mode)
         .unwrap_or(grade != "none");
-    let explicit = CONTROLS.iter().any(|k| obj.contains_key(*k))
+    let explicit = alias.is_some() || CONTROLS.iter().any(|k| obj.contains_key(*k))
         || config.contains_key("effort")
         || [
             "thinking",
@@ -264,6 +286,36 @@ pub fn apply_profile(body: &mut Value, api: Api, default_off: bool) -> Result<&'
 #[cfg(test)]
 mod default_tests {
     use super::*;
+    #[test]
+    fn chat_switch_matches_explicit_mode_and_preserves_other_fields() {
+        for flag in [true, false] {
+            for effort in [None, Some("high")] {
+                let mut a = json!({"enable_thinking":flag,"chat_template_args":{"other":1},"tools":[]});
+                if let Some(grade) = effort { a["reasoning_effort"] = json!(grade); }
+                let mut expected = a.clone();
+                expected.as_object_mut().unwrap().remove("enable_thinking");
+                expected["thinking"] = json!({"type":if flag { "enabled" } else { "disabled" }});
+                apply_profile(&mut a, Api::Chat, true).unwrap();
+                apply_profile(&mut expected, Api::Chat, true).unwrap();
+                assert_eq!(a, expected);
+                assert_eq!(a["chat_template_kwargs"]["thinking"], flag);
+                assert_eq!(a["chat_template_kwargs"]["other"], 1);
+            }
+        }
+    }
+
+    #[test]
+    fn chat_switch_validates_aliases() {
+        for mut a in [json!({"enable_thinking":"false"}), json!({"enable_thinking":null}),
+            json!({"enable_thinking":false,"chat_template_kwargs":{"thinking":true}}),
+            json!({"enable_thinking":true,"thinking":{"type":"disabled"}})] {
+            assert!(apply_profile(&mut a, Api::Chat, true).is_err());
+        }
+        let mut same = json!({"enable_thinking":false,"chat_template_kwargs":{"thinking":false}});
+        apply_profile(&mut same, Api::Chat, true).unwrap();
+        assert!(same.get("enable_thinking").is_none());
+    }
+
     #[test]
     fn default_applies_only_to_unspecified_reasoning() {
         for api in [Api::Chat, Api::Responses, Api::Messages] {

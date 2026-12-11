@@ -113,7 +113,7 @@ class Service:
         _, _, self.wait, self.timeout, self.max_input, self.reservation, self.max_spool = DEFAULT[cfg.kind]
         image_capacity = getattr(cfg, 'image_capacity', 16)
         scale = image_capacity // 16 if cfg.kind == 'image' else 1
-        self.remote_images = cfg.kind == 'image' and image_capacity == 16 and getattr(cfg, 'remote_images', False)
+        self.remote_images = cfg.kind == 'image' and getattr(cfg, 'remote_images', False)
         self.decode_budget = 16 * 1024 * MIB if scale == 4 else DEEPSEEK_DECODE_MEMORY
         self.max_spool *= scale
         self.queue = deque()
@@ -910,7 +910,7 @@ def main():
     arg.add_argument('--image-cache-ttl-seconds', type=int, default=os.getenv('SHIM_MEDIA_IMAGE_CACHE_TTL_SECONDS', str(DEFAULT_TTL)))
     arg.add_argument('--reference-video', action='store_true', help='Enable offline GLM artifact jobs on this socket')
     arg.add_argument('--allow-remote-images', action='store_true',
-                     help='Allow remote image re-encoding on the dedicated isolated 16-slot service')
+                     help='Allow remote image re-encoding on an isolated worker')
     capacity = os.environ.get('SHIM_MEDIA_IMAGE_CAPACITY', '16')
     if capacity not in ('16', '64'):
         arg.error('SHIM_MEDIA_IMAGE_CAPACITY must be 16 or 64')
@@ -920,8 +920,9 @@ def main():
         arg.add_argument('--'+kind+'-workers',type=int,default=workers)
         arg.add_argument('--'+kind+'-queue',type=int,default=queue)
     a = arg.parse_args()
-    if a.allow_remote_images and capacity != 16:
-        arg.error('--allow-remote-images is unavailable for the 64-slot worker')
+    if a.allow_remote_images and capacity == 64:
+        from .remote_isolation import verify_linux_sandbox
+        verify_linux_sandbox()
     if not 0 <= a.image_cache_max_bytes <= (1 << 60) or not 0 < a.image_cache_ttl_seconds <= 365 * 86400:
         arg.error('invalid image cache capacity or TTL')
     cache_root = (a.image_cache_dir or (a.spool/'image-cache')).resolve()

@@ -127,6 +127,7 @@ impl Resolve for PinnedDns {
 }
 
 pub(super) struct Fetcher {
+    denied: Vec<ipnet::IpNet>,
     downloads: Semaphore,
     dns: Arc<Semaphore>,
     pub(super) bandwidth: Option<Arc<Bandwidth>>,
@@ -137,12 +138,25 @@ pub(super) struct Fetcher {
 impl Fetcher {
     pub(super) fn new() -> Self {
         Self {
+            denied: Vec::new(),
             downloads: Semaphore::new(PARALLEL_DOWNLOADS),
             dns: Arc::new(Semaphore::new(PARALLEL_DOWNLOADS)),
             bandwidth: None,
             #[cfg(test)]
             fixture: None,
         }
+    }
+
+    pub(super) fn from_env() -> Result<Self> {
+        let mut f = Self::new();
+        if let Some(raw) = std::env::var_os("SHIM_MEDIA_REMOTE_DENY_CIDRS") {
+            let invalid = || error("invalid_remote_deny_cidrs", 500, "SHIM_MEDIA_REMOTE_DENY_CIDRS");
+            let raw = raw.to_str().ok_or_else(invalid)?;
+            for net in raw.split(',') {
+                f.denied.push(net.trim().parse().map_err(|_| invalid())?);
+            }
+        }
+        Ok(f)
     }
 
     async fn resolve(&self, host: &str, path: &str) -> Result<Vec<SocketAddr>> {
@@ -299,6 +313,9 @@ impl Fetcher {
     ) -> Result<reqwest::ClientBuilder> {
         let addresses = self.resolve(host, path).await?;
         validate_addresses(&addresses, path)?;
+        if addresses.iter().any(|a| self.denied.iter().any(|net| net.contains(&a.ip()))) {
+            return Err(blocked(path));
+        }
         Ok(client.dns_resolver(Arc::new(PinnedDns(host.to_owned(), addresses))))
     }
 }

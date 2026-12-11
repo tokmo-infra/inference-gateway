@@ -1146,3 +1146,42 @@ async fn ds41_urls_and_inline_images_have_equal_wire_payloads_on_all_three_proto
         );
     }
 }
+
+#[tokio::test]
+async fn inline_wrong_raster_label_uses_worker_and_rewrites_unchanged_result() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let path = temp.path().join("media.sock");
+    let socket = UnixListener::bind(&path).unwrap();
+    let worker = Router::new()
+        .route("/image/v1/jobs", post(|req: Request| async move {
+            let mime = req.headers()["content-type"].to_str().unwrap().to_owned();
+            let bytes = axum::body::to_bytes(req.into_body(), 4096).await.unwrap();
+            let id = if mime == "image/png" && bytes == STANDARD.decode(PNG).unwrap() {
+                "png"
+            } else if mime == "image/jpeg" && bytes.as_ref() == [255,216,255,1,2,3] {
+                "jpeg"
+            } else {
+                return reply(400, &[], Body::from(r#"{"error":"invalid_media"}"#));
+            };
+            reply(202, &[], Body::from(json!({"id":id}).to_string()))
+        }))
+        .route("/image/v1/jobs/{id}", get(|axum::extract::Path(id): axum::extract::Path<String>| async move {
+            reply(204, &[("x-media-type", if id == "png" {"image/png"} else {"image/jpeg"})], Body::empty())
+        }));
+    let _worker = Task(tokio::spawn(async move { axum::serve(socket, worker).await.unwrap() }));
+    let adapter = Adapter::new(true, false, path.to_str().unwrap(), false).unwrap();
+    let scope = "a".repeat(64);
+    for (declared, actual, data, ok) in [("image/png","image/jpeg","/9j/AQID",true),
+        ("image/jpeg","image/png",PNG,true),("image/png","image/png",PNG,true),
+        ("image/png","image/jpeg","/9j/AA==",false),("image/gif","image/gif",PNG,false)] {
+        let mut req = json!({"model":"deepseek-v4.1-flash-1017","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":format!("data:{declared};base64,{data}"),"detail":"high"}}]}]});
+        let mut charge = Budget::new(128 * 1024 * 1024).reservation();
+        let result = adapter.transform(&mut req,Api::Chat,"worker",Some(&scope),&mut charge).await;
+        if ok {
+            result.unwrap();
+            assert_eq!(req["messages"][0]["content"][0]["image_url"],json!({"url":format!("data:{actual};base64,{data}"),"detail":"high"}));
+        } else {
+            let err = result.unwrap_err();assert_eq!(err.status,400);assert_eq!(err.param.as_deref(),Some("messages[0].content[0]"));
+        }
+    }
+}

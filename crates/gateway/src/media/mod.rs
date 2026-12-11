@@ -278,6 +278,27 @@ fn image_type(mime: &str) -> bool {
             | "image/heif"
     )
 }
+/// Choose the worker decoder for two interchangeable inline raster labels. This
+/// is only a format hint: the worker still validates the complete image and
+/// returns the MIME to forward, including on cache hits and unchanged results.
+fn inline_raster_mime(declared: String, encoded: &str) -> String {
+    match declared.as_str() {
+        "image/png" if encoded.starts_with("/9j/") => "image/jpeg".into(),
+        "image/jpeg" => {
+            let mut prefix = [0; 9];
+            if encoded.as_bytes().get(..12).is_some_and(|s| {
+                STANDARD.decode_slice(s, &mut prefix).is_ok_and(|n| {
+                    prefix[..n].starts_with(b"\x89PNG\r\n\x1a\n")
+                })
+            }) {
+                "image/png".into()
+            } else {
+                declared
+            }
+        }
+        _ => declared,
+    }
+}
 pub fn data_header(url: &str) -> Option<(String, usize, String)> {
     let comma = url.as_bytes().iter().take(256).position(|b| *b == b',')?;
     if !url.get(..5)?.eq_ignore_ascii_case("data:") {
@@ -439,9 +460,9 @@ impl Adapter {
                 ));
             }
         };
-        // The existing 64-slot preset uses the shared gateway UID. Keep its
-        // local-media service available even if the URL env flag was set.
-        let https = (remote_images && !expanded).then(https::Fetcher::new);
+        // All inline and URL conversions share this pool and the same Unix
+        // worker. The health capability is checked before the first download.
+        let https = remote_images.then(https::Fetcher::from_env).transpose()?;
         let tokens = Arc::new(Semaphore::new(if expanded { 64 } else { 30 }));
         let video_tokens = if expanded {
             Arc::new(Semaphore::new(30))
@@ -608,10 +629,7 @@ impl Adapter {
         bare: bool,
         scratch: Option<&Arc<Reservation>>,
     ) -> Result<(String, String, bool)> {
-        let client = self
-            .client
-            .as_ref()
-            .ok_or_else(|| error("media_conversion_not_enabled", 400, path))?;
+        let client = self.client.as_ref().ok_or_else(|| error("media_conversion_not_enabled", 400, path))?;
         if kind == "video" && !self.video {
             return Err(error("media_conversion_not_enabled", 400, path));
         }
@@ -966,6 +984,11 @@ impl Adapter {
             } else if !image_type(&mime) {
                 return Err(error("unsupported_media_type", 400, &slot.location));
             }
+            let mime = if kind == "image" {
+                inline_raster_mime(mime, &url[offset..])
+            } else {
+                mime
+            };
             let encoded = url.len() - offset;
             if deepseek && encoded > 4 * DEEPSEEK_INPUT.div_ceil(3) {
                 return Err(error("media_too_large", 413, &slot.location));

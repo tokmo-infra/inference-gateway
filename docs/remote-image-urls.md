@@ -2,9 +2,9 @@
 
 Chat Completions 使用 `image_url.url`，Responses 使用 `input_image.image_url`，Anthropic Messages 使用 `image.source` 的 `type: "url"` 和 `url`。这些是 API 输入格式。URL 与内联图片共用 Shim worker 现有的图片输入能力判断；不另设 URL 模型名单。
 
-网关默认关闭远程图片。启用已隔离的 16 槽媒体 worker 后，在网关设置 `SHIM_MEDIA_ENABLE=1` 和 `SHIM_MEDIA_REMOTE_IMAGES=1`，无须更改绑定配置。Worker 需显式传入 `--allow-remote-images`；仓库的独立身份 unit 已传入该参数。网关在下载前通过 Unix socket 检查 `/image/health` 的 `X-Media-Remote-Images: 1`；未声明能力的旧 worker 会被拒绝。共享 UID 的 64 槽预设只处理本地内联媒体：网关不下载，worker 也拒绝远程图片配置。后端自管媒体的旧绑定不走此功能，纯文本模型和 Messages 的 token 计数接口也不会下载远程图片。
+网关默认关闭远程图片。启用已隔离的 16 或 64 槽媒体 worker 后，在网关设置 `SHIM_MEDIA_ENABLE=1` 和 `SHIM_MEDIA_REMOTE_IMAGES=1`，无须更改绑定配置。Worker 需显式传入 `--allow-remote-images`；仓库的独立身份 unit 已传入该参数。网关在下载前通过 Unix socket 检查 `/image/health` 的 `X-Media-Remote-Images: 1`；未声明能力的旧 worker 会被拒绝。共享 UID 的旧 64 槽 Worker 不得开启此能力；独立低权限 UID 的 64 槽 Worker 可用同一套队列、内存预算和缓存处理 URL 与内嵌图片。后端自管媒体的旧绑定不走此功能，纯文本模型和 Messages 的 token 计数接口也不会下载远程图片。
 
-Shim 仅直连 HTTPS 443，验证证书和主机名，不使用系统代理，也不转发请求凭据。每一跳都重新检查 URL 和解析地址，再固定到校验通过的公网地址；禁止内网、保留地址和降级到 HTTP。最多两次跳转、每图最多 16 MiB、每请求最多八张远程图片。启用前配置出口网络策略，拒绝访问本节点、内网服务和组织内部使用的公网地址；仅凭 IP 分类无法知道自己的路由拓扑。
+Shim 仅直连 HTTPS 443，验证证书和主机名，不使用系统代理，也不转发请求凭据。每一跳都重新检查 URL 和解析地址，再固定到校验通过的公网地址；禁止内网、保留地址和降级到 HTTP。最多两次跳转、每图最多 16 MiB、每请求最多八张远程图片。可通过 SHIM_MEDIA_REMOTE_DENY_CIDRS（逗号分隔的 CIDR）拒绝本组织的公网地址；每跳钉扎前检查全部解析地址。启用前配置出口网络策略，拒绝访问本节点、内网服务和组织内部使用的公网地址；仅凭 IP 分类无法知道自己的路由拓扑。
 
 JPEG、PNG、WebP 和静态 GIF 须通过响应类型及签名检查。媒体 worker 在有超时的子进程里解码，清除原始元数据，将像素重新编码成 PNG 或 JPEG；不转发原文件。动画、坏图和伪装内容被拒绝。输入上限为 2400 万像素，输出上限为 4 MiB。仅在媒体 worker 以独立低权限帐号运行、无法联网且系统文件映射只读的环境启用。保持解码依赖更新；隔离可降低影响，但不代表解码器不存在漏洞。
 
@@ -23,3 +23,5 @@ Responses 保存的是原请求历史；展开原始 URL 时可能重新下载�
 62 用报告原图回放 038–045：Messages、Chat、Responses 共八条，含 JSON 与 SSE，全部 200。真实隔离 worker 重编码；回环测试后端解码图片并核对尺寸及 EXIF/ICC。未配置逐绑定 URL 开关；默认关闭、显式关闭及开启时的纯文本测试绑定均在派发前拒绝；HTTP、回环和非 443 端口均被拒绝。Responses 回放明确使用 store:false。此结果不覆盖 GPU 生成或生产调用方。61 未验证公网原图。
 
 62 真实 codec 单测覆盖四种静态格式的像素与元数据清理，以及动画、类型不符、截断和非图片的拒绝。Astra high 静态复审确认 URL 路径、worker 身份隔离、混合媒体预留、工具发现和越界数值回显的阻塞均已修复。部署时仍应限制本组织公网地址的出口访问。
+
+缓存依据下载内容、调用作用域和清洗策略；重复 URL 仍须重新下载。内嵌 PNG/JPEG 标签互换时纠正解码提示并完整执行既有 Worker 校验。远程图片仍要求 HTTP 类型与文件签名相符。

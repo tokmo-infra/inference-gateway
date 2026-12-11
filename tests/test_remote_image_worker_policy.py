@@ -10,7 +10,7 @@ from shim_media.media_formats import REMOTE_IMAGE_PROFILE
 from shim_media.media_service import Service
 
 
-@pytest.mark.parametrize('capacity,opt_in,enabled', [(16, False, False), (16, True, True), (64, True, False)])
+@pytest.mark.parametrize('capacity,opt_in,enabled', [(16, False, False), (16, True, True), (64, False, False), (64, True, True)])
 def test_worker_remote_image_policy(tmp_path, capacity, opt_in, enabled):
     async def run():
         svc = Service(SimpleNamespace(kind='image', workers=1, queue=1,

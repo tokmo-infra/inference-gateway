@@ -45,6 +45,9 @@ pub struct Binding {
     /// DeepSeek performance profile: turn reasoning off when the caller did not select it.
     #[serde(default)]
     pub default_thinking_off: bool,
+    /// Match documented DeepSeek compatibility no-ops; no hosted runtime is implied.
+    #[serde(default)]
+    pub deepseek_stateless_compat: bool,
     /// DS4.1 only: allow text responses when every declared hosted tool is optional and unavailable.
     #[serde(default)]
     pub responses_optional_hosted_text: bool,
@@ -92,6 +95,10 @@ impl Binding {
     }
     pub fn validate(&self, model: &str) -> Result<(), String> {
         use crate::models::kimi_k3_chat;
+        if self.deepseek_stateless_compat && !(self.target == Target::Dynamo && self.protocol_compat()
+            && crate::models::Family::resolve(model,self.model_family.as_deref()) == crate::models::Family::DeepSeek) {
+            return Err("deepseek_stateless_compat requires a DeepSeek Dynamo protocol binding".into());
+        }
         if self.responses_optional_hosted_text && !(crate::backends::prepare::ds41_dynamo_options(model, self)
             && self.protocol_compat() && self.responses_tools_compat.unwrap_or(true)
             && self.endpoints.iter().any(|e| e == "responses")) {

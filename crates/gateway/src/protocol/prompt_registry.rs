@@ -282,6 +282,8 @@ impl Template {
 }
 
 impl Registry {
+    pub(crate) fn is_empty(&self) -> bool { self.entries.is_empty() }
+
     pub(crate) fn apply<'a>(
         &self,
         body: &mut Value,

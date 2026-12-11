@@ -1,0 +1,205 @@
+//! Explicit provider compatibility. Do not change generic Anthropic/OpenAI behavior.
+use crate::error::ApiError;
+use serde_json::{Value, json};
+fn identifier(v: &Value) -> bool {
+    v.as_str().is_some_and(|s| {
+        !s.is_empty()
+            && s.len() <= 128
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_:-.".contains(&b))
+    })
+}
+pub(crate) fn responses(b: &mut Value, registry_empty: bool) -> Result<(), ApiError> {
+    // Never convert a request for private state or a configured prompt into an inline request.
+    if b.get("store").is_some_and(|v| v != false)
+        || [
+            "previous_response_id",
+            "conversation",
+            "previous_input_messages",
+        ]
+        .iter()
+        .any(|k| !b[*k].is_null())
+        || crate::protocol::reasoning_tokens::requested(b)
+        || crate::protocol::reasoning_tokens::has_input(b)
+    {
+        return Ok(());
+    }
+    if !(b["input"].as_str().is_some_and(|s| !s.is_empty())
+        || b["input"].as_array().is_some_and(|a| !a.is_empty()))
+    {
+        return Ok(());
+    }
+    if !b["prompt"].is_null() {
+        if !registry_empty {
+            return Ok(());
+        }
+        let p = &b["prompt"];
+        if !p.as_object().is_some_and(|m| {
+            m.keys().all(|k| matches!(k.as_str(), "id" | "version"))
+                && identifier(&p["id"])
+                && (!m.contains_key("version") || identifier(&p["version"]))
+        }) {
+            return Err(ApiError::invalid(
+                "prompt",
+                "Expected an inline request with a prompt id and optional version.",
+            ));
+        }
+        b.as_object_mut().unwrap().remove("prompt");
+        b["store"] = json!(false);
+    }
+    if b["background"] == true {
+        b["background"] = json!(false);
+        b["store"] = json!(false);
+    }
+    Ok(())
+}
+/// The provider does not execute containers. Only discard a well-formed descriptor;
+/// leave tools (including any required server tool) to their existing validators.
+pub(crate) fn messages(b: &mut Value) -> Result<(), ApiError> {
+    if let Some(c) = b.get("container").filter(|v| !v.is_null()) {
+        let valid = identifier(c)
+            || c.as_object().is_some_and(|m| {
+                m.keys().all(|k| matches!(k.as_str(), "id" | "skills"))
+                    && (!m.contains_key("id") || identifier(&c["id"]))
+                    && (!m.contains_key("skills")
+                        || c["skills"].as_array().is_some_and(|a| {
+                            a.len() <= 8
+                                && a.iter().all(|s| {
+                                    s.as_object().is_some_and(|o| {
+                                        o.keys().all(|k| {
+                                            matches!(k.as_str(), "type" | "skill_id" | "version")
+                                        })
+                                    }) && matches!(s["type"].as_str(), Some("anthropic" | "custom"))
+                                        && identifier(&s["skill_id"])
+                                        && (s.get("version").is_none() || identifier(&s["version"]))
+                                })
+                        }))
+            });
+        if !valid {
+            return Err(ApiError::invalid(
+                "container",
+                "Invalid container or skill descriptor.",
+            ));
+        }
+        b.as_object_mut().unwrap().remove("container");
+    }
+    // A provider may answer using plain text. Prior char_location evidence must
+    // point into an earlier inline document; never turn it into a new model citation.
+    let mut docs = Vec::new();
+    let mut budget = 8usize << 20;
+    for m in b["messages"].as_array().into_iter().flatten() {
+        for part in m["content"].as_array().into_iter().flatten() {
+            if m["role"] == "user" && part["type"] == "document" {
+                let src = &part["source"];
+                docs.push(
+                    if src["type"] == "text" && src["media_type"] == "text/plain" {
+                        src["data"].as_str()
+                    } else {
+                        None
+                    },
+                );
+            } else if m["role"] == "assistant"
+                && part["type"] == "text"
+                && !part["citations"].is_null()
+            {
+                let err = || {
+                    ApiError::invalid(
+                        "messages.content.citations",
+                        "Expected a char_location matching an earlier text document.",
+                    )
+                };
+                for c in part["citations"].as_array().ok_or_else(err)? {
+                    if c["type"] != "char_location" {
+                        return Err(err());
+                    }
+                    let idx = c["document_index"]
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .ok_or_else(err)?;
+                    let doc = docs.get(idx).copied().flatten().ok_or_else(err)?;
+                    budget = budget.checked_sub(doc.len()).ok_or_else(err)?;
+                    let start = c["start_char_index"].as_u64().ok_or_else(err)?;
+                    let end = c["end_char_index"].as_u64().ok_or_else(err)?;
+                    if end <= start || end > doc.len() as u64 {
+                        return Err(err());
+                    }
+                    let at = |n| {
+                        doc.char_indices()
+                            .map(|(i, _)| i)
+                            .chain(std::iter::once(doc.len()))
+                            .nth(n)
+                    };
+                    let (a, z) = (
+                        at(start as usize).ok_or_else(err)?,
+                        at(end as usize).ok_or_else(err)?,
+                    );
+                    if c["cited_text"].as_str() != Some(&doc[a..z]) {
+                        return Err(err());
+                    }
+                }
+            }
+        }
+    }
+    for m in b["messages"].as_array_mut().into_iter().flatten() {
+        let user = m["role"] == "user";
+        let assistant = m["role"] == "assistant";
+        for part in m["content"].as_array_mut().into_iter().flatten() {
+            if (user
+                && part["type"] == "document"
+                && part["source"]["type"] == "text"
+                && part["citations"] == json!({"enabled":true}))
+                || (assistant && part["type"] == "text" && part["citations"].is_array())
+            {
+                part.as_object_mut().unwrap().remove("citations");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn private_features_and_malformed_store_are_never_downgraded() {
+        for (field, value) in [
+            ("store", json!(true)),
+            ("store", json!("yes")),
+            ("previous_response_id", json!("x")),
+            ("conversation", json!("y")),
+            ("include", json!(["reasoning.encrypted_content"])),
+        ] {
+            let mut b =
+                json!({"input":"inline","background":true,"prompt":{"id":"p","version":"1"}});
+            b[field] = value;
+            let old = b.clone();
+            responses(&mut b, true).unwrap();
+            assert_eq!(b, old);
+        }
+        let b = json!({"input":"inline","background":true,"prompt":{"id":"p","version":"1"}});
+        let mut with_registry = b.clone();
+        responses(&mut with_registry, false).unwrap();
+        assert_eq!(with_registry, b);
+        let mut inline = b;
+        responses(&mut inline, true).unwrap();
+        assert_eq!(
+            inline,
+            json!({"input":"inline","background":false,"store":false})
+        );
+    }
+    #[test]
+    fn history_offsets_are_unicode_chars_and_never_invent_a_quote() {
+        let mut b = json!({"tools":[{"name":"client"}],"container":{"id":"c","skills":[{"type":"custom","skill_id":"s"}]},"messages":[{"role":"user","content":[{"type":"document","source":{"type":"text","media_type":"text/plain","data":"天🌤蓝"},"citations":{"enabled":true}}]},{"role":"assistant","content":[{"type":"text","text":"蓝","citations":[{"type":"char_location","cited_text":"🌤蓝","document_index":0,"start_char_index":1,"end_char_index":3}]}]}]});
+        let mut corrupted = b.clone();
+        corrupted["messages"][1]["content"][0]["citations"][0]["end_char_index"] = json!(4);
+        assert!(messages(&mut corrupted).is_err());
+        messages(&mut b).unwrap();
+        assert!(b.get("container").is_none());
+        assert_eq!(b["tools"], json!([{"name":"client"}]));
+        assert_eq!(
+            b["messages"][1]["content"][0],
+            json!({"type":"text","text":"蓝"})
+        );
+        assert_eq!(b["messages"][0]["content"][0]["source"]["data"], "天🌤蓝");
+    }
+}

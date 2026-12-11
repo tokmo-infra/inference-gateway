@@ -141,6 +141,9 @@ pub async fn request_scoped(
     let mut labels = vec!["backend-contract".into()];
     let dynamo = binding.target == Target::Dynamo;
     if dynamo && binding.protocol_compat() {
+        if binding.deepseek_stateless_compat && matches!(api, Api::Messages | Api::CountTokens) {
+            models::deepseek_stateless::messages(body)?;
+        }
         super::protocol_options::normalize(body, api)?;
     }
     if api == Api::Chat && dynamo && binding.protocol_compat() {

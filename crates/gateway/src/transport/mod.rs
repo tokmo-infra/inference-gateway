@@ -1239,6 +1239,9 @@ async fn process_inner(
             param: None,
         });
     }
+    if binding.deepseek_stateless_compat && api == Api::Responses {
+        crate::models::deepseek_stateless::responses(&mut body, rules.responses_prompt_registry.is_empty())?;
+    }
     let echo_controls = binding.protocol_compat()
         && binding.responses_echo_controls.unwrap_or(binding.target == Target::Dynamo);
     let response_echo = (api == Api::Responses && echo_controls)

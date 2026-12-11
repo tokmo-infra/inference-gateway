@@ -557,7 +557,7 @@ impl Candidate {
         };
         if let Some(c) = self.canary() {
             let binding = rules.backend_bindings.get(&c.model).ok_or("missing canary binding")?;
-            if rules.backend_bindings.len() != 1 || !rules.model_alias.is_empty()
+            if rules.backend_bindings.len() != 1 || !rules.model_alias.is_empty() || !rules.model_forwarding.is_empty()
                 || binding.target != Target::Dynamo || binding.endpoints != ["chat/completions"]
                 || binding.version != c.binding_version || binding.namespace != c.binding_namespace
                 || binding.profile != c.binding_profile || binding.session_affinity_header.is_some()
@@ -598,6 +598,12 @@ impl Candidate {
                     }
                 }
                 extra.insert(model, origins);
+            }
+        }
+        for entry in rules.model_forwarding.values() {
+            let o = origin(&entry.origin)?;
+            if !self.origins.contains(&o) && !extra.get(&entry.upstream_model).is_some_and(|set| set.contains(&o)) {
+                return Err("forwarding origin is not reviewed for this binding".into());
             }
         }
         for (model, route) in &rules.model_routes {
@@ -918,6 +924,11 @@ mod tests {
         inv.allow_hot_backend_origins = true;
         let candidate = Candidate::new(inv, "A2/62", "stage").unwrap();
         assert!(candidate.validate_routes(&read(&value), Some(&local)).is_ok());
+        value["model_forwarding"] = json!({"model-test-1":{"upstream_model":"alpha", "origin":"http://10.17.0.85:18000"}});
+        assert!(candidate.validate_routes(&read(&value), Some(&local)).is_ok());
+        value["model_forwarding"]["model-test-1"]["origin"] = json!("http://10.17.0.85:18001");
+        assert!(candidate.validate_routes(&read(&value), Some(&local)).is_err());
+        value.as_object_mut().unwrap().remove("model_forwarding");
         value["model_routes"]["alpha"] = json!(["http://10.17.0.85:18000", "http://10.17.0.85:18001"]);
         assert!(candidate.validate_routes(&read(&value), Some(&local)).is_err());
         for url in ["http://10.17.0.61:18000", "http://10.17.0.86:18000", "http://host:18000",

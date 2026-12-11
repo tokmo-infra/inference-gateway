@@ -240,10 +240,20 @@ pub struct HotBackendOrigins {
     pub models: std::collections::BTreeMap<String, Vec<String>>,
 }
 
+/// Operator-published name with a separate destination and an existing backend contract.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelForward {
+    pub upstream_model: String,
+    pub origin: String,
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct Rules {
     #[serde(default)]
     pub model_alias: Map<String, Value>,
+    #[serde(default)]
+    pub model_forwarding: std::collections::BTreeMap<String, ModelForward>,
     #[serde(default)]
     pub model_routes: Map<String, Value>,
     #[serde(default)]
@@ -302,10 +312,37 @@ impl Rules {
                 }
             }
         }
+        if self.model_forwarding.len() > 1024 {
+            return Err("too many model forwarding entries".into());
+        }
+        for (name, entry) in &self.model_forwarding {
+            if name.is_empty() || name.len() > 256
+                || !name.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-/".contains(&c))
+                || !seen.insert(name.to_ascii_lowercase())
+                || self.model_routes.keys().chain(self.model_alias.keys()).any(|old| old.eq_ignore_ascii_case(name))
+                || self.model_alias.values().filter_map(Value::as_str).any(|old| old.eq_ignore_ascii_case(name)) {
+                return Err("invalid or conflicting public forwarding name".into());
+            }
+            let binding = self.backend_bindings.get(&entry.upstream_model).ok_or("forwarding requires a registered upstream model")?;
+            if binding.profile == crate::models::kimi_k3_chat::PROFILE {
+                return Err("standalone K3 Chat binding cannot be aliased".into());
+            }
+            let origin = entry.origin.strip_suffix('/').unwrap_or(&entry.origin);
+            let (scheme, host) = origin.split_once("://").ok_or("expected a forwarding origin")?;
+            let address: std::net::SocketAddr = host.parse().map_err(|_| "forwarding requires a literal IP and port without a path")?;
+            if !matches!(scheme, "http" | "https") || address.port() == 0 || host.contains('%')
+                || address.ip().is_multicast() || address.ip().is_unspecified() {
+                return Err("invalid forwarding origin".into());
+            }
+        }
         if self.model_alias.values().any(|v| !v.is_string()) {
             return Err("model alias target must be a string".into());
         }
         Ok(())
+    }
+
+    pub fn forwarding(&self, name: &str) -> Option<(&str, &ModelForward)> {
+        self.model_forwarding.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(k,v)|(k.as_str(),v))
     }
 
     pub fn resolve(&self, input: &str) -> String {

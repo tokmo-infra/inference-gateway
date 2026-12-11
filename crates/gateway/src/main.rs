@@ -63,12 +63,36 @@ fn key(name: &str) -> Result<Vec<u8>, Error> {
     }
     Ok(data)
 }
+fn forwarding_path() -> Option<PathBuf> {
+    std::env::var_os("SHIM_MODEL_FORWARDING_FILE").map(PathBuf::from)
+}
 fn load_rules(path: &Path, candidate: Option<&Candidate>) -> Result<Rules, Error> {
     let data = match candidate {
         Some(candidate) => candidate.read_rules(path)?,
         None => std::fs::read(path)?,
     };
-    let rules: Rules = serde_json::from_slice(&data)?;
+    let mut rules: Rules = serde_json::from_slice(&data)?;
+    if let Some(path) = forwarding_path() {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct ForwardingFile {
+            model_forwarding: std::collections::BTreeMap<String, tokmo_gateway::config::ModelForward>,
+            hot_backend_origins: Option<tokmo_gateway::config::HotBackendOrigins>,
+        }
+        let bytes = match candidate {
+            Some(c) => c.read_rules(&path)?,
+            None => std::fs::read(&path)?,
+        };
+        if bytes.len() > 1024 * 1024 { return Err("model forwarding file exceeds one MiB".into()); }
+        let extra: ForwardingFile = serde_json::from_slice(&bytes)?;
+        for (name, rule) in extra.model_forwarding {
+            if rules.model_forwarding.insert(name, rule).is_some() { return Err("duplicate forwarding entry".into()); }
+        }
+        if let Some(hot) = extra.hot_backend_origins {
+            if rules.hot_backend_origins.is_some() { return Err("define hot origin approvals in only one rules file".into()); }
+            rules.hot_backend_origins = Some(hot);
+        }
+    }
     rules.validate()?;
     // Unported legacy routes must fail at startup, never silently select another model.
     if rules.backend_bindings.is_empty()
@@ -260,7 +284,7 @@ fn ingress_inputs(
     plan: Option<&primary_standby::BindPlan>,
 ) -> Result<IngressInputs, Error> {
     let path = PathBuf::from(env("SHIM_RULES_PATH", "/opt/shim/shim_rules.json"));
-    let (rules, rules_loaded) = process_monitor::read(&path, |p| load_rules(p, candidate))?;
+    let (rules, rules_loaded) = process_monitor::read_pair(&path, forwarding_path().as_deref(), |p| load_rules(p, candidate))?;
     let tenant = std::env::var("SHIM_BINDING_TENANT")?;
     if tenant.trim().is_empty() {
         return Err("empty trusted tenant".into());
@@ -786,6 +810,7 @@ async fn run(
             .watch(
                 process_monitor::ConfigFile::Rules,
                 reload.rules_path.clone(),
+                forwarding_path(),
                 rules_loaded,
                 move |path| load_rules(path, reload_policy.as_deref()),
                 |r| reload.rules.store(Arc::new(r)),
@@ -801,6 +826,7 @@ async fn run(
                 .watch(
                     process_monitor::ConfigFile::Callers,
                     path,
+                    None,
                     loaded,
                     move |p| {
                         let old = reload.callers.as_ref().unwrap().load_full();

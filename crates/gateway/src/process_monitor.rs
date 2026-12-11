@@ -21,16 +21,22 @@ impl From<fs::Metadata> for FileStamp {
 }
 #[derive(Clone, Copy)]
 pub struct Loaded {
-    pub stamp: FileStamp,
+    pub stamp: (FileStamp, Option<FileStamp>),
     at: SystemTime,
 }
 pub fn read<T>(
     path: &Path,
     load: impl FnOnce(&Path) -> Result<T, Error>,
 ) -> Result<(T, Loaded), Error> {
-    let stamp = FileStamp::from(fs::metadata(path)?);
+    read_pair(path, None, load)
+}
+fn stamps(path: &Path, companion: Option<&Path>) -> io::Result<(FileStamp, Option<FileStamp>)> {
+    Ok((fs::metadata(path)?.into(), companion.map(fs::metadata).transpose()?.map(FileStamp::from)))
+}
+pub fn read_pair<T>(path: &Path, companion: Option<&Path>, load: impl FnOnce(&Path) -> Result<T, Error>) -> Result<(T, Loaded), Error> {
+    let stamp = stamps(path, companion)?;
     let value = load(path)?;
-    if FileStamp::from(fs::metadata(path)?) != stamp {
+    if stamps(path, companion)? != stamp {
         return Err("configuration changed while loading".into());
     }
     Ok((
@@ -128,6 +134,7 @@ impl Process {
         &self,
         which: ConfigFile,
         path: PathBuf,
+        companion: Option<PathBuf>,
         initial: Loaded,
         load: impl Fn(&Path) -> Result<T, Error> + Clone + Send + 'static,
         install: impl Fn(T),
@@ -136,14 +143,15 @@ impl Process {
         let mut retry = None;
         loop {
             tokio::time::sleep(Duration::from_secs(2)).await;
-            let stamp = tokio::fs::metadata(&path).await.ok().map(FileStamp::from);
+            let stamp = stamps(&path, companion.as_deref()).ok();
             if previous == stamp && retry.is_none_or(|t| tokio::time::Instant::now() < t) {
                 continue;
             }
             previous = stamp;
             let p = path.clone();
             let f = load.clone();
-            let result = tokio::task::spawn_blocking(move || read(&p, f)).await;
+            let extra = companion.clone();
+            let result = tokio::task::spawn_blocking(move || read_pair(&p, extra.as_deref(), f)).await;
             let mut files = self.files.lock().unwrap();
             let stats = match which {
                 ConfigFile::Callers => &mut files.callers,

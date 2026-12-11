@@ -801,12 +801,16 @@ async fn models(
             names.extend(rules.model_alias.keys().cloned());
         }
     }
+    names.extend(rules.model_forwarding.keys().cloned());
     names.sort();
     names.dedup();
     names.retain(|m| {
         caller
             .as_ref()
-            .is_none_or(|c| c.model_allowed(&rules.resolve(m)))
+            .is_none_or(|c| match rules.forwarding(m) {
+                Some((public, _)) => c.model_allowed(public),
+                None => c.model_allowed(&rules.resolve(m)),
+            })
     });
     let mut response = Json(
         json!({"object":"list","data":names.into_iter().map(|id|json!({"id":id,"object":"model","created":0,"owned_by":"tokmo"})).collect::<Vec<_>>()}),
@@ -1183,13 +1187,12 @@ async fn process_inner(
         .as_ref()
         .is_some_and(ingress::VerifiedCaller::ephemeral);
 
-    let model = rules.resolve(
-        body["model"]
-            .as_str()
-            .ok_or_else(|| ApiError::invalid("model", "Expected a model name."))?,
-    );
+    let requested = body["model"].as_str().ok_or_else(|| ApiError::invalid("model", "Expected a model name."))?;
+    let forward = rules.forwarding(requested);
+    let model = forward.map_or_else(|| rules.resolve(requested), |(_, entry)| entry.upstream_model.clone());
+    let grant = forward.map_or(model.as_str(), |(public, _)| public);
     obs.model = model.clone();
-    if caller.as_ref().is_some_and(|c| !c.model_allowed(&model)) {
+    if caller.as_ref().is_some_and(|c| !c.model_allowed(grant)) {
         return Err(ApiError {
             status: 404,
             code: "model_not_found".into(),
@@ -1682,9 +1685,10 @@ async fn process_inner(
                 (!legacy_cache).then_some(tenant),
             );
         }
-        let up = rules
-            .route(&model, bound.session.as_deref().unwrap_or(""), "")
-            .to_owned();
+        let up = forward.map_or_else(
+            || rules.route(&model, bound.session.as_deref().unwrap_or(""), ""),
+            |(_, entry)| entry.origin.as_str(),
+        ).to_owned();
         Ok((body, labels, restore, turn, up, legacy_functions, has_media))
     })
     .await?;

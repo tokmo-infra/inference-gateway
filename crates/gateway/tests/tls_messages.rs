@@ -151,6 +151,7 @@ async fn start_fixture(
             "plain_source_compat":true, "paths":[CHAT], "models":[DS]});
         acl["callers"]["responses"] =
             caller("responses", json!({"paths":[RESPONSES],"models":[DS]}));
+        acl["callers"]["forward-only"] = caller("forward-only", json!({"paths":[CHAT,"/v1/models"],"models":["model-test-1"]}));
         acl["callers"]["chat-no-model"] =
             caller("chat-no-model", json!({"paths":[CHAT],"models":[]}));
         // The direct LAN grant must not overlap another Plain caller.
@@ -174,6 +175,7 @@ async fn start_fixture(
     let mut gateway = Gateway(
         Command::new(env!("CARGO_BIN_EXE_tokmo-gateway"))
             .env_clear()
+            .envs(root.join("forwarding.json").is_file().then(|| ("SHIM_MODEL_FORWARDING_FILE",root.join("forwarding.json"))))
             .stdout(log.try_clone().unwrap())
             .stderr(log)
             .current_dir(root)
@@ -994,4 +996,46 @@ async fn process_inflight_limit_and_sse_lifetime_across_listeners() {
             limit as u64
         );
     }
+}
+
+#[tokio::test]
+async fn public_forwarding_hot_swaps_only_its_origin_and_keeps_its_model_grant() {
+    async fn origin() -> (String, Calls, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        let calls = Calls::default();
+        let mock = Router::new().fallback(axum::routing::post(ds41_upstream)).with_state(calls.clone());
+        (addr, calls, tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() }))
+    }
+    let (a, a_calls, a_task) = origin().await;
+    let (b, b_calls, b_task) = origin().await;
+    let dir = tempfile::tempdir().unwrap();
+    let client = tls_client(dir.path());
+    let publish = |url: &str, target: &str| {
+        let value = json!({"model_forwarding":{"model-test-1":{"upstream_model":target,"origin":url}}});
+        let file=dir.path().join("forwarding.next");fs::write(&file,value.to_string()).unwrap();fs::rename(file,dir.path().join("forwarding.json")).unwrap();
+    };
+    publish(&a, DS);
+    let (mut gateway, _, tls, _) = start_fixture(dir.path(), &a, &client, None, true, false).await;
+    let req = |model:&str| json!({"model":model,"messages":[{"role":"user","content":"ok"}]});
+    assert_eq!(send(&client,&tls,CHAT,"forward-only",&req(DS)).await.status(),404);
+    assert_eq!(send(&client,&tls,CHAT,"chat-no-model",&req("model-test-1")).await.status(),404);
+    assert!(a_calls.lock().unwrap().is_empty());
+    assert_eq!(send(&client,&tls,CHAT,"forward-only",&req("MODEL-TEST-1")).await.status(),200);
+    assert_eq!(a_calls.lock().unwrap().last().unwrap().2["model"],DS);
+    publish(&b,DS);
+    for _ in 0..45 {
+        assert_eq!(send(&client,&tls,CHAT,"forward-only",&req("model-test-1")).await.status(),200);
+        if !b_calls.lock().unwrap().is_empty() {break} tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(b_calls.lock().unwrap().last().unwrap().2["model"],DS);
+    let count = b_calls.lock().unwrap().len();
+    assert_eq!(send(&client,&tls,CHAT,"chat",&req(DS)).await.status(),200);
+    assert_eq!(b_calls.lock().unwrap().len(),count);
+    publish(&a,"unknown");
+    tokio::time::sleep(Duration::from_millis(2400)).await;
+    assert_eq!(send(&client,&tls,CHAT,"forward-only",&req("model-test-1")).await.status(),200);
+    assert_eq!(b_calls.lock().unwrap().len(),count+1);
+    assert!(gateway.0.try_wait().unwrap().is_none());
+    a_task.abort(); b_task.abort();
 }

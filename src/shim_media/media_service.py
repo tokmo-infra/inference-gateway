@@ -420,7 +420,7 @@ class Service:
             cmd = (sys.executable, '-m', 'shim_media.codec', self.args.kind,
                    job.mime, str(path/'src'), str(path/'out'), str(path/'scratch'), '--profile', job.profile)
             if job.profile in REMOTE_STILLS:
-                cmd.extend(['--reserved-pixels', str((job.decode_bytes - 64*MIB) // 16)])
+                cmd += ('--reserved-pixels', str((job.decode_bytes - 64*MIB) // 16))
             proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE,
                                                         stderr=asyncio.subprocess.DEVNULL,
                                                         start_new_session=True)

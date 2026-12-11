@@ -39,3 +39,34 @@ def test_worker_remote_image_policy(tmp_path, capacity, opt_in, enabled):
         await svc.stop(None)
 
     asyncio.run(run())
+
+
+def test_remote_image_job_returns_sanitized_pixels(tmp_path):
+    from io import BytesIO
+    from PIL import Image
+    from shim_media.media_formats import REMOTE_DS
+
+    async def run():
+        svc = Service(SimpleNamespace(kind='image', workers=1, queue=1,
+                                      image_capacity=64, remote_images=True), tmp_path)
+        app = web.Application()
+        app.add_routes([web.post('/jobs', svc.submit), web.get('/jobs/{key}', svc.result)])
+        app.on_startup.append(svc.start)
+        app.on_cleanup.append(svc.stop)
+        headers = {'Content-Type': 'image/png', 'X-Media-Profile': REMOTE_DS, 'X-Media-Scope': 'a' * 64}
+        pixels = BytesIO()
+        Image.new('RGB', (24, 32), 'red').save(pixels, 'PNG')
+        marker = b'trailing-marker'
+        async with TestClient(TestServer(app)) as client:
+            async with client.post('/jobs', headers=headers, data=pixels.getvalue() + marker) as r:
+                assert r.status == 202
+                key = (await r.json())['id']
+            async with client.get(f'/jobs/{key}?wait=1', headers=headers) as r:
+                assert r.status == 200 and r.headers['X-Media-Changed'] == '1'
+                body = await r.read()
+                assert marker not in body
+                with Image.open(BytesIO(body)) as result:
+                    assert result.size == (24, 32) and result.convert('RGB').getpixel((2, 2))[0] > 240
+        assert svc.max_decode_bytes == 64 * 1024**2 + 24 * 32 * 16
+
+    asyncio.run(run())

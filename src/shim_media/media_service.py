@@ -32,7 +32,7 @@ from .media_formats import (ANIM_TYPES, IMAGE_PROFILES, IMAGE_TYPES, VIDEO_INPUT
                            KIMI_INPUT, KIMI_VIDEO_INPUT, KIMI_PROCESS_SECONDS, DEEPSEEK_INPUT, DEEPSEEK_PIXELS,
                            DEEPSEEK_PROCESS_SECONDS, DEEPSEEK_QUEUE_SECONDS, DEEPSEEK_DECODE_MEMORY,
                            REMOTE_IMAGE_PROFILE, DEEPSEEK_IMAGE_PROFILES, HTTP_IMAGE_TYPES,
-                           HTTP_IMAGE_INPUT, HTTP_IMAGE_PIXELS)
+                           HTTP_IMAGE_INPUT, REMOTE_STILLS, REMOTE_PIXELS, REMOTE_ANIM)
 from .video_preprocess import PROFILE as GLM_FRAMES, MAX_INPUT_BYTES as GLM_FRAME_INPUT
 from .image_cache import MediaCache, DEFAULT_MAX_BYTES, DEFAULT_TTL, READ_CHUNK, receipt_key
 
@@ -113,6 +113,7 @@ class Service:
         _, _, self.wait, self.timeout, self.max_input, self.reservation, self.max_spool = DEFAULT[cfg.kind]
         image_capacity = getattr(cfg, 'image_capacity', 16)
         scale = image_capacity // 16 if cfg.kind == 'image' else 1
+        self.remote_animation = cfg.kind == 'video' and getattr(cfg, 'remote_images', False)
         self.remote_images = cfg.kind == 'image' and getattr(cfg, 'remote_images', False)
         self.decode_budget = 16 * 1024 * MIB if scale == 4 else DEEPSEEK_DECODE_MEMORY
         self.max_spool *= scale
@@ -418,6 +419,8 @@ class Service:
         try:
             cmd = (sys.executable, '-m', 'shim_media.codec', self.args.kind,
                    job.mime, str(path/'src'), str(path/'out'), str(path/'scratch'), '--profile', job.profile)
+            if job.profile in REMOTE_STILLS:
+                cmd.extend(['--reserved-pixels', str((job.decode_bytes - 64*MIB) // 16)])
             proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE,
                                                         stderr=asyncio.subprocess.DEVNULL,
                                                         start_new_session=True)
@@ -489,8 +492,8 @@ class Service:
         mime = request.headers.get('Content-Type', '').lower()
         scope = request.headers.get('X-Media-Scope', '')
         profile = request.headers.get('X-Media-Profile', 'default')
-        remote_image = profile == REMOTE_IMAGE_PROFILE
-        if remote_image and not self.remote_images:
+        remote_image = profile in REMOTE_STILLS
+        if (remote_image and not self.remote_images) or (profile == REMOTE_ANIM and not self.remote_animation):
             return error('media_url_requires_isolated_worker', 503)
         reference = (self.args.kind == 'video' and profile == GLM_FRAMES
                      and getattr(self.args, 'reference_video', False))
@@ -498,7 +501,7 @@ class Service:
             return error('invalid_media_profile',400)
         if reference and mime != 'video/mp4':
             return error('unsupported_media_type', 400)
-        if mime not in MIMES[self.args.kind] or remote_image and mime not in HTTP_IMAGE_TYPES:
+        if mime not in MIMES[self.args.kind] or remote_image and mime not in HTTP_IMAGE_TYPES or profile == REMOTE_ANIM and mime not in ANIM_TYPES:
             return error('unsupported_media_type', 400)
         # Stable opaque scope, never a raw URL, message or authentication token.
         if not re.fullmatch(r'[a-f0-9]{64}', scope):
@@ -509,7 +512,7 @@ class Service:
         kimi_image = kimi and self.args.kind == 'image'
         deepseek = profile in DEEPSEEK_IMAGE_PROFILES
         input_limit = (KIMI_INPUT if kimi_image else KIMI_VIDEO_INPUT if kimi else
-                       HTTP_IMAGE_INPUT if remote_image else
+                       HTTP_IMAGE_INPUT if remote_image or profile == REMOTE_ANIM else
                        DEEPSEEK_INPUT if deepseek else
                        GLM_FRAME_INPUT if reference else self.max_input)
         # Keep the existing codec workspace reservation independent of upload size.
@@ -605,7 +608,21 @@ class Service:
             decode_bytes = 0
             if remote_image:
                 # The timed child is the first process to parse remote image bytes.
-                decode_bytes = HTTP_IMAGE_PIXELS * 16 + 64 * MIB
+                ceiling = REMOTE_PIXELS[profile]
+                # Fixed-size fields only; the sandboxed codec checks this reservation
+                # against its own dimensions before decoding any pixel buffer.
+                with (path/'src').open('rb') as stream:
+                    header = stream.read(24)
+                if mime == 'image/png' and len(header) == 24 and header[12:16] == b'IHDR':
+                    ceiling = min(ceiling, int.from_bytes(header[16:20], 'big') * int.from_bytes(header[20:24], 'big'))
+                elif mime == 'image/gif' and len(header) >= 10:
+                    ceiling = min(ceiling, int.from_bytes(header[6:8], 'little') * int.from_bytes(header[8:10], 'little'))
+                ceiling = min(ceiling, (self.decode_budget - 64*MIB) // 16)
+                decode_bytes = ceiling * 16 + 64 * MIB
+                if decode_bytes > self.decode_budget:
+                    return self.busy('decode_budget', busy_status)
+            elif profile == REMOTE_ANIM:
+                decode_bytes = self.decode_budget
             elif deepseek:
                 try:
                     decode_bytes = await asyncio.to_thread(deepseek_decode_bytes, path/'src', mime)
@@ -690,7 +707,7 @@ class Service:
         scope = request.headers.get('X-Media-Scope', '')
         profile = request.headers.get('X-Media-Profile')
         mime = request.headers.get('X-Media-Type')
-        if profile == REMOTE_IMAGE_PROFILE and not self.remote_images:
+        if (profile in REMOTE_STILLS and not self.remote_images) or (profile == REMOTE_ANIM and not self.remote_animation):
             return error('media_url_requires_isolated_worker', 503)
         if not re.fullmatch(r'[a-f0-9]{64}', scope):
             return error('media_job_not_found', 404)

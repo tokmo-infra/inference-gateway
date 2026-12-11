@@ -3,10 +3,13 @@ import hashlib
 
 POLICY = 'shim-media-v5'
 REMOTE_IMAGE_PROFILE = 'remote-image-v1'
-DEEPSEEK_IMAGE_PROFILES = frozenset({'deepseek', REMOTE_IMAGE_PROFILE})
+REMOTE_DS, REMOTE_KIMI, REMOTE_GLM = 'remote-ds-v2', 'remote-kimi-v2', 'remote-glm-v2'
+REMOTE_ANIM = 'remote-kimi-animation-v2'
+REMOTE_STILLS = frozenset({REMOTE_IMAGE_PROFILE, REMOTE_DS, REMOTE_KIMI, REMOTE_GLM})
+DEEPSEEK_IMAGE_PROFILES = REMOTE_STILLS | {'deepseek'}
 HTTP_IMAGE_INPUT = 16 * 2**20
 HTTP_IMAGE_PIXELS = 24_000_000
-HTTP_IMAGE_TYPES = frozenset({'image/png', 'image/jpeg', 'image/webp', 'image/gif'})
+
 
 # Source admission is a preprocessing resource budget, not a model image limit.
 # DeepSeek's model-facing image is checked only after per-image normalization.
@@ -40,8 +43,8 @@ def upload_digest(kind, profile, scope, mime):
     return h
 
 # The worker decides if native bytes are already within the selected profile.
-IMAGE_PROFILES = frozenset({'default', 'kimi', 'kimi-live-v1', 'deepseek', REMOTE_IMAGE_PROFILE, 'glm-image-v1'})
-VIDEO_PROFILES = frozenset({'default', 'kimi-live-v1', 'glm-video-v1'})
+IMAGE_PROFILES = REMOTE_STILLS | frozenset({'default', 'kimi', 'kimi-live-v1', 'deepseek', REMOTE_IMAGE_PROFILE, 'glm-image-v1'})
+VIDEO_PROFILES = frozenset({REMOTE_ANIM, 'default', 'kimi-live-v1', 'glm-video-v1'})
 GLM_VIDEO = frozenset({'video/mp4','video/mov','video/x-matroska','video/webm'})
 VIDEO_INPUT = 150 * 2**20
 IMAGE_LIMIT = 4 * 2**20
@@ -53,6 +56,7 @@ IMAGE_TYPES = {
     'image/gif': 'GIF', 'image/bmp': 'BMP',
     'image/heic': 'HEIF', 'image/heif': 'HEIF',
 }
+HTTP_IMAGE_TYPES = frozenset(IMAGE_TYPES)
 VIDEO_TYPES = {
     'video/mp4': 'mov', 'video/mpeg': 'mpeg', 'video/mpg': 'mpeg',
     'video/mov': 'mov', 'video/avi': 'avi', 'video/x-flv': 'flv',
@@ -75,3 +79,5 @@ KIMI_VIDEO_INPUT = 100 * 2**20  # Source file bytes before Base64 encoding.
 KIMI_PIXELS = 178_956_970
 KIMI_PROCESS_SECONDS = 210.0
 KIMI_FFMPEG_SECONDS = 90.0
+
+REMOTE_PIXELS = {REMOTE_IMAGE_PROFILE: HTTP_IMAGE_PIXELS, REMOTE_DS: DEEPSEEK_PIXELS, REMOTE_KIMI: KIMI_PIXELS, REMOTE_GLM: 178_956_970}

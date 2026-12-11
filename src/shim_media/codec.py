@@ -14,7 +14,7 @@ import pillow_heif
 from .media_formats import (ANIM_TYPES, IMAGE_LIMIT, IMAGE_PROFILES, IMAGE_TYPES, NATIVE_IMAGES,
                            VIDEO_PROFILES, VIDEO_TYPES, KIMI_PROFILE, KIMI_PIXELS, KIMI_INPUT,
                            DEEPSEEK_PIXELS, DEEPSEEK_MAX_EDGE, REMOTE_IMAGE_PROFILE,
-                           DEEPSEEK_IMAGE_PROFILES, HTTP_IMAGE_TYPES, HTTP_IMAGE_PIXELS)
+                           DEEPSEEK_IMAGE_PROFILES, HTTP_IMAGE_TYPES, REMOTE_STILLS, REMOTE_PIXELS, REMOTE_ANIM)
 from .video_preprocess import PROFILE as GLM_FRAMES, MIME as GLM_FRAMES_MIME, VideoError, preprocess_video
 
 MIB = 1024 * 1024
@@ -101,12 +101,14 @@ def ds_pad(pic, target, alpha):
     return ImageOps.pad(pic, target, Image.Resampling.LANCZOS, color=color)
 
 
-def still(mime, src, dst, profile='default'):
-    remote = profile == REMOTE_IMAGE_PROFILE
+def still(mime, src, dst, profile='default', reserved_pixels=None):
+    remote = profile in REMOTE_STILLS
     if mime not in IMAGE_TYPES or remote and mime not in HTTP_IMAGE_TYPES:
         raise MediaError('unsupported_media_type')
     source_pixels = (KIMI_PIXELS if profile == KIMI_PROFILE else
-                     HTTP_IMAGE_PIXELS if remote else DEEPSEEK_PIXELS if profile in DEEPSEEK_IMAGE_PROFILES else IMAGE_PIXELS)
+                     REMOTE_PIXELS[profile] if remote else DEEPSEEK_PIXELS if profile in DEEPSEEK_IMAGE_PROFILES else IMAGE_PIXELS)
+    if remote and reserved_pixels is not None:
+        source_pixels = min(source_pixels, reserved_pixels)
     with image_open(src, {IMAGE_TYPES[mime]}, source_pixels) as im:
         if getattr(im, 'is_animated', False) or getattr(im, 'n_frames', 1) > 1:
             raise MediaError('media_is_animated' if mime in ANIM_TYPES else 'unsupported_animation')
@@ -168,10 +170,12 @@ def animation(mime, src, scratch, profile='default'):
     scratch.mkdir(mode=0o700)
     total_ms, total_bytes = 0, 0
     lines = ['ffconcat version 1.0']
-    with image_open(src, {ANIM_TYPES[mime]}, KIMI_PIXELS if profile == KIMI_PROFILE else IMAGE_PIXELS) as im:
+    with image_open(src, {ANIM_TYPES[mime]}, KIMI_PIXELS if profile in (KIMI_PROFILE, REMOTE_ANIM) else IMAGE_PIXELS) as im:
         count = getattr(im, 'n_frames', 1)
         if count <= 1 or profile != KIMI_PROFILE and count > ANIM_MAX_FRAMES:
             raise MediaError('unsupported_animation' if count <= 1 else 'media_too_large')
+        if profile == REMOTE_ANIM and count * im.width * im.height > 240_000_000:
+            raise MediaError('media_too_large')
         for index in range(count):
             im.seek(index)
             frame = im.convert('RGBA')
@@ -317,7 +321,7 @@ def moving(mime, src, dst, scratch, ffmpeg, profile='default'):
                     if not output or not output[3] or round(output[3]*output[2])>96:
                         continue
                     if original_seconds and abs(output[3]-original_seconds)>max(.11,1/output[2]):continue
-                if profile == KIMI_PROFILE:
+                if profile in (KIMI_PROFILE, REMOTE_ANIM):
                     from .kimi_video import normalize_video, MediaPolicyError, VIDEO_TOKENS
                     try:
                         normalized, _, _ = normalize_video(dst.read_bytes(), VIDEO_TOKENS, spool=dst.parent)
@@ -336,10 +340,11 @@ def main():
     parser.add_argument('dst', type=Path)
     parser.add_argument('scratch', type=Path)
     parser.add_argument('--profile',choices=sorted(IMAGE_PROFILES | VIDEO_PROFILES | {GLM_FRAMES}),default='default')
+    parser.add_argument('--reserved-pixels', type=int)
     a = parser.parse_args()
     pillow_heif.register_heif_opener(thumbnails=False, decode_threads=1)
-    Image.MAX_IMAGE_PIXELS = (KIMI_PIXELS if a.profile == KIMI_PROFILE else
-                              HTTP_IMAGE_PIXELS if a.profile == REMOTE_IMAGE_PROFILE else
+    Image.MAX_IMAGE_PIXELS = (KIMI_PIXELS if a.profile in (KIMI_PROFILE, REMOTE_ANIM) else
+                              REMOTE_PIXELS[a.profile] if a.profile in REMOTE_STILLS else
                               DEEPSEEK_PIXELS if a.profile in DEEPSEEK_IMAGE_PROFILES else IMAGE_PIXELS)
     warnings.simplefilter('error', Image.DecompressionBombWarning)
     try:
@@ -357,7 +362,7 @@ def main():
             a.dst.write_bytes(artifact)
             mime, changed = GLM_FRAMES_MIME, True
         elif a.kind == 'image':
-            mime,changed = still(a.mime, a.src, a.dst, a.profile)
+            mime,changed = still(a.mime, a.src, a.dst, a.profile, a.reserved_pixels)
         else:
             mime,changed = moving(a.mime, a.src, a.dst, a.scratch, os.environ.get('SHIM_MEDIA_FFMPEG'), a.profile)
         print(json.dumps({'mime': mime,'changed':changed}))

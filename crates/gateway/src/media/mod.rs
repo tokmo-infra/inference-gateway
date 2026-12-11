@@ -20,7 +20,11 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 type Result<T> = std::result::Result<T, ApiError>;
 const KIMI_SECONDS: u64 = 210;
-const REMOTE_IMAGE_PROFILE: &str = "remote-image-v1";
+const REMOTE_IMAGE_PROFILE: &str = "remote-ds-v2";
+const REMOTE_KIMI: &str = "remote-kimi-v2";
+const REMOTE_GLM: &str = "remote-glm-v2";
+const REMOTE_ANIM: &str = "remote-kimi-animation-v2";
+fn remote_still(profile: &str) -> bool { matches!(profile, REMOTE_IMAGE_PROFILE | REMOTE_KIMI | REMOTE_GLM) }
 const DEEPSEEK_INPUT: usize = 128 * 1024 * 1024;
 const DEEPSEEK_IMAGE_RESULT: usize = 4 * 1024 * 1024;
 // Account for base64 plus the MIME prefix and the rewritten JSON fields.
@@ -381,7 +385,7 @@ pub fn inline_key(
     let mut digest = Sha256::new();
     let policy = match profile {
         "deepseek" => "shim-media-ds-v6",
-        REMOTE_IMAGE_PROFILE => "shim-media-http-image-v1",
+
         "kimi-live-v1" if kind == "video" => "shim-media-kimi-video-v6",
         _ => "shim-media-v5",
     };
@@ -524,7 +528,7 @@ impl Adapter {
         if status == 204 || status == 200 {
             let invalid = || error("media_worker_invalid_result", 502, path);
             let deepseek_image =
-                kind == "image" && matches!(profile, "deepseek" | REMOTE_IMAGE_PROFILE);
+                kind == "image" && (profile == "deepseek" || remote_still(profile));
             let mime = res
                 .headers()
                 .get(if status == 204 {
@@ -536,12 +540,12 @@ impl Adapter {
                 .unwrap_or("")
                 .to_owned();
             if !native(&mime, kind, profile)
-                || profile == REMOTE_IMAGE_PROFILE
+                || remote_still(profile)
                     && !matches!(mime.as_str(), "image/png" | "image/jpeg")
             {
                 return Err(invalid());
             }
-            if profile == REMOTE_IMAGE_PROFILE {
+            if remote_still(profile) || profile == REMOTE_ANIM {
                 let mut changed = res.headers().get_all("x-media-changed").iter();
                 if status != 200
                     || changed.next().is_none_or(|v| v != "1")
@@ -637,12 +641,12 @@ impl Adapter {
             return Err(error("media_conversion_not_enabled", 400, path));
         }
         let kimi = profile == "kimi-live-v1";
-        let deepseek = matches!(profile, "deepseek" | REMOTE_IMAGE_PROFILE);
+        let deepseek = profile == "deepseek" || remote_still(profile);
         let limit = if kimi && kind == "video" {
             crate::models::kimi::MAX_VIDEO_BYTES
         } else if kimi {
             256 * 1024 * 1024
-        } else if profile == REMOTE_IMAGE_PROFILE {
+        } else if remote_still(profile) || profile == REMOTE_ANIM {
             https::MAX_BYTES
         } else if deepseek {
             DEEPSEEK_INPUT
@@ -683,7 +687,7 @@ impl Adapter {
             );
         }
         let base = format!("http://media/{kind}/v1/");
-        let query = if profile == REMOTE_IMAGE_PROFILE {
+        let query = if remote_still(profile) || profile == REMOTE_ANIM {
             "?wait=1"
         } else {
             "?skip_unchanged=1&wait=1"
@@ -1122,7 +1126,7 @@ impl Adapter {
                 .as_ref()
                 .map_or(slot.location.as_str(), |(_, path)| path.as_str());
             let profile = if download.is_some() {
-                REMOTE_IMAGE_PROFILE
+                if kimi { REMOTE_KIMI } else if glm { REMOTE_GLM } else { REMOTE_IMAGE_PROFILE }
             } else if kimi {
                 "kimi-live-v1"
             } else if glm {
@@ -1187,7 +1191,6 @@ impl Adapter {
             let animated = result
                 .as_ref()
                 .is_err_and(|e| e.code == "media_is_animated")
-                && download.is_none()
                 && kimi
                 && video_supported
                 && self.video;
@@ -1196,6 +1199,11 @@ impl Adapter {
                 if videos > 1 {
                     return Err(error("too_many_videos", 400, &slot.location));
                 }
+                // Only reserve a video-sized response once the codec actually detects animation.
+                let animation_scratch = if download.is_some() {
+                    reservation.grow(2 * OTHER_RESULT_WIRE + OTHER_RESULT_SCRATCH)?;
+                    Some(Arc::new(reservation.split_off(OTHER_RESULT_SCRATCH)))
+                } else { None };
                 self.convert(
                     "video",
                     &mime,
@@ -1203,9 +1211,9 @@ impl Adapter {
                     offset,
                     scope,
                     &slot.location,
-                    "kimi-live-v1",
+                    if download.is_some() { REMOTE_ANIM } else { "kimi-live-v1" },
                     false,
-                    scratch.as_ref(),
+                    animation_scratch.as_ref().or(scratch.as_ref()),
                 )
                 .await?
             } else {

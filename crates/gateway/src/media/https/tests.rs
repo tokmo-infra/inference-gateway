@@ -459,7 +459,7 @@ async fn deepseek_worker_result_limit_covers_declared_streamed_and_unchanged_byt
 async fn worker_submit(req: Request) -> Response {
     assert!(matches!(
         req.headers()["x-media-profile"].to_str().unwrap(),
-        "deepseek" | crate::media::REMOTE_IMAGE_PROFILE
+        "deepseek" | crate::media::REMOTE_IMAGE_PROFILE | crate::media::REMOTE_GLM | crate::media::REMOTE_KIMI
     ));
     assert_eq!(req.headers()["x-media-scope"].len(), 64);
     assert_eq!(req.headers()[header::CONTENT_TYPE], "image/png");
@@ -851,7 +851,7 @@ async fn remote_images_follow_the_inline_worker_capability() {
             post(|req: Request| async {
                 assert_eq!(
                     req.headers()["x-media-profile"],
-                    crate::media::REMOTE_IMAGE_PROFILE
+                    crate::media::REMOTE_GLM
                 );
                 worker_submit(req).await
             }),

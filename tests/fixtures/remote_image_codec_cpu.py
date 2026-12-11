@@ -7,23 +7,26 @@ import sys
 from tempfile import TemporaryDirectory
 
 from PIL import Image, PngImagePlugin
+import pillow_heif
+from imageio_ffmpeg import get_ffmpeg_exe
 
 
 def main():
+    pillow_heif.register_heif_opener()
     marker = b'private-test-metadata-marker'
     with TemporaryDirectory() as tmp:
         folder = Path(tmp)
         src, dst = folder / 'upload', folder / 'result'
 
-        def convert(data, mime):
+        def convert(data, mime, profile='remote-ds-v2', kind='image'):
             src.write_bytes(data)
             dst.unlink(missing_ok=True)
             result = subprocess.run([sys.executable, '-B', '-m', 'shim_media.codec',
-                'image', mime, str(src), str(dst), str(folder), '--profile', 'remote-image-v1'],
-                capture_output=True, check=True, text=True, timeout=15)
+                kind, mime, str(src), str(dst), str(folder/'scratch'), '--profile', profile],
+                capture_output=True, check=True, text=True, timeout=90)
             return json.loads(result.stdout)
 
-        for fmt in ('PNG', 'JPEG', 'GIF', 'WEBP'):
+        for fmt in ('PNG', 'JPEG', 'GIF', 'WEBP', 'BMP', 'HEIF'):
             img = Image.new('RGBA' if fmt == 'PNG' else 'RGB', (100, 100), 'red')
             if fmt == 'PNG':
                 img.putpixel((0, 0), (0, 0, 0, 0))
@@ -54,7 +57,19 @@ def main():
                            (b'GIF89a', 'image/gif'), (b'not an image', 'image/jpeg')):
             result = convert(data, mime)
             assert 'error' in result and not dst.exists(), result
-    print('4 static formats sanitized; animation, MIME mismatch, truncation and non-image rejected')
+        big = BytesIO(); Image.new('RGB', (6001, 4000), 'green').save(big, 'PNG')
+        for profile in ('remote-ds-v2', 'remote-kimi-v2', 'remote-glm-v2'):
+            assert convert(big.getvalue(), 'image/png', profile).get('changed') is True
+        for fmt in ('GIF','WEBP'):
+            import shutil
+            shutil.rmtree(folder/'scratch', ignore_errors=True)
+            buf=BytesIO(); frames[0].save(buf, fmt, save_all=True, append_images=frames[1:], duration=[1000,1000], loop=0)
+            r=convert(buf.getvalue(), 'image/'+fmt.lower(), 'remote-kimi-animation-v2','video')
+            assert r=={'mime':'video/mp4','changed':True}, r
+            for sec,index in [('0.2',0),('1.6',2)]:
+                raw=subprocess.check_output([get_ffmpeg_exe(),'-loglevel','error','-ss',sec,'-i',str(dst),'-frames:v','1','-vf','scale=1:1','-pix_fmt','rgb24','-f','rawvideo','pipe:1'])
+                assert len(raw)==3 and raw[index]>180 and raw[2-index]<70, (fmt,sec,raw)
+    print('static formats, metadata stripping, model pixel budgets and first/last animation frames passed')
 
 
 if __name__ == '__main__':

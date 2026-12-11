@@ -276,10 +276,7 @@ impl Fetcher {
             let mime = one_header(response.headers(), header::CONTENT_TYPE)
                 .map(|s| alias(s.split(';').next().unwrap().trim()))
                 .filter(|mime| {
-                    matches!(
-                        mime.as_str(),
-                        "image/png" | "image/jpeg" | "image/webp" | "image/gif"
-                    )
+                    super::image_type(mime)
                 })
                 .ok_or_else(|| error("unsupported_media_type", 415, path))?;
             let too_large = || error("media_too_large", 413, path);
@@ -340,6 +337,13 @@ fn fetch_timeout(path: &str, phase: &str) -> ApiError {
 
 fn image_signature(mime: &str, bytes: &[u8]) -> bool {
     match mime {
+        "image/bmp" => bytes.starts_with(b"BM"),
+        "image/heic" | "image/heif" => {
+            let Some(size) = bytes.get(..4).and_then(|b| <[u8; 4]>::try_from(b).ok()) else { return false };
+            let end = u32::from_be_bytes(size) as usize;
+            bytes.get(4..8) == Some(b"ftyp") && end >= 16 && end <= bytes.len() && end % 4 == 0 &&
+                bytes[8..end].chunks_exact(4).enumerate().any(|(i, brand)| i != 1 && matches!(brand, b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1"))
+        }
         "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
         "image/jpeg" => bytes.starts_with(b"\xff\xd8\xff"),
         "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),

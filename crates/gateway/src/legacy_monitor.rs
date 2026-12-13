@@ -115,6 +115,7 @@ async fn metrics(State(s): State<Surface>) -> Response {
     };
     let registry = registry.load();
     let mut out = String::new();
+    app.metrics.reasoning.render(&mut out);
     s.health
         .process
         .append_metrics(&mut out, &s.health.listening);

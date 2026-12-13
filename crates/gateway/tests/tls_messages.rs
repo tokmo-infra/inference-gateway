@@ -175,6 +175,9 @@ async fn start_fixture(
     let mut gateway = Gateway(
         Command::new(env!("CARGO_BIN_EXE_tokmo-gateway"))
             .env_clear()
+            .envs(root.join("ring.json").is_file().then_some((
+                "SHIM_RESPONSES_REASONING_KEYRING_FILE", "ring.json",
+            )))
             .envs(root.join("forwarding.json").is_file().then(|| ("SHIM_MODEL_FORWARDING_FILE",root.join("forwarding.json"))))
             .stdout(log.try_clone().unwrap())
             .stderr(log)
@@ -1038,4 +1041,72 @@ async fn public_forwarding_hot_swaps_only_its_origin_and_keeps_its_model_grant()
     assert_eq!(b_calls.lock().unwrap().len(),count+1);
     assert!(gateway.0.try_wait().unwrap().is_none());
     a_task.abort(); b_task.abort();
+}
+
+#[tokio::test]
+async fn reasoning_keyring_rotation_survives_bad_updates_and_keeps_metrics() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+    let dir = tempfile::tempdir().unwrap();
+    let client = tls_client(dir.path());
+    let replace = |config: Value| {
+        let next = dir.path().join("next.json");
+        fs::write(&next, config.to_string()).unwrap();
+        fs::rename(next, dir.path().join("ring.json")).unwrap();
+    };
+    let mut ring = json!({"active":"first", "keys":{"first":B64.encode([1;32])},
+        "callers":["ingress-caller:responses"]});
+    replace(ring.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let mock = Router::new().route(RESPONSES, axum::routing::post(|Json(body): Json<Value>| async move {
+        if body["input"].is_array() {
+            assert_eq!(body["input"][0]["content"][0]["text"], "fixture");
+        }
+        Json(json!({"id":"resp_test","object":"response","status":"completed",
+            "output":[{"type":"reasoning","id":"rs_test","summary":[],
+                "content":[{"type":"reasoning_text","text":"fixture"}]}],
+            "usage":{"input_tokens":10,"output_tokens":1,"total_tokens":11,
+                "input_tokens_details":{"cached_tokens":0}}}))
+    }));
+    let backend = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let (_gw, _, tls, mgmt) = start_fixture(dir.path(), &url, &client, None, true, false).await;
+    let issue = json!({"model":DS,"input":"test","include":["reasoning.encrypted_content"]});
+    let token = || async {
+        let r = send(&client, &tls, RESPONSES, "responses", &issue).await;
+        let body: Value = r.error_for_status().unwrap().json().await.unwrap();
+        body["output"][0]["encrypted_content"].as_str().unwrap().to_owned()
+    };
+    let metrics = || async {
+        client.get(format!("{mgmt}/metrics")).send().await.unwrap().text().await.unwrap()
+    };
+    let old = token().await;
+    assert!(old.starts_with("shim-r1.first."));
+    ring["active"] = json!("next");
+    replace(ring.clone()); // Missing active key. The last good snapshot must survive.
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !metrics().await.contains(r#"operation="reload",result="error"} 1"#) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }).await.unwrap();
+    assert!(token().await.starts_with("shim-r1.first."));
+    ring["keys"]["next"] = json!(B64.encode([2;32]));
+    replace(ring);
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !metrics().await.contains(r#"operation="reload",result="success"} 1"#) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }).await.unwrap();
+    assert!(token().await.starts_with("shim-r1.next."));
+    let mut resume = json!({"model":DS,"store":false,"input":[
+        {"type":"reasoning","id":"rs_test","encrypted_content":old,"summary":[]},
+        {"role":"user","content":"continue"}]});
+    assert_eq!(send(&client, &tls, RESPONSES, "responses", &resume).await.status(), 200);
+    resume["input"][0]["id"] = json!("rs_other");
+    assert_eq!(send(&client, &tls, RESPONSES, "responses", &resume).await.status(), 400);
+    let text = metrics().await;
+    assert!(text.contains(r#"operation="encrypt",result="success"} 3"#));
+    assert!(text.contains(r#"operation="decrypt",result="success"} 1"#));
+    assert!(text.contains(r#"operation="decrypt",result="authentication"} 1"#));
+    assert!(!text.contains(&old));
+    backend.abort();
 }

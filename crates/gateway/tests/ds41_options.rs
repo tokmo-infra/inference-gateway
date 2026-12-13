@@ -484,7 +484,7 @@ async fn encrypted_reasoning_round_trips_without_storing_the_turn() {
         .unwrap();
     let new_app = |callers| App {
         moonshot_messages_path: false,
-        reasoning_keys: Some(keys),
+        reasoning_keys: Some(arc_swap::ArcSwap::from(keys)),
         prompt_edge_identity: Some(EdgeIdentity::from_key(SIGNER.to_vec()).unwrap()),
         tls_callers: None,
         ledger: None,
@@ -510,7 +510,9 @@ async fn encrypted_reasoning_round_trips_without_storing_the_turn() {
         rules_path: Default::default(),
         bandwidth: None,
     };
-    let (url, shim_task) = serve(transport::router(Arc::new(new_app(None)))).await;
+    let app = Arc::new(new_app(None));
+    let counters = app.metrics.reasoning.clone();
+    let (url, shim_task) = serve(transport::router(app)).await;
     let endpoint = format!("{url}/v1/responses");
     let post = |tenant: &str, body: Value| {
         client
@@ -607,6 +609,12 @@ async fn encrypted_reasoning_round_trips_without_storing_the_turn() {
         }
         assert!(second["output"][0].get("encrypted_content").is_none());
     }
+    // Each SSE item also occurs in response.completed. Count actual seals only.
+    let mut metrics = String::new();
+    counters.render(&mut metrics);
+    assert!(metrics.contains(r#"operation="encrypt",result="success"} 4"#));
+    assert!(metrics.contains(r#"operation="decrypt",result="success"} 4"#));
+    assert!(metrics.contains(r#"operation="decrypt",result="authentication"} 12"#));
     let passive = json!([
         {"type":"computer_call", "call_id":"c1", "status":"completed", "action":{"type":"screenshot"}},
         {"type":"computer_call_output", "call_id":"c1", "output":{"type":"computer_screenshot", "image_url":"data:image/png;base64,AAAA"}},

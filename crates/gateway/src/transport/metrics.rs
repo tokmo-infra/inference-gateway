@@ -28,6 +28,7 @@ const NAMES: [&str; 9] = [
     "http_accept_first_request",
 ];
 pub struct Metrics {
+    pub reasoning: std::sync::Arc<crate::protocol::reasoning_tokens::Counters>,
     counts: [[AtomicU64; 12]; 9],
     sum: [AtomicU64; 9],
     pub http_accepted: AtomicU64,
@@ -47,6 +48,7 @@ pub struct Metrics {
 impl Default for Metrics {
     fn default() -> Self {
         Self {
+            reasoning: Default::default(),
             counts: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
             sum: std::array::from_fn(|_| AtomicU64::new(0)),
             http_accepted: AtomicU64::new(0),
@@ -75,6 +77,7 @@ impl Metrics {
     pub fn render(&self) -> String {
         use std::fmt::Write;
         let mut text = String::new();
+        self.reasoning.render(&mut text);
         for (key, value) in [
             ("requests_started", &self.started),
             ("requests_completed", &self.done),

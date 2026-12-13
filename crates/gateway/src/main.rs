@@ -3,6 +3,7 @@ mod legacy_monitor;
 mod monitor_health;
 mod primary_standby;
 mod process_monitor;
+use tokmo_gateway::protocol::reasoning_tokens::Keys;
 use tokmo_gateway::wg_history_domain;
 use primary_standby::Candidate;
 use std::{
@@ -443,6 +444,10 @@ async fn run(
         status.phase(keepalived::Phase::Starting);
         tracker = Some(status);
     }
+    let reasoning_path = std::env::var_os("SHIM_RESPONSES_REASONING_KEYRING_FILE").map(PathBuf::from);
+    let (reasoning_keys, reasoning_loaded) = reasoning_path.as_deref()
+        .map(|path| process_monitor::read(path, |p| Ok(Keys::load(p)?)))
+        .transpose()?.unzip();
     let IngressInputs {
         wg_history_domain,
         rules_loaded,
@@ -565,7 +570,7 @@ async fn run(
         failure_log: None,
         failure_log_unavailable: false,
         rules: arc_swap::ArcSwap::from_pointee(rules),
-        reasoning_keys: tokmo_gateway::protocol::reasoning_tokens::Keys::from_env()?,
+        reasoning_keys: reasoning_keys.map(arc_swap::ArcSwap::from_pointee),
         prompt_edge_identity: tokmo_gateway::protocol::prompt_registry::EdgeIdentity::from_env()?,
         selected_origin_check: candidate.clone().map(|candidate| {
             Box::new(move |selected: &str| candidate.verify_selected_origin(selected))
@@ -817,6 +822,21 @@ async fn run(
             )
             .await;
     });
+    if let Some((path, loaded)) = reasoning_path.zip(reasoning_loaded) {
+        let app = app.clone();
+        let h = health.clone();
+        background.spawn(async move {
+            let ring = app.reasoning_keys.as_ref().expect("configured keyring");
+            h.process.watch(
+                process_monitor::ConfigFile::Reasoning(&app.metrics.reasoning),
+                path,
+                None,
+                loaded,
+                |p| Ok(Keys::load(p)?),
+                |keys| ring.store(Arc::new(keys)),
+            ).await;
+        });
+    }
     if let Some((path, loaded)) = callers_path.zip(callers_loaded) {
         let reload = app.clone();
         let app = app.clone();

@@ -67,7 +67,8 @@ struct Files {
     rules: Attempts,
 }
 #[derive(Clone, Copy)]
-pub enum ConfigFile {
+pub enum ConfigFile<'a> {
+    Reasoning(&'a tokmo_gateway::protocol::reasoning_tokens::Counters),
     Callers,
     Rules,
 }
@@ -132,7 +133,7 @@ impl Process {
     }
     pub async fn watch<T: Send + 'static>(
         &self,
-        which: ConfigFile,
+        which: ConfigFile<'_>,
         path: PathBuf,
         companion: Option<PathBuf>,
         initial: Loaded,
@@ -154,13 +155,18 @@ impl Process {
             let result = tokio::task::spawn_blocking(move || read_pair(&p, extra.as_deref(), f)).await;
             let mut files = self.files.lock().unwrap();
             let stats = match which {
-                ConfigFile::Callers => &mut files.callers,
-                ConfigFile::Rules => &mut files.rules,
+                ConfigFile::Callers => Some(&mut files.callers),
+                ConfigFile::Rules => Some(&mut files.rules),
+                ConfigFile::Reasoning(_) => None,
             };
             match result {
                 Ok(Ok((snapshot, loaded))) => {
                     install(snapshot);
-                    stats.success(loaded);
+                    if let Some(stats) = stats {
+                        stats.success(loaded);
+                    } else if let ConfigFile::Reasoning(c) = which {
+                        c.reload_ok.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     if matches!(which, ConfigFile::Rules) {
                         eprintln!("rules reloaded and validated");
                     }
@@ -175,14 +181,19 @@ impl Process {
                         Err(_) => "configuration loader task failed",
                         _ => "configuration rejected by validator",
                     };
-                    stats.errors += 1;
-                    stats.error = Some(reason);
+                    if let Some(stats) = stats {
+                        stats.errors += 1;
+                        stats.error = Some(reason);
+                    } else if let ConfigFile::Reasoning(c) = which {
+                        c.reload_error.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     retry = self
                         .retry_failures
                         .then(|| tokio::time::Instant::now() + Duration::from_secs(5));
                     eprintln!(
                         "{} reload rejected; retaining last valid snapshot",
                         match which {
+                            ConfigFile::Reasoning(_) => "reasoning keyring",
                             ConfigFile::Callers => "caller",
                             ConfigFile::Rules => "rules",
                         }

@@ -66,7 +66,7 @@ pub struct App {
     pub history: Option<Arc<Cluster>>,
     pub history_models: std::collections::HashSet<String>,
     pub tenant: String,
-    pub reasoning_keys: Option<Arc<reasoning_tokens::Keys>>,
+    pub reasoning_keys: Option<arc_swap::ArcSwap<reasoning_tokens::Keys>>,
     pub prompt_edge_identity: Option<crate::protocol::prompt_registry::EdgeIdentity>,
     pub key: Vec<u8>,
     pub legacy_cache: Option<backends::LegacyBindingCache>,
@@ -1475,10 +1475,12 @@ async fn process_inner(
     obs.diagnostic.stage = "request_prepare";
     let mut reasoning_session =
         if encrypted_reasoning && (reasoning_tokens::requested(&body) || restore_reasoning) {
-            let keys = app
-                .reasoning_keys
-                .as_ref()
-                .ok_or_else(reasoning_tokens::unavailable)?;
+            let counters = &app.metrics.reasoning;
+            // Pin one immutable keyring for the entire request, including SSE completion.
+            let keys = app.reasoning_keys.as_ref().ok_or_else(|| {
+                counters.unavailable.fetch_add(1, Ordering::Relaxed);
+                reasoning_tokens::unavailable()
+            })?.load_full();
             let caller_id = match caller.as_ref() {
                 Some(c) if public_tls && c.auth == "key" && !c.ephemeral() => {
                     format!("ingress-caller:{}", c.name())
@@ -1488,16 +1490,17 @@ async fn process_inner(
                         .prompt_edge_identity
                         .as_ref()
                         .and_then(|identity| identity.tenant(&parts.headers))
-                        .ok_or_else(reasoning_tokens::identity_required)?;
+                        .ok_or_else(|| counters.denied())?;
                     format!("signed-edge:{}", tenant.1)
                 }
-                _ => return Err(reasoning_tokens::identity_required()),
+                _ => return Err(counters.denied()),
             };
             Some(keys.session(
                 &caller_id,
                 &model,
                 &bound.scope,
                 reasoning_tokens::requested(&body),
+                counters.clone(),
             )?)
         } else {
             None

@@ -11,7 +11,10 @@ use std::{
     collections::HashMap,
     io::{Error as IoError, Read},
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -32,6 +35,46 @@ struct KeyFile {
     callers: Vec<String>,
 }
 
+/// Fixed, process-lifetime counters. Never label with request or key data.
+#[derive(Default)]
+pub struct Counters {
+    pub reload_ok: AtomicU64,
+    pub reload_error: AtomicU64,
+    denied: AtomicU64,
+    pub unavailable: AtomicU64,
+    issued: AtomicU64,
+    issue_error: AtomicU64,
+    opened: AtomicU64,
+    malformed: AtomicU64,
+    unknown_key: AtomicU64,
+    authentication: AtomicU64,
+    expired: AtomicU64,
+}
+impl Counters {
+    pub fn render(&self, out: &mut String) {
+        use std::fmt::Write;
+        for (op, result, count) in [
+            ("reload", "success", &self.reload_ok),
+            ("reload", "error", &self.reload_error),
+            ("access", "denied", &self.denied),
+            ("access", "unavailable", &self.unavailable),
+            ("encrypt", "success", &self.issued),
+            ("encrypt", "error", &self.issue_error),
+            ("decrypt", "success", &self.opened),
+            ("decrypt", "malformed", &self.malformed),
+            ("decrypt", "unknown_key", &self.unknown_key),
+            ("decrypt", "authentication", &self.authentication),
+            ("decrypt", "expired", &self.expired),
+        ] {
+            writeln!(out, r#"shim_reasoning_operations_total{{operation="{op}",result="{result}"}} {}"#, count.load(Relaxed)).unwrap();
+        }
+    }
+    pub fn denied(&self) -> ApiError {
+        self.denied.fetch_add(1, Relaxed);
+        identity_required()
+    }
+}
+
 pub struct Keys {
     active: String,
     keys: HashMap<String, aead::LessSafeKey>,
@@ -39,12 +82,6 @@ pub struct Keys {
 }
 
 impl Keys {
-    pub fn from_env() -> std::result::Result<Option<Arc<Self>>, IoError> {
-        std::env::var_os("SHIM_RESPONSES_REASONING_KEYRING_FILE")
-            .map(|path| Self::load(Path::new(&path)).map(Arc::new))
-            .transpose()
-    }
-
     pub fn load(path: &Path) -> std::result::Result<Self, IoError> {
         let invalid = || IoError::other("invalid Responses reasoning keyring");
         let mut bytes = Vec::new();
@@ -85,12 +122,14 @@ impl Keys {
         model: &str,
         binding: &str,
         issue: bool,
+        counters: Arc<Counters>,
     ) -> Result<Session> {
         if !self.callers.iter().any(|s| s == caller) {
-            return Err(identity_required());
+            return Err(counters.denied());
         }
         Ok(Session {
             keys: self.clone(),
+            counters,
             scope: json!([binding, model, caller]).to_string(),
             issue,
             issued: HashMap::new(),
@@ -124,7 +163,8 @@ pub fn unavailable() -> ApiError {
     }
 }
 
-fn invalid_token() -> ApiError {
+fn reject(reason: &AtomicU64) -> ApiError {
+    reason.fetch_add(1, Relaxed);
     ApiError::invalid(
         "input.encrypted_content",
         "Invalid, expired or out-of-scope encrypted reasoning content.",
@@ -167,6 +207,7 @@ fn seconds() -> Result<u64> {
 }
 
 pub struct Session {
+    counters: Arc<Counters>,
     keys: Arc<Keys>,
     scope: String,
     issue: bool,
@@ -198,18 +239,18 @@ impl Session {
                 count += 1;
                 let token = item["encrypted_content"]
                     .as_str()
-                    .ok_or_else(invalid_token)?;
+                    .ok_or_else(|| reject(&self.counters.malformed))?;
                 total = total.saturating_add(token.len());
                 if count > MAX_ITEMS || total > 2 * MAX_TOTAL {
-                    return Err(invalid_token());
+                    return Err(reject(&self.counters.malformed));
                 }
                 let id = item["id"]
                     .as_str()
                     .filter(|id| valid_id(id, 128))
-                    .ok_or_else(invalid_token)?;
+                    .ok_or_else(|| reject(&self.counters.malformed))?;
                 reservation.grow(token.len())?;
                 let content = self.open(id, token, seconds()?)?;
-                let map = item.as_object_mut().ok_or_else(invalid_token)?;
+                let map = item.as_object_mut().ok_or_else(|| reject(&self.counters.malformed))?;
                 map.remove("encrypted_content");
                 map.insert("content".into(), content);
                 map.insert("summary".into(), json!([]));
@@ -237,30 +278,34 @@ impl Session {
 
     fn open(&self, id: &str, token: &str, now: u64) -> Result<Value> {
         if token.len() > 2 * MAX_ITEM {
-            return Err(invalid_token());
+            return Err(reject(&self.counters.malformed));
         }
         let (key_id, encoded) = token
             .strip_prefix(PREFIX)
             .and_then(|s| s.rsplit_once('.'))
-            .ok_or_else(invalid_token)?;
-        let key = self.keys.keys.get(key_id).ok_or_else(invalid_token)?;
-        let mut data = B64.decode(encoded).map_err(|_| invalid_token())?;
-        let (nonce, encrypted) = data.split_at_mut_checked(NONCE).ok_or_else(invalid_token)?;
+            .ok_or_else(|| reject(&self.counters.malformed))?;
+        let key = self.keys.keys.get(key_id).ok_or_else(|| reject(&self.counters.unknown_key))?;
+        let mut data = B64.decode(encoded).map_err(|_| reject(&self.counters.malformed))?;
+        let (nonce, encrypted) = data.split_at_mut_checked(NONCE).ok_or_else(|| reject(&self.counters.malformed))?;
         let plaintext = key
             .open_in_place(
-                aead::Nonce::try_assume_unique_for_key(nonce).map_err(|_| invalid_token())?,
+                aead::Nonce::try_assume_unique_for_key(nonce).map_err(|_| reject(&self.counters.malformed))?,
                 aead::Aad::from(self.aad(key_id, id)),
                 encrypted,
             )
-            .map_err(|_| invalid_token())?;
-        let (expiration, content) = plaintext.split_at_checked(8).ok_or_else(invalid_token)?;
-        if u64::from_be_bytes(expiration.try_into().unwrap()) <= now || content.len() > MAX_ITEM {
-            return Err(invalid_token());
+            .map_err(|_| reject(&self.counters.authentication))?;
+        let (expiration, content) = plaintext.split_at_checked(8).ok_or_else(|| reject(&self.counters.malformed))?;
+        if u64::from_be_bytes(expiration.try_into().unwrap()) <= now {
+            return Err(reject(&self.counters.expired));
         }
-        let content = serde_json::from_slice(content).map_err(|_| invalid_token())?;
+        if content.len() > MAX_ITEM {
+            return Err(reject(&self.counters.malformed));
+        }
+        let content = serde_json::from_slice(content).map_err(|_| reject(&self.counters.malformed))?;
         if !reasoning_content(&content) {
-            return Err(invalid_token());
+            return Err(reject(&self.counters.malformed));
         }
+        self.counters.opened.fetch_add(1, Relaxed);
         Ok(content)
     }
 
@@ -269,6 +314,12 @@ impl Session {
     }
 
     fn item(&mut self, item: &mut Value, complete: bool) -> Result<()> {
+        self.project_item(item, complete).inspect_err(|_| {
+            self.counters.issue_error.fetch_add(1, Relaxed);
+        })
+    }
+
+    fn project_item(&mut self, item: &mut Value, complete: bool) -> Result<()> {
         if item["type"] != "reasoning" {
             return Ok(());
         }
@@ -314,6 +365,7 @@ impl Session {
             if self.bytes > MAX_TOTAL || self.issued.len() >= MAX_ITEMS {
                 return Err(ApiError::backend());
             }
+            self.counters.issued.fetch_add(1, Relaxed);
             self.issued.insert(id.to_owned(), (checksum, token.clone()));
             token
         };

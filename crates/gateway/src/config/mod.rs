@@ -254,8 +254,40 @@ pub struct ModelForward {
     pub origin: String,
 }
 
+/// Operator-owned Shieldstral endpoint. No address comes from the request.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModerationRoute {
+    pub origin: String,
+    pub model: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+}
+
+impl ModerationRoute {
+    fn validate(&self) -> Result<(), String> {
+        let addr: std::net::SocketAddrV4 = self.origin.strip_prefix("http://")
+            .ok_or("moderation requires an internal HTTP origin")?
+            .parse().map_err(|_| "moderation requires a literal IPv4 and port")?;
+        if addr.port() == 0 || !(addr.ip().is_private() || addr.ip().is_loopback())
+            || self.origin != format!("http://{addr}") {
+            return Err("invalid moderation origin".into());
+        }
+        let mut names = HashSet::new();
+        if self.aliases.len() > 32 || std::iter::once(&self.model).chain(&self.aliases).any(|name| {
+            name.is_empty() || name.len() > 256 || !names.insert(name)
+                || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_/:".contains(&b))
+        }) {
+            return Err("invalid or duplicate moderation model name".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct Rules {
+    #[serde(default)]
+    pub moderation_routes: std::collections::BTreeMap<String, ModerationRoute>,
     #[serde(default)]
     pub model_alias: Map<String, Value>,
     #[serde(default)]
@@ -317,6 +349,13 @@ impl Rules {
                     return Err("invalid upstream URL".into());
                 }
             }
+        }
+        for (grant, route) in &self.moderation_routes {
+            let model = self.model_forwarding.get(grant).map_or(grant, |f| &f.upstream_model);
+            if !self.backend_bindings.get(model).is_some_and(|b| b.endpoints.iter().any(|e| e == "chat/completions")) {
+                return Err("moderation requires a registered Chat binding or forwarding name".into());
+            }
+            route.validate()?;
         }
         if self.model_forwarding.len() > 1024 {
             return Err("too many model forwarding entries".into());

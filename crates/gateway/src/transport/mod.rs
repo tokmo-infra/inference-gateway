@@ -9,6 +9,7 @@ pub mod ledger;
 pub mod listener;
 pub mod maintenance_canary;
 pub mod metrics;
+mod moderation;
 mod plain_compat;
 pub mod tls;
 pub mod tls_callers;
@@ -1515,6 +1516,9 @@ async fn process_inner(
         } else {
             None
         };
+    let check = if api == Api::Chat {
+        moderation::take(rules.moderation_routes.get(grant), &mut body)?
+    } else { None };
     let prepared = wait(preparation_deadline, async {
         let optional_hosted_text = ds41_responses && binding.responses_optional_hosted_text
             && !managed_conversation && !stored_prompt && tools::optional_hosted::apply(&mut body);
@@ -1755,6 +1759,30 @@ async fn process_inner(
     obs.diagnostic
         .prepared(&body, api, binding.target == Target::Router);
     let include = body["stream_options"]["include_usage"] == true;
+    if let Some(check) = &check {
+        obs.upstream = "moderation_input".into();
+        obs.diagnostic.stage = "moderation_input";
+        obs.stage("moderation_input");
+        if wait(preparation_deadline, check.blocked(&app, &check.input)).await? {
+            obs.upstream = "moderation_blocked".into();
+            let value = moderation::refusal(grant, None);
+            obs.usage.observe(&value, api);
+            let data = moderation::encode(&value, obs.stream, include)?;
+            obs.outbytes = data.len();
+            app.metrics.output_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+            let response = Response::builder()
+                .header("x-request-id", header(&obs.id))
+                .header("x-tokmo-request-id", header(&obs.id))
+                .header("content-type", if obs.stream { "text/event-stream" } else { "application/json" })
+                .body(Body::from(data)).map_err(|_| ApiError::backend())?;
+            return Ok((response, None));
+        }
+        // Request a complete message upstream, even for an SSE client.
+        obs.upstream = up.clone();
+        body["stream"] = json!(false);
+        body.as_object_mut().unwrap().remove("stream_options");
+        bound.headers.insert("accept", HeaderValue::from_static("application/json"));
+    }
     let has_media = has_media || media::has_payload(&body, api, ds41_responses);
     let replay_guard = turn.as_ref().and_then(Turn::serialization_guard);
     let payload = cpu(&app, move || {
@@ -1943,6 +1971,7 @@ async fn process_inner(
         let expected = if obs.stream { "text/event-stream" } else { "application/json" };
         if status != StatusCode::OK || !mime.eq_ignore_ascii_case(expected) { return Err(ApiError::backend()); }
     }
+    if check.is_some() && (sse || status != StatusCode::OK) { return Err(ApiError::backend()); }
     let kimi_stateless = api == Api::Responses
         && family == Family::Kimi
         && binding.history_owner(&model) == "stateless";
@@ -2061,7 +2090,16 @@ async fn process_inner(
         value["store"] = json!(false);
         value["previous_response_id"] = Value::Null;
     }
-    let data = if managed_conversation {
+    let moderated_sse = check.is_some() && obs.stream;
+    let data = if let Some(check) = check {
+        obs.diagnostic.stage = "moderation_output";
+        obs.stage("moderation_output");
+        let doc = moderation::output(&value)?;
+        if wait(deadline, check.blocked(&app, &doc)).await? {
+            value = moderation::refusal(grant, Some(value["usage"].take()));
+        }
+        moderation::encode(&value, obs.stream, include)?
+    } else if managed_conversation {
         if !matches!(value["status"].as_str(), Some("completed" | "incomplete")) {
             return Err(ApiError::backend());
         }
@@ -2078,7 +2116,7 @@ async fn process_inner(
     response
         .headers_mut()
         .unwrap()
-        .insert("content-type", HeaderValue::from_static("application/json"));
+        .insert("content-type", HeaderValue::from_static(if moderated_sse { "text/event-stream" } else { "application/json" }));
     app.metrics
         .output_bytes
         .fetch_add(data.len() as u64, Ordering::Relaxed);

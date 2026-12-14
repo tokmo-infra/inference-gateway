@@ -27,6 +27,11 @@
       "responses_history": "stateless",
       "media_owner": "worker",
       "router_media_disabled": true,
+      "media_inputs": {
+        "chat/completions": {"image_inline": true, "image_url": true, "video_inline": "native", "video_url": "native"},
+        "responses": {"image_inline": true, "image_url": true, "video_inline": "frames", "video_url": "frames"},
+        "messages": {"image_inline": true, "image_url": true, "video_inline": "frames", "video_url": "frames"}
+      },
       "kimi_stream_include_usage": false
     }
   }

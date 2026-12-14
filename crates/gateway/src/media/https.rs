@@ -1,4 +1,4 @@
-//! Bounded, public HTTPS image retrieval.
+//! Bounded, public HTTPS media retrieval.
 use super::{Result, alias, error};
 use crate::error::ApiError;
 use crate::transport::bandwidth::Bandwidth;
@@ -13,6 +13,8 @@ use tokio::sync::Semaphore;
 use url::{Host, Url};
 
 pub(super) const MAX_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const MAX_VIDEO_BYTES: usize = 128 * 1024 * 1024;
+pub(super) const VIDEO_SCRATCH: usize = 2 * MAX_VIDEO_BYTES + 4 * MAX_VIDEO_BYTES.div_ceil(3);
 const MAX_REDIRECTS: usize = 2;
 const DEADLINE: Duration = Duration::from_secs(8);
 const PARALLEL_DOWNLOADS: usize = 8;
@@ -180,20 +182,28 @@ impl Fetcher {
     }
 
     pub(super) async fn fetch(&self, url: Url, path: &str) -> Result<(String, Vec<u8>)> {
+        self.fetch_kind(url, path, false).await
+    }
+
+    pub(super) async fn fetch_kind(&self, url: Url, path: &str, video: bool) -> Result<(String, Vec<u8>)> {
         let _permit = self
             .downloads
             .try_acquire()
             .map_err(|_| error("media_url_busy", 503, path))?;
+        let limits = if video { (Duration::from_secs(45), MAX_VIDEO_BYTES) } else { (DEADLINE, MAX_BYTES) };
         #[cfg(test)]
         let (deadline, max_bytes) = self
             .fixture
             .as_ref()
-            .map_or((DEADLINE, MAX_BYTES), |f| (f.deadline, f.max_bytes));
+            .map_or(limits, |f| (f.deadline, f.max_bytes));
         #[cfg(not(test))]
-        let (deadline, max_bytes) = (DEADLINE, MAX_BYTES);
+        let (deadline, max_bytes) = limits;
         let mut phase = "resolving the image host";
-        let result = tokio::time::timeout(deadline, self.download(url, path, max_bytes, &mut phase)).await;
-        result.map_err(|_| fetch_timeout(path, phase))?
+        let result = tokio::time::timeout(deadline, self.download(url, path, max_bytes, video, &mut phase)).await;
+        result.unwrap_or_else(|_| Err(fetch_timeout(path, phase))).map_err(|mut e| {
+            if video { e.message = e.message.replace("image", "video"); }
+            e
+        })
     }
 
     async fn download(
@@ -201,6 +211,7 @@ impl Fetcher {
         mut url: Url,
         path: &str,
         max_bytes: usize,
+        video: bool,
         phase: &mut &'static str,
     ) -> Result<(String, Vec<u8>)> {
         for hop in 0..=MAX_REDIRECTS {
@@ -291,7 +302,11 @@ impl Fetcher {
             let mime = one_header(response.headers(), header::CONTENT_TYPE)
                 .map(|s| alias(s.split(';').next().unwrap().trim()))
                 .filter(|mime| {
-                    super::image_type(mime)
+                    if video {
+                        super::kimi_video_type(mime) || mime == "application/octet-stream"
+                    } else {
+                        super::image_type(mime)
+                    }
                 })
                 .ok_or_else(|| error("unsupported_media_type", 415, path))?;
             let too_large = || error("media_too_large", 413, path);
@@ -315,6 +330,17 @@ impl Fetcher {
                     return Err(too_large());
                 }
                 bytes.extend_from_slice(&chunk);
+            }
+            if video {
+                // An opaque CDN label is accepted only for an ISO media container.
+                // The isolated codec must decode and re-encode it before forwarding.
+                let mime = if mime == "application/octet-stream" && bytes.get(4..8) == Some(b"ftyp") {
+                    "video/mp4".to_owned()
+                } else { mime };
+                if !super::kimi_video_type(&mime) || bytes.is_empty() {
+                    return Err(error("invalid_media", 400, path));
+                }
+                return Ok((mime, bytes));
             }
             let mime = super::raster_mime(mime, &bytes);
             if !image_signature(&mime, &bytes) {

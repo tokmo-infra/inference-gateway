@@ -32,7 +32,8 @@ from .media_formats import (ANIM_TYPES, IMAGE_PROFILES, IMAGE_TYPES, VIDEO_INPUT
                            KIMI_INPUT, KIMI_VIDEO_INPUT, KIMI_PROCESS_SECONDS, DEEPSEEK_INPUT, DEEPSEEK_PIXELS,
                            DEEPSEEK_PROCESS_SECONDS, DEEPSEEK_QUEUE_SECONDS, DEEPSEEK_DECODE_MEMORY,
                            REMOTE_IMAGE_PROFILE, DEEPSEEK_IMAGE_PROFILES, HTTP_IMAGE_TYPES,
-                           HTTP_IMAGE_INPUT, REMOTE_STILLS, REMOTE_PIXELS, REMOTE_ANIM)
+                           HTTP_IMAGE_INPUT, REMOTE_STILLS, REMOTE_PIXELS, REMOTE_ANIM,
+                           REMOTE_VIDEOS, REMOTE_VIDEO_INPUT, KIMI_JOBS, VIDEO_FRAME_PROFILES)
 from .video_preprocess import PROFILE as GLM_FRAMES, MAX_INPUT_BYTES as GLM_FRAME_INPUT
 from .image_cache import MediaCache, DEFAULT_MAX_BYTES, DEFAULT_TTL, READ_CHUNK, receipt_key
 
@@ -369,7 +370,7 @@ class Service:
             self.persist_media(job)
 
     def queue_timeout(self, job):
-        kimi = job.profile == KIMI_PROFILE
+        kimi = job.profile in KIMI_JOBS
         if kimi:
             self.counters['busy'] += 1
             self.counters['busy_queue_timeout'] += 1
@@ -424,7 +425,7 @@ class Service:
             proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE,
                                                         stderr=asyncio.subprocess.DEVNULL,
                                                         start_new_session=True)
-            seconds = (KIMI_PROCESS_SECONDS if job.profile == KIMI_PROFILE else
+            seconds = (KIMI_PROCESS_SECONDS if job.profile in KIMI_JOBS else
                        DEEPSEEK_PROCESS_SECONDS if job.profile in DEEPSEEK_IMAGE_PROFILES else self.timeout)
             out, _ = await asyncio.wait_for(proc.communicate(), seconds)
             result = json.loads(out) if proc.returncode == 0 else {}
@@ -467,7 +468,16 @@ class Service:
         info = os.fstat(file.fileno())
         if not size or info.st_size != size or not stat.S_ISREG(info.st_mode):
             raise OSError('invalid transient native image')
-        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+        # Linux can coalesce ctime updates within one tick. Include the image
+        # header and trailer without moving the stream cursor or rereading a
+        # potentially huge file on every chunk. The upload digest remains the key.
+        sample = os.pread(file.fileno(), min(size, 4096), 0)
+        if size > 4096:
+            sample += os.pread(file.fileno(), min(size - 4096, 4096), max(4096, size - 4096))
+        if len(sample) != min(size, 8192):
+            raise OSError('short native image read')
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+                hashlib.sha256(sample).digest())
 
     def reuse_upload(self, key, lookup_key):
         job = self.find_upload(key)
@@ -493,7 +503,7 @@ class Service:
         scope = request.headers.get('X-Media-Scope', '')
         profile = request.headers.get('X-Media-Profile', 'default')
         remote_image = profile in REMOTE_STILLS
-        if (remote_image and not self.remote_images) or (profile == REMOTE_ANIM and not self.remote_animation):
+        if (remote_image and not self.remote_images) or (profile in REMOTE_VIDEOS | {REMOTE_ANIM} and not self.remote_animation):
             return error('media_url_requires_isolated_worker', 503)
         reference = (self.args.kind == 'video' and profile == GLM_FRAMES
                      and getattr(self.args, 'reference_video', False))
@@ -508,10 +518,13 @@ class Service:
             return error('invalid_media_scope', 400)
         if request.headers.get('Content-Encoding', 'identity') != 'identity':
             return error('unsupported_media_encoding', 400)
-        kimi = profile == KIMI_PROFILE
+        if profile in REMOTE_VIDEOS | VIDEO_FRAME_PROFILES and mime not in VIDEO_TYPES:
+            return error('unsupported_media_type', 400)
+        kimi = profile in KIMI_JOBS
         kimi_image = kimi and self.args.kind == 'image'
         deepseek = profile in DEEPSEEK_IMAGE_PROFILES
-        input_limit = (KIMI_INPUT if kimi_image else KIMI_VIDEO_INPUT if kimi else
+        input_limit = (REMOTE_VIDEO_INPUT if profile in REMOTE_VIDEOS else
+                       KIMI_INPUT if kimi_image else KIMI_VIDEO_INPUT if kimi else
                        HTTP_IMAGE_INPUT if remote_image or profile == REMOTE_ANIM else
                        DEEPSEEK_INPUT if deepseek else
                        GLM_FRAME_INPUT if reference else self.max_input)
@@ -629,7 +642,7 @@ class Service:
                 decode_bytes = ceiling * 16 + 64 * MIB
                 if decode_bytes > self.decode_budget:
                     return self.busy('decode_budget', busy_status)
-            elif profile == REMOTE_ANIM:
+            elif profile in REMOTE_VIDEOS | VIDEO_FRAME_PROFILES | {REMOTE_ANIM}:
                 decode_bytes = self.decode_budget
             elif mime == 'image/avif' and not kimi_image:
                 # Pillow's AVIF opener reads the entire file. Leave that work
@@ -717,7 +730,7 @@ class Service:
         scope = request.headers.get('X-Media-Scope', '')
         profile = request.headers.get('X-Media-Profile')
         mime = request.headers.get('X-Media-Type')
-        if (profile in REMOTE_STILLS and not self.remote_images) or (profile == REMOTE_ANIM and not self.remote_animation):
+        if (profile in REMOTE_STILLS and not self.remote_images) or (profile in REMOTE_VIDEOS | {REMOTE_ANIM} and not self.remote_animation):
             return error('media_url_requires_isolated_worker', 503)
         if not re.fullmatch(r'[a-f0-9]{64}', scope):
             return error('media_job_not_found', 404)
@@ -795,7 +808,7 @@ class Service:
         try:
             if not job.finished and request.query.get('wait') == '1':
                 with suppress(asyncio.TimeoutError):
-                    wait_seconds = (None if job.profile == KIMI_PROFILE else
+                    wait_seconds = (None if job.profile in KIMI_JOBS else
                                     DEEPSEEK_QUEUE_SECONDS + DEEPSEEK_PROCESS_SECONDS + .3
                                     if job.profile in DEEPSEEK_IMAGE_PROFILES else self.wait + self.timeout + .3)
                     async with timeout(wait_seconds):
@@ -886,7 +899,8 @@ class Service:
             'decode_budget_bytes':self.decode_budget,
             'waiting_for_decode_budget':sum(j.decode_bytes > self.decode_budget - self.decode_bytes for j in self.queue),
             **self.counters, **(self.media_cache.health() if self.media_cache else {})},
-            headers={'X-Media-Remote-Images': '1' if self.remote_images else '0'})
+            headers={'X-Media-Remote-Images': '1' if self.remote_images else '0',
+                     'X-Media-Remote-Videos': '1' if self.remote_animation else '0'})
 
 
 def manage_media_cache(app, cache, services):

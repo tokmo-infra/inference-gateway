@@ -90,6 +90,10 @@ async fn origin(req: Request) -> Response {
     let redirect = |location: &str| reply(302, &[("location", location)], Body::empty());
     let png = || Body::from(STANDARD.decode(PNG).unwrap());
     match req.uri().path() {
+        "/test-image" => reply(200, &[("content-type", "image/png")],
+            Body::from(std::fs::read(std::env::var("SHIM_TEST_PNG").unwrap()).unwrap())),
+        "/test-video" => reply(200, &[("content-type", "video/mp4")],
+            Body::from(std::fs::read(std::env::var("SHIM_TEST_MP4").unwrap()).unwrap())),
         "/png" => reply(200, &[("content-type", "image/x-png; marker=1")], png()),
         "/cdn-webp-label" => reply(200, &[("content-type", "image/webp")], png()),
         "/needs-query" if req.uri().query() == Some("signed=fixture%2Btoken") => {
@@ -1228,6 +1232,90 @@ async fn inline_wrong_raster_label_uses_worker_and_rewrites_unchanged_result() {
             assert_eq!(req["messages"][0]["content"][0]["image_url"],json!({"url":format!("data:{actual};base64,{data}"),"detail":"high"}));
         } else {
             let err = result.unwrap_err();assert_eq!(err.status,400);assert_eq!(err.param.as_deref(),Some("messages[0].content[0]"));
+        }
+    }
+}
+
+
+#[tokio::test]
+async fn media_policy_rejects_disallowed_video_before_io() {
+    use crate::config::{MediaInputs, VideoInput};
+    let mut rules: Rules = serde_json::from_str(include_str!("../../../../../configs/backend-bindings.loopback.json")).unwrap();
+    rules.validate().unwrap();
+    let adapter = Adapter::new(true, true, "/nonexistent-worker", true).unwrap();
+    let scope = "b".repeat(64);
+    let budget = Budget::new(4096 * 1024 * 1024);
+    let mut body = payload(Api::Chat, None, false);
+    body["model"] = json!("kimi-k3.1-pro");
+    let mut inputs = MediaInputs::default();
+    for url in ["https://images.example.test/test-video", "data:video/mp4;base64,AAAA"] {
+        body["messages"][0]["content"][0] = json!({"type":"video_url","video_url":{"url":url}});
+        let e = adapter.transform_with_policy(&mut body, Api::Chat, "worker", Some(inputs), Some(&scope), &mut budget.reservation()).await.unwrap_err();
+        assert_eq!(e.code, "video_not_supported");
+    }
+    inputs.video_inline = VideoInput::Frames;
+    inputs.video_url = VideoInput::Frames;
+    body["messages"][0]["content"].as_array_mut().unwrap().push(json!({"type":"video_url","video_url":{"url":"https://images.example.test/test-video"}}));
+    let e = adapter.transform_with_policy(&mut body, Api::Chat, "worker", Some(inputs), Some(&scope), &mut budget.reservation()).await.unwrap_err();
+    assert_eq!(e.code, "too_many_videos");
+    let ds = rules.backend_bindings.get_mut(MODEL).unwrap();
+    ds.media_inputs.insert("responses".into(), inputs);
+    ds.validate(MODEL).unwrap();
+    inputs.video_inline = VideoInput::Native;
+    ds.media_inputs.insert("responses".into(), inputs);
+    assert!(ds.validate(MODEL).is_err());
+}
+
+#[tokio::test]
+#[ignore = "requires a local Worker with remote media enabled and synthetic fixtures"]
+async fn worker_protocol_matrix() {
+    let rules: Rules = serde_json::from_str(include_str!("../../../../../configs/backend-bindings.loopback.json")).unwrap();
+    let (origin, _server) = fixture_origin(Duration::from_secs(8), MAX_VIDEO_BYTES).await;
+    let mut adapter = Adapter::new(true, true, &std::env::var("SHIM_TEST_SOCKET").unwrap(), true).unwrap();
+    adapter.https.as_mut().unwrap().fixture = Some(origin);
+    let budget = Budget::new(4096 * 1024 * 1024);
+    let video = STANDARD.encode(std::fs::read(std::env::var("SHIM_TEST_MP4").unwrap()).unwrap());
+    let model = "kimi-k3.1-pro";
+    for api in [Api::Chat, Api::Responses, Api::Messages] {
+        for remote in [false, true] {
+            for moving in [false, true] {
+                let root = if api == Api::Responses { "input" } else { "messages" };
+                let mut b = payload(api, remote.then_some("https://images.example.test/test-image"), false);
+                if !remote && !moving {
+                    let png = STANDARD.encode(std::fs::read(std::env::var("SHIM_TEST_PNG").unwrap()).unwrap());
+                    b = serde_json::from_str(&b.to_string().replace(PNG, &png)).unwrap();
+                }
+                b["model"] = json!(model);
+                if moving {
+                    let url = if remote { format!("https://{HOST}/test-video") } else { format!("data:video/mp4;base64,{video}") };
+                    b[root][0]["content"][0] = match api {
+                        Api::Chat => json!({"type":"video_url","video_url":{"url":url}}),
+                        Api::Responses => json!({"type":"input_video","video_url":url}),
+                        _ if remote => json!({"type":"video","source":{"type":"url","url":url}}),
+                        _ => json!({"type":"video","source":{"type":"base64","media_type":"video/mp4","data":video}}),
+                    };
+                }
+                let prompt = if moving { "What colors fill the first and last frame? Reply with two color names." } else { "What color fills this image? Reply with one word." };
+                b[root][0]["content"].as_array_mut().unwrap().push(json!({"type":if api==Api::Responses {"input_text"}else{"text"},"text":prompt}));
+                b[if api==Api::Responses {"max_output_tokens"}else{"max_tokens"}] = json!(512);
+                crate::backends::prepare::request(&mut b,model,api,&rules.backend_bindings[model],"fixture",&[1;32],&adapter,true,&mut budget.reservation()).await.unwrap();
+                let parts = b[root][0]["content"].as_array().unwrap();
+                assert_eq!(parts.last().unwrap()["text"],prompt);
+                assert!(!b.to_string().contains("https://"));
+                if moving && api == Api::Chat {
+                    let output=parts[0]["video_url"]["url"].as_str().unwrap();
+                    assert!(output.starts_with("data:video/mp4;base64,"));
+                    assert_eq!(output.ends_with(&video), !remote);
+                } else {
+                    let typ = match api {Api::Chat=>"image_url", Api::Responses=>"input_image", _=>"image"};
+                    assert_eq!(parts.iter().filter(|p|p["type"]==typ).count(),if moving {8}else{1});
+                }
+                println!("{} remote={remote} video={moving} OK",api.endpoint());
+                if let Ok(dir)=std::env::var("SHIM_TEST_WIRE_DIR") {
+                    let name=format!("{api:?}-{remote}-{moving}.json");
+                    std::fs::write(std::path::Path::new(&dir).join(name), serde_json::to_vec(&b).unwrap()).unwrap();
+                }
+            }
         }
     }
 }

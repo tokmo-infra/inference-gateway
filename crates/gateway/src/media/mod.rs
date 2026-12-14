@@ -9,6 +9,7 @@ const DECODER: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::
     base64::engine::GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
 );
 use crate::{
+    config::{MediaInputs, VideoInput},
     error::ApiError,
     protocol::Api,
     transport::{
@@ -23,6 +24,11 @@ const KIMI_SECONDS: u64 = 210;
 const REMOTE_IMAGE_PROFILE: &str = "remote-ds-v2";
 const REMOTE_KIMI: &str = "remote-kimi-v2";
 const REMOTE_GLM: &str = "remote-glm-v2";
+const REMOTE_VIDEO: &str = "remote-kimi-video-v1";
+const FRAMES: &str = "video-frames-v1";
+const REMOTE_FRAMES: &str = "remote-video-frames-v1";
+const FRAME_MIME: &str = "application/vnd.shim.frames+json";
+const FRAME_LIMIT: usize = 12 * 1024 * 1024;
 const REMOTE_ANIM: &str = "remote-kimi-animation-v2";
 fn remote_still(profile: &str) -> bool { matches!(profile, REMOTE_IMAGE_PROFILE | REMOTE_KIMI | REMOTE_GLM) }
 const DEEPSEEK_INPUT: usize = 128 * 1024 * 1024;
@@ -274,6 +280,40 @@ fn native(mime: &str, kind: &str, profile: &str) -> bool {
             || profile == "deepseek" && mime == "image/gif"
     }
 }
+pub(crate) fn worker_model(model: &str) -> bool {
+    matches!(model,
+            "kimi-k3.1-pro"
+                | "deepseek-v4.1-flash"
+                | "deepseek-v4.1-flash-1017"
+                | "deepseek-4.1-flash"
+                | "glm-5.3-flash"
+    )
+}
+fn kimi_video_type(mime: &str) -> bool {
+    matches!(mime, "video/mp4" | "video/mpeg" | "video/mpg" | "video/mov" | "video/avi"
+        | "video/x-flv" | "video/webm" | "video/wmv" | "video/3gpp")
+}
+fn frame_parts(api: Api, payload: &str, path: &str) -> Result<Vec<Value>> {
+    let invalid = || error("media_worker_invalid_result", 502, path);
+    let frames: Vec<&str> = serde_json::from_str(payload).map_err(|_| invalid())?;
+    if !(1..=8).contains(&frames.len()) { return Err(invalid()); }
+    let note = "Video frames, in chronological order:";
+    let mut parts = vec![json!({"type": if api == Api::Responses {"input_text"} else {"text"}, "text": note})];
+    for frame in frames {
+        let jpeg = STANDARD.decode(frame).map_err(|_| invalid())?;
+        if !https::image_signature("image/jpeg", &jpeg) || !jpeg.ends_with(&[0xff, 0xd9]) {
+            return Err(invalid());
+        }
+        let url = || format!("data:image/jpeg;base64,{frame}");
+        parts.push(match api {
+            Api::Chat => json!({"type":"image_url","image_url":{"url":url()}}),
+            Api::Responses => json!({"type":"input_image","image_url":url(),"detail":"auto"}),
+            Api::Messages => json!({"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":frame}}),
+            Api::CountTokens => return Err(invalid()),
+        });
+    }
+    Ok(parts)
+}
 fn image_type(mime: &str) -> bool {
     matches!(
         mime,
@@ -418,7 +458,7 @@ struct Candidate {
 }
 impl Candidate {
     fn bounded_image_result(&self, deepseek: bool) -> bool {
-        self.download.is_some() || (deepseek && self.kind == "image")
+        self.kind == "image" && (self.download.is_some() || deepseek)
     }
 
     fn url<'a>(&self, body: &'a Value) -> &'a str {
@@ -506,18 +546,18 @@ impl Adapter {
         self
     }
 
-    async fn require_remote_worker(&self, path: &str) -> Result<()> {
+    async fn require_remote_worker(&self, path: &str, video: bool) -> Result<()> {
         let unavailable = || error("media_worker_unavailable", 503, path);
         let response = self
             .client
             .as_ref()
             .ok_or_else(unavailable)?
-            .get("http://media/image/health")
+            .get(if video { "http://media/video/health" } else { "http://media/image/health" })
             .timeout(Duration::from_secs(2))
             .send()
             .await
             .map_err(|_| unavailable())?;
-        let mut capability = response.headers().get_all(REMOTE_IMAGE_CAPABILITY).iter();
+        let mut capability = response.headers().get_all(if video { "x-media-remote-videos" } else { REMOTE_IMAGE_CAPABILITY }).iter();
         if response.status() != 200
             || capability.next().is_none_or(|v| v != "1")
             || capability.next().is_some()
@@ -553,13 +593,14 @@ impl Adapter {
                 .and_then(|s| s.to_str().ok())
                 .unwrap_or("")
                 .to_owned();
-            if !native(&mime, kind, profile)
+            let frames = matches!(profile, FRAMES | REMOTE_FRAMES);
+            if (if frames { mime != FRAME_MIME } else { !native(&mime, kind, profile) })
                 || remote_still(profile)
                     && !matches!(mime.as_str(), "image/png" | "image/jpeg")
             {
                 return Err(invalid());
             }
-            if remote_still(profile) || profile == REMOTE_ANIM {
+            if remote_still(profile) || matches!(profile, REMOTE_ANIM | REMOTE_VIDEO | FRAMES | REMOTE_FRAMES) {
                 let mut changed = res.headers().get_all("x-media-changed").iter();
                 if status != 200
                     || changed.next().is_none_or(|v| v != "1")
@@ -584,7 +625,11 @@ impl Adapter {
                 };
                 return Ok((mime, result, false));
             }
-            let limit = if deepseek_image {
+            let limit = if frames {
+                FRAME_LIMIT
+            } else if profile == REMOTE_VIDEO {
+                crate::models::kimi::MAX_VIDEO_BYTES
+            } else if deepseek_image {
                 DEEPSEEK_IMAGE_RESULT
             } else {
                 OTHER_RESULT_LIMIT
@@ -602,6 +647,9 @@ impl Adapter {
                     return Err(invalid());
                 }
                 payload.extend_from_slice(&chunk);
+            }
+            if frames {
+                return Ok((mime, String::from_utf8(payload).map_err(|_| invalid())?, true));
             }
             let text = tokio::task::spawn_blocking(move || {
                 let _scratch = scratch;
@@ -654,9 +702,11 @@ impl Adapter {
         if kind == "video" && !self.video {
             return Err(error("media_conversion_not_enabled", 400, path));
         }
-        let kimi = profile == "kimi-live-v1";
+        let kimi = matches!(profile, "kimi-live-v1" | FRAMES | REMOTE_FRAMES | REMOTE_VIDEO);
         let deepseek = profile == "deepseek" || remote_still(profile);
-        let limit = if kimi && kind == "video" {
+        let limit = if matches!(profile, REMOTE_VIDEO | REMOTE_FRAMES) {
+            https::MAX_VIDEO_BYTES
+        } else if kimi && kind == "video" {
             crate::models::kimi::MAX_VIDEO_BYTES
         } else if kimi {
             256 * 1024 * 1024
@@ -701,7 +751,7 @@ impl Adapter {
             );
         }
         let base = format!("http://media/{kind}/v1/");
-        let query = if remote_still(profile) || profile == REMOTE_ANIM {
+        let query = if remote_still(profile) || matches!(profile, REMOTE_ANIM | REMOTE_VIDEO | FRAMES | REMOTE_FRAMES) {
             "?wait=1"
         } else {
             "?skip_unchanged=1&wait=1"
@@ -870,6 +920,18 @@ impl Adapter {
         scope: Option<&str>,
         reservation: &mut Reservation,
     ) -> Result<Vec<String>> {
+        self.transform_with_policy(body, api, owner, None, scope, reservation).await
+    }
+
+    pub async fn transform_with_policy(
+        &self,
+        body: &mut Value,
+        api: Api,
+        owner: &str,
+        policy: Option<MediaInputs>,
+        scope: Option<&str>,
+        reservation: &mut Reservation,
+    ) -> Result<Vec<String>> {
         // A native legacy binding retains its backend's media capabilities,
         // including URL inputs. Worker-specific restrictions apply only when
         // this service owns preprocessing.
@@ -878,21 +940,33 @@ impl Adapter {
             return Ok(vec![]);
         }
         let model = body["model"].as_str().unwrap_or("").to_owned();
-        let inline_supported = matches!(
-            model.as_str(),
-            "kimi-k3.1-pro"
-                | "deepseek-v4.1-flash"
-                | "deepseek-v4.1-flash-1017"
-                | "deepseek-4.1-flash"
-                | "glm-5.3-flash"
-        );
+        let inline_supported = worker_model(&model);
         let mut slots = slots(body, api);
+        if let Some(inputs) = policy {
+            for slot in &slots {
+                let part = body.pointer(&slot.pointer).unwrap();
+                let mode = part["type"].as_str().unwrap();
+                let remote = remote_reference(part, url_field(mode)).is_some();
+                if kind(mode) == Some("video") {
+                    let method = if remote { inputs.video_url } else { inputs.video_inline };
+                    if method == VideoInput::Off || !self.video || !slot.user {
+                        return Err(error("video_not_supported", 400, &slot.location));
+                    }
+                    if mode == "video" && !matches!(part["source"]["type"].as_str(), Some("url" | "base64")) {
+                        return Err(error("invalid_media", 400, &slot.location));
+                    }
+                } else if (remote && !inputs.image_url) || (!remote && !inputs.image_inline) {
+                    return Err(error("image_not_supported", 400, &slot.location));
+                }
+            }
+        }
         if remote_only {
             // Keep native inline images, video and their limits on this binding.
             slots.retain(|slot| {
                 let part = body.pointer(&slot.pointer).unwrap();
                 let mode = part["type"].as_str().unwrap();
-                kind(mode) == Some("image") && remote_reference(part, url_field(mode)).is_some()
+                (kind(mode) == Some("image") && remote_reference(part, url_field(mode)).is_some())
+                    || (kind(mode) == Some("video") && policy.is_some())
             });
         }
         let kimi = model == "kimi-k3.1-pro";
@@ -903,6 +977,7 @@ impl Adapter {
             .then_some(self.https.as_ref())
             .flatten();
         let mut remote = std::collections::BTreeMap::new();
+        let mut remote_video = false;
         for (index, slot) in slots.iter().enumerate() {
             let part = body.pointer(&slot.pointer).unwrap();
             let mode = part["type"].as_str().unwrap();
@@ -911,13 +986,18 @@ impl Adapter {
                 continue;
             };
             let path = format!("{}.{field}{suffix}", slot.location);
-            if fetcher.is_none() || kind(mode) != Some("image") {
+            let video = kind(mode) == Some("video");
+            if fetcher.is_none() || (video && policy.is_none()) {
                 return Err(error("media_url_not_supported", 400, &path));
             }
-            if remote.len() == https::MAX_IMAGES {
+            if video && remote_video {
+                return Err(error("too_many_videos", 400, &slot.location));
+            }
+            if !video && remote.len() - usize::from(remote_video) == https::MAX_IMAGES {
                 return Err(error("too_many_media_urls", 413, &path));
             }
             let url = url.ok_or_else(|| error("invalid_media", 400, &path))?;
+            remote_video |= video;
             remote.insert(index, (https::target(url, None, &path)?, path));
         }
         if slots.is_empty() || !inline_supported {
@@ -928,7 +1008,9 @@ impl Adapter {
             .filter(|_| self.client.is_some())
             .ok_or_else(|| error("media_worker_unavailable", 503, ""))?;
         let video_supported = glm || kimi && api == Api::Chat;
-        let mut videos = 0;
+        let method = policy.map(|p| if remote_video { p.video_url } else { p.video_inline });
+        let frames = method == Some(VideoInput::Frames);
+        let mut videos = usize::from(remote_video);
         let mut candidates = Vec::new();
         let mut largest_inline = 0;
         let has_remote = !remote.is_empty();
@@ -982,28 +1064,12 @@ impl Adapter {
                 .filter(|u| u.len() != offset)
                 .ok_or_else(|| error("invalid_media", 400, &slot.location))?;
             if kind == "video" {
-                if !video_supported {
+                if !video_supported && !frames {
                     return Err(error("video_not_supported", 400, &slot.location));
                 }
-                let allowed = if glm {
-                    matches!(
-                        mime.as_str(),
-                        "video/mp4" | "video/mov" | "video/x-matroska" | "video/webm"
-                    )
-                } else {
-                    matches!(
-                        mime.as_str(),
-                        "video/mp4"
-                            | "video/mpeg"
-                            | "video/mpg"
-                            | "video/mov"
-                            | "video/avi"
-                            | "video/x-flv"
-                            | "video/webm"
-                            | "video/wmv"
-                            | "video/3gpp"
-                    )
-                };
+                let allowed = if glm && !frames {
+                    matches!(mime.as_str(), "video/mp4" | "video/mov" | "video/x-matroska" | "video/webm")
+                } else { kimi_video_type(&mime) };
                 if !allowed || glm && api != Api::Chat && !slot.user {
                     return Err(error("unsupported_media_type", 400, &slot.location));
                 }
@@ -1036,8 +1102,10 @@ impl Adapter {
                 download: None,
             });
         }
-        let scratch = if (deepseek && !candidates.is_empty()) || has_remote {
-            let input_scratch = if has_remote {
+        let scratch = if (deepseek && !candidates.is_empty()) || has_remote || (frames && videos != 0) {
+            let input_scratch = if remote_video {
+                largest_inline.max(https::VIDEO_SCRATCH)
+            } else if has_remote {
                 largest_inline.max(https::REQUEST_SCRATCH)
             } else {
                 largest_inline
@@ -1047,7 +1115,10 @@ impl Adapter {
             let mut max_result_scratch = DEEPSEEK_RESULT_SCRATCH;
             let mut outputs = 0usize;
             for candidate in &candidates {
-                let wire = if candidate.bounded_image_result(deepseek) {
+                let wire = if candidate.kind == "video" && frames {
+                    max_result_scratch = max_result_scratch.max(4 * FRAME_LIMIT);
+                    FRAME_LIMIT + 4096
+                } else if candidate.bounded_image_result(deepseek) {
                     DEEPSEEK_IMAGE_WIRE
                 } else {
                     max_result_scratch = OTHER_RESULT_SCRATCH;
@@ -1063,12 +1134,13 @@ impl Adapter {
         } else {
             None
         };
-        if let Some((_, path)) = candidates
-            .iter()
-            .find_map(|candidate| candidate.download.as_ref())
-        {
-            self.require_remote_worker(path).await?;
+        for kind in ["image", "video"] {
+            if let Some((_, path)) = candidates.iter().filter(|c| c.kind == kind)
+                .find_map(|c| c.download.as_ref()) {
+                self.require_remote_worker(path, kind == "video").await?;
+            }
         }
+        let mut frame_replacement = None;
         let mut rewrites = std::collections::BTreeMap::<(String, String), usize>::new();
         let mut candidates = candidates.into_iter().peekable();
         let mut prefetched = None;
@@ -1109,7 +1181,10 @@ impl Adapter {
                 None
             };
             let url = if let Some((target, path)) = &current.download {
-                let (mime, bytes) = fetcher.unwrap().fetch(target.clone(), path).await?;
+                let fetcher = fetcher.unwrap();
+                let (mime, bytes) = if current.kind == "video" {
+                    fetcher.fetch_kind(target.clone(), path, true).await?
+                } else { fetcher.fetch(target.clone(), path).await? };
                 let prefix = if current.bare {
                     String::new()
                 } else {
@@ -1139,7 +1214,11 @@ impl Adapter {
             let path = download
                 .as_ref()
                 .map_or(slot.location.as_str(), |(_, path)| path.as_str());
-            let profile = if download.is_some() {
+            let profile = if kind == "video" && frames {
+                if download.is_some() { REMOTE_FRAMES } else { FRAMES }
+            } else if kind == "video" && download.is_some() {
+                REMOTE_VIDEO
+            } else if download.is_some() {
                 if kimi { REMOTE_KIMI } else if glm { REMOTE_GLM } else { REMOTE_IMAGE_PROFILE }
             } else if kimi {
                 "kimi-live-v1"
@@ -1206,7 +1285,8 @@ impl Adapter {
                 .as_ref()
                 .is_err_and(|e| e.code == "media_is_animated")
                 && kimi
-                && video_supported
+                && video_supported && api == Api::Chat
+                && policy.is_none_or(|p| if download.is_some() { p.video_url == VideoInput::Native } else { p.video_inline == VideoInput::Native })
                 && self.video;
             let (out_mime, out, changed) = if animated {
                 videos += 1;
@@ -1233,6 +1313,11 @@ impl Adapter {
             } else {
                 result?
             };
+            if out_mime == FRAME_MIME {
+                frame_replacement = Some((slot.pointer.clone(), frame_parts(api, &out, path)?));
+                *rewrites.entry((declared, "ordered_frames".into())).or_default() += 1;
+                continue;
+            }
             let unchanged = out.as_str() == &*url && !changed;
             drop(url);
             let rewritten = !unchanged || declared != out_mime;
@@ -1267,6 +1352,13 @@ impl Adapter {
             if rewritten {
                 *rewrites.entry((declared, out_mime)).or_default() += 1;
             }
+        }
+        // Expand last so later parts keep their original JSON pointers during conversion.
+        if let Some((pointer, parts)) = frame_replacement {
+            let (parent, index) = pointer.rsplit_once('/').ok_or_else(ApiError::backend)?;
+            let index: usize = index.parse().map_err(|_| ApiError::backend())?;
+            let content = body.pointer_mut(parent).and_then(Value::as_array_mut).ok_or_else(ApiError::backend)?;
+            content.splice(index..=index, parts);
         }
         Ok(rewrites
             .into_iter()

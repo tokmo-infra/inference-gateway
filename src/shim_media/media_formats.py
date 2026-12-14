@@ -4,6 +4,13 @@ import hashlib
 POLICY = 'shim-media-v5'
 REMOTE_IMAGE_PROFILE = 'remote-image-v1'
 REMOTE_DS, REMOTE_KIMI, REMOTE_GLM = 'remote-ds-v2', 'remote-kimi-v2', 'remote-glm-v2'
+KIMI_REMOTE_VIDEO = 'remote-kimi-video-v1'
+VIDEO_FRAMES = 'video-frames-v1'
+REMOTE_FRAMES = 'remote-video-frames-v1'
+VIDEO_FRAME_MIME = 'application/vnd.shim.frames+json'
+VIDEO_FRAME_PROFILES = frozenset({VIDEO_FRAMES, REMOTE_FRAMES})
+REMOTE_VIDEOS = frozenset({KIMI_REMOTE_VIDEO, REMOTE_FRAMES})
+REMOTE_VIDEO_INPUT = 128 * 2**20
 REMOTE_ANIM = 'remote-kimi-animation-v2'
 REMOTE_STILLS = frozenset({REMOTE_IMAGE_PROFILE, REMOTE_DS, REMOTE_KIMI, REMOTE_GLM})
 DEEPSEEK_IMAGE_PROFILES = REMOTE_STILLS | {'deepseek'}
@@ -44,7 +51,7 @@ def upload_digest(kind, profile, scope, mime):
 
 # The worker decides if native bytes are already within the selected profile.
 IMAGE_PROFILES = REMOTE_STILLS | frozenset({'default', 'kimi', 'kimi-live-v1', 'deepseek', REMOTE_IMAGE_PROFILE, 'glm-image-v1'})
-VIDEO_PROFILES = frozenset({REMOTE_ANIM, 'default', 'kimi-live-v1', 'glm-video-v1'})
+VIDEO_PROFILES = REMOTE_VIDEOS | VIDEO_FRAME_PROFILES | frozenset({REMOTE_ANIM, 'default', 'kimi-live-v1', 'glm-video-v1'})
 GLM_VIDEO = frozenset({'video/mp4','video/mov','video/x-matroska','video/webm'})
 VIDEO_INPUT = 150 * 2**20
 IMAGE_LIMIT = 4 * 2**20
@@ -75,6 +82,7 @@ ALIASES = {
 # No published vendor limits exist for these codec operations. These values
 # come from the verified production K31 Router, now executed only in Worker.
 KIMI_PROFILE = 'kimi-live-v1'
+KIMI_JOBS = REMOTE_VIDEOS | VIDEO_FRAME_PROFILES | {KIMI_PROFILE}
 KIMI_INPUT = 256 * 2**20  # Image admission and codec workspace budget.
 KIMI_VIDEO_INPUT = 100 * 2**20  # Source file bytes before Base64 encoding.
 KIMI_PIXELS = 178_956_970

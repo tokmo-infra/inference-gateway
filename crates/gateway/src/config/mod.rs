@@ -14,6 +14,26 @@ pub enum Target {
     Dynamo,
 }
 
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoInput {
+    #[default]
+    Off,
+    Native,
+    Frames,
+}
+
+/// An explicitly configured endpoint is an allowlist. Omitted endpoints keep
+/// their existing backend contract, including native inline video on K31 Chat.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MediaInputs {
+    pub image_inline: bool,
+    pub image_url: bool,
+    pub video_inline: VideoInput,
+    pub video_url: VideoInput,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Binding {
     pub target: Target,
@@ -23,6 +43,8 @@ pub struct Binding {
     pub namespace: String,
     pub endpoints: Vec<String>,
     pub media_owner: Option<String>,
+    #[serde(default)]
+    pub media_inputs: std::collections::BTreeMap<String, MediaInputs>,
     #[serde(default)]
     pub router_media_disabled: bool,
     pub responses_history: Option<String>,
@@ -179,6 +201,19 @@ impl Binding {
             || (self.target != Target::Legacy && self.media_owner() != "worker")
         {
             return Err("contract bindings require Shim-owned media".into());
+        }
+        for (endpoint, inputs) in &self.media_inputs {
+            if !self.endpoints.contains(endpoint) || endpoint == "messages/count_tokens"
+                || self.media_owner() == "backend"
+                || !crate::media::worker_model(model)
+            {
+                return Err(format!("{model}: unsupported media_inputs endpoint {endpoint}"));
+            }
+            if [inputs.video_inline, inputs.video_url].contains(&VideoInput::Native)
+                && !(model == "kimi-k3.1-pro" && endpoint == "chat/completions" && self.target == Target::Router)
+            {
+                return Err(format!("{model}: native video requires K31 Router Chat"));
+            }
         }
         if self.media_owner() == "worker"
             && (self.target == Target::Legacy

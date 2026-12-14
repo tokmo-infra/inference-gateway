@@ -300,16 +300,21 @@ pub async fn request_scoped(
                 body["reasoning"]["summary"] = json!("auto");
             }
         }
-        media_wire(body, api, true, binding.dynamo_chat_video)?;
+        // Explicit video policies are applied before Dynamo validates the wire
+        // format. The backend sees only image parts for a frames binding.
+        if !binding.media_inputs.contains_key(api.endpoint()) {
+            media_wire(body, api, true, binding.dynamo_chat_video)?;
+        }
     }
     // Conversions depend on the submitted bytes and codec policy, not the caller.
     // The Worker includes kind, profile, policy version and MIME in its digest.
     // Keep this deployment-local domain separate from history and model routing.
     let worker_scope = opaque_id(scope.key, "shared-media-conversions/v1", &[]);
-    let transform = media.transform(
+    let transform = media.transform_with_policy(
         body,
         api,
         binding.media_owner(),
+        binding.media_inputs.get(api.endpoint()).copied(),
         Some(&worker_scope[3..]),
         reservation,
     );
@@ -325,7 +330,7 @@ pub async fn request_scoped(
     } else {
         transform.await?
     };
-    if dynamo && !rewrites.is_empty() {
+    if dynamo && (!rewrites.is_empty() || binding.media_inputs.contains_key(api.endpoint())) {
         media_wire(body, api, true, binding.dynamo_chat_video)?;
     }
     labels.extend(rewrites);

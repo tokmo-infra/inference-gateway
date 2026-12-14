@@ -56,3 +56,18 @@ Rust 统一入口只对 `dynamo-contract` 的出站 `X-Tenant-ID` 应用此策�
 同一主机的旧入口保持监听，新 Rust 先在独立端口运行，两者使用独立的账本、失败目录和历史写入目录。对已验收的端口，只改变**新 TCP 连接**的去向；已建立的连接、包括随后复用的请求，仍交给原进程。不得据一次在途数为零就停止它。持续确认旧入口不再得到新连接、可复用连接及在途均为零、SSE 已结束、账本和历史均已落盘，才可退役。回退同样只改变新连接的去向，并保留已签发历史的权威写入端。只有在另外的维护交接中才考虑转移主机角色。
 
 私网入口可以按审核过的单个直连来源兼容旧客户端。每个来源的允许路径、模型和额度须显式列出；生产与测试使用各自的策略。不将源地址、客户端自报凭据或渠道头视作已认证的终端用户。匿名兼容仅用于无需服务器保存上下文的调用；客户端携完整上下文可发起新请求，需要靠服务端保存并按 ID 续写的客户端要单独验收。旧的 allow_keyless_src 策略会产生稳定的调用方作用域，不适用于多个不可信调用方共用的匿名出口。公网 TLS 继续使用原 caller 策略。
+
+
+### 按模型和协议配置媒体输入
+
+在对应的 `backend_bindings.<model>.media_inputs` 下按 endpoint 配置。未配置的 endpoint 延续原有能力；配置后为白名单，缺省布尔值为 false、视频模式为 off。仅支持已启用的业务 endpoint，不扩展 count_tokens。生产 Kimi K3.1 对应示例见 configs/backend-bindings.loopback.json。
+
+    "media_inputs": {
+      "chat/completions": {"image_inline":true,"image_url":true,"video_inline":"native","video_url":"native"},
+      "responses": {"image_inline":true,"image_url":true,"video_inline":"frames","video_url":"frames"},
+      "messages": {"image_inline":true,"image_url":true,"video_inline":"frames","video_url":"frames"}
+    }
+
+- native 仅用于 K31 Router Chat。外链视频先在隔离 Worker 重编码为 MP4。frames 是通用的画面兼容模式：每请求一个视频，按时间顺序取至多 8 张 JPEG，不含音频，可能漏掉短暂画面。可按 endpoint 将 video_url 或 video_inline 单独设为 off。不要为未经验证的后端配置 native。
+- Chat 使用 video_url.url；Responses 使用 input_video.video_url；Messages 使用 video.source（type=url、url，或 type=base64、media_type、data）。Chat/Responses 内嵌输入使用 data:video/mp4;base64,...。图片对应 image_url、input_image 和 image。外链只允许直接返回媒体的公网 HTTPS 域名，443 端口。每请求最多 8 个图片链接，每图 16 MiB，视频链接 128 MiB。仍受下载时间、内容类型、像素与转码预算约束。
+- K31 内嵌视频原文件最多 100 MiB，整个入口 JSON 最多 150,000,000 字节，另受调用方、前置代理和 New API 限制。外链上限仅适用于被原样转发的 URL。须开启 SHIM_MEDIA_ENABLE、SHIM_MEDIA_ENABLE_VIDEO 和 SHIM_MEDIA_REMOTE_IMAGES，并部署支持新配置的隔离 Worker。先更新 Worker，再发布新网关及规则。外链和内嵌、抽帧及原生结果各有独立缓存键。

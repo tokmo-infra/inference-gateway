@@ -3,7 +3,9 @@
 These are service admission limits, not model sampling. The engine retains its
 pinned processor. Keeping native bytes avoids unnecessary second sampling.
 """
+import base64
 import io
+import json
 import math
 import os
 import shutil
@@ -13,7 +15,7 @@ from fractions import Fraction
 from pathlib import Path
 
 import av
-from .media_formats import KIMI_PIXELS, KIMI_FFMPEG_SECONDS, KIMI_VIDEO_INPUT
+from .media_formats import KIMI_PIXELS, KIMI_FFMPEG_SECONDS, KIMI_VIDEO_INPUT, REMOTE_VIDEO_INPUT
 
 MIB = 1024 * 1024
 VIDEO_BYTES = KIMI_VIDEO_INPUT
@@ -91,9 +93,11 @@ def inspect_video(raw, demuxer="mov"):
         raise MediaPolicyError("Cannot read the MP4 video stream") from e
 
 
-def normalize_video(raw, budget, *, native=True, demuxer="mov", spool=None):
-    if len(raw) > KIMI_VIDEO_INPUT:
-        raise MediaPolicyError("Source video exceeds the 100 MiB limit")
+def normalize_video(raw, budget, *, native=True, demuxer="mov", spool=None, remote=False):
+    if len(raw) > (REMOTE_VIDEO_INPUT if remote else KIMI_VIDEO_INPUT):
+        raise MediaPolicyError("Source video exceeds the input limit")
+    # External containers must never reach the inference backend unmodified.
+    native = native and not remote
     w, h, duration, fps, frames = inspect_video(raw, demuxer)
     per_chunk = native_cells(w, h, 16384)
     native_n = min(
@@ -205,3 +209,27 @@ def normalize_video(raw, budget, *, native=True, demuxer="mov", spool=None):
     raise MediaPolicyError(
         "Could not fit the complete video into the configured budget"
     )
+
+
+def response_frames(normalized):
+    """Sample only our own bounded, constant-frame-rate MP4, including both ends."""
+    with av.open(io.BytesIO(normalized), format='mov', options={'enable_drefs': '0'}) as movie:
+        stream = movie.streams.video[0]
+        stream.thread_count = 1
+        count = stream.frames
+        if not 1 <= count <= MAX_VIDEO_FRAMES:
+            raise MediaPolicyError('Invalid normalized frame count')
+        n = min(8, count)
+        indices = {round(i * (count - 1) / max(1, n - 1)) for i in range(n)}
+        frames = []
+        for i, frame in enumerate(movie.decode(stream)):
+            if i not in indices:
+                continue
+            image = frame.to_image()
+            image.thumbnail((768, 768))
+            buf = io.BytesIO()
+            image.save(buf, format='JPEG', quality=86)
+            frames.append(base64.b64encode(buf.getvalue()).decode('ascii'))
+        if len(frames) != n:
+            raise MediaPolicyError('Incomplete video frames')
+        return json.dumps(frames, separators=(',', ':')).encode('ascii')

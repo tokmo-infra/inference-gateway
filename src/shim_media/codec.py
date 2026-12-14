@@ -14,7 +14,8 @@ import pillow_heif
 from .media_formats import (ANIM_TYPES, IMAGE_LIMIT, IMAGE_PROFILES, IMAGE_TYPES, NATIVE_IMAGES,
                            VIDEO_PROFILES, VIDEO_TYPES, KIMI_PROFILE, KIMI_PIXELS, KIMI_INPUT,
                            DEEPSEEK_PIXELS, DEEPSEEK_MAX_EDGE, REMOTE_IMAGE_PROFILE,
-                           DEEPSEEK_IMAGE_PROFILES, HTTP_IMAGE_TYPES, REMOTE_STILLS, REMOTE_PIXELS, REMOTE_ANIM)
+                           DEEPSEEK_IMAGE_PROFILES, HTTP_IMAGE_TYPES, REMOTE_STILLS, REMOTE_PIXELS, REMOTE_ANIM,
+                           REMOTE_VIDEOS, KIMI_JOBS, VIDEO_FRAME_PROFILES, VIDEO_FRAME_MIME)
 from .video_preprocess import PROFILE as GLM_FRAMES, MIME as GLM_FRAMES_MIME, VideoError, preprocess_video
 
 MIB = 1024 * 1024
@@ -258,12 +259,16 @@ def probe(ffmpeg, source):
 
 
 def moving(mime, src, dst, scratch, ffmpeg, profile='default'):
-    if profile == KIMI_PROFILE and mime in VIDEO_TYPES:
-        from .kimi_video import normalize_video, MediaPolicyError, VIDEO_TOKENS
+    if profile in KIMI_JOBS and mime in VIDEO_TYPES:
+        from .kimi_video import normalize_video, response_frames, MediaPolicyError, VIDEO_TOKENS
         raw = src.read_bytes()
         try:
-            normalized, out_mime, _ = normalize_video(raw, VIDEO_TOKENS, native=mime == 'video/mp4',
+            normalized, out_mime, _ = normalize_video(raw, VIDEO_TOKENS, native=profile == KIMI_PROFILE and mime == 'video/mp4',
+                remote=profile in REMOTE_VIDEOS,
                 demuxer=mpeg_demuxer(src) if VIDEO_TYPES[mime] == 'mpeg' else VIDEO_TYPES[mime], spool=dst.parent)
+            if profile in VIDEO_FRAME_PROFILES:
+                dst.write_bytes(response_frames(normalized))
+                return VIDEO_FRAME_MIME, True
         except MediaPolicyError as exc:
             raise MediaError('invalid_or_oversized_video') from exc
         if normalized is raw:

@@ -33,7 +33,28 @@ impl ApiError {
         }
     }
 
+    // Use the public status after classification: an upstream auth failure is
+    // a gateway failure, not an authentication error for the caller.
+    pub fn messages_type(&self) -> &'static str {
+        match self.status {
+            401 => "authentication_error",
+            402 => "billing_error",
+            403 => "permission_error",
+            404 => "not_found_error",
+            409 => "conflict_error",
+            413 => "request_too_large",
+            429 => "rate_limit_error",
+            504 => "timeout_error",
+            529 => "overloaded_error",
+            400..=499 => "invalid_request_error",
+            _ => "api_error",
+        }
+    }
+
     pub fn envelope(&self, messages: bool) -> Value {
+        if messages {
+            return json!({"type":"error", "error":{"type":self.messages_type(),"message":self.message}});
+        }
         let kind = if self.status == 429 {
             "rate_limit_error"
         } else if self.status >= 500 {
@@ -43,17 +64,6 @@ impl ApiError {
         };
         let error =
             json!({"type": kind, "code": self.code, "message": self.message, "param": self.param});
-        if messages {
-            let typ = if self.code == "not_found" {
-                "not_found_error"
-            } else if kind == "server_error" {
-                "api_error"
-            } else {
-                kind
-            };
-            json!({"type":"error", "error":{"type":typ,"message":self.message}})
-        } else {
-            json!({"error":error})
-        }
+        json!({"error":error})
     }
 }

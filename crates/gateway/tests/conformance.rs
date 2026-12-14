@@ -108,8 +108,17 @@ fn wire_errors_usage_and_fragmented_streams_match_reference() {
         .read_to_string(&mut data)
         .unwrap();
     for (i, line) in data.lines().enumerate() {
-        let row: Value = serde_json::from_str(line).unwrap();
+        let mut row: Value = serde_json::from_str(line).unwrap();
         let api = Api::from_endpoint(row["api"].as_str().unwrap_or("responses")).unwrap();
+        // The frozen Python reference predates the public Messages contract.
+        // Only these two HTTP error types differ; compare the full wire body.
+        if api == Api::Messages && row["op"] == "error" {
+            match row["expected"]["status"].as_u64() {
+                Some(413) => row["expected"]["body"]["error"]["type"] = json!("request_too_large"),
+                Some(504) => row["expected"]["body"]["error"]["type"] = json!("timeout_error"),
+                _ => {}
+            }
+        }
         let result: Result<Value, String> = match row["op"].as_str().unwrap() {
             "error" => {
                 let c = errors::from_body(

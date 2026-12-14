@@ -340,27 +340,22 @@ pub fn sanitize_event(value: &mut Value) {
             e.get("message").map(string).unwrap_or_default()
         };
         if value.get("type").and_then(Value::as_str) == Some("error") {
-            let c = stream_class(code(&[field(e, "code")]), &[field(e, "type")], &message);
+            let status = code(&[field(e, "code")]).or_else(|| {
+                (field(e, "type") == "timeout_error").then_some(504)
+            });
+            let c = stream_class(status, &[field(e, "type")], &message);
             let (kind, message) = if field(e, "type")
                 .as_str()
                 .is_some_and(|s| s.eq_ignore_ascii_case("overloaded_error"))
                 || c.class == "unavailable"
+                || c.error.status == 529
             {
                 (
                     "overloaded_error",
                     "The service is overloaded. Please retry shortly.".into(),
                 )
             } else {
-                (
-                    match c.class {
-                        "context" | "param" | "invalid" | "client" => "invalid_request_error",
-                        "not_found" => "not_found_error",
-                        "too_large" => "request_too_large",
-                        "busy" => "rate_limit_error",
-                        _ => "api_error",
-                    },
-                    c.error.message,
-                )
+                (c.error.messages_type(), c.error.message)
             };
             value["error"] = json!({"type":kind,"message":message});
         } else {
@@ -461,6 +456,31 @@ mod tests {
         assert_eq!(error.param.as_deref(), Some("messages[2].tool_calls[1].function.arguments"));
         assert!(!error.message.contains("private"));
         assert_ne!(classify_http(Api::Responses, &body).error.code, "invalid_tool_arguments");
+    }
+
+    #[test]
+    fn messages_http_and_stream_errors_use_public_status_without_leaking_backend_data() {
+        for (status, kind) in [
+            (401, "api_error"), (403, "api_error"), (404, "not_found_error"),
+            (409, "conflict_error"), (413, "request_too_large"), (429, "rate_limit_error"),
+            (504, "timeout_error"), (529, "overloaded_error"),
+        ] {
+            let error = classify(status, "private").error;
+            assert_eq!(error.envelope(true)["error"]["type"], kind);
+            let mut event = json!({"type":"error","error":{"code":status,"message":"private"}});
+            sanitize_event(&mut event);
+            assert_eq!(event["error"]["type"], kind);
+            assert!(!event.to_string().contains("private"));
+        }
+        let mut event = json!({"type":"error","error":{"type":"timeout_error","message":"private"}});
+        sanitize_event(&mut event);
+        assert_eq!(event["error"]["type"], "timeout_error");
+        let mut error = ApiError::invalid("image", "invalid image");
+        for (status, kind) in [(401, "authentication_error"), (402, "billing_error"), (403, "permission_error"), (413, "request_too_large")] {
+            error.status = status;
+            assert_eq!(error.envelope(true)["error"]["type"], kind);
+            assert_eq!(error.envelope(false)["error"]["type"], "invalid_request_error");
+        }
     }
 
     #[test]

@@ -31,6 +31,8 @@ const FRAME_MIME: &str = "application/vnd.shim.frames+json";
 const FRAME_LIMIT: usize = 12 * 1024 * 1024;
 const REMOTE_ANIM: &str = "remote-kimi-animation-v2";
 fn remote_still(profile: &str) -> bool { matches!(profile, REMOTE_IMAGE_PROFILE | REMOTE_KIMI | REMOTE_GLM) }
+const GLM_INLINE: &str = "glm-inline-v2";
+const VIDEO_INPUT: usize = 150 << 20;
 const DEEPSEEK_INPUT: usize = 128 * 1024 * 1024;
 const DEEPSEEK_IMAGE_RESULT: usize = 4 * 1024 * 1024;
 // Account for base64 plus the MIME prefix and the rewritten JSON fields.
@@ -582,7 +584,7 @@ impl Adapter {
         if status == 204 || status == 200 {
             let invalid = || error("media_worker_invalid_result", 502, path);
             let deepseek_image =
-                kind == "image" && (profile == "deepseek" || remote_still(profile));
+                kind == "image" && (matches!(profile, "deepseek" | GLM_INLINE) || remote_still(profile));
             let mime = res
                 .headers()
                 .get(if status == 204 {
@@ -595,7 +597,7 @@ impl Adapter {
                 .to_owned();
             let frames = matches!(profile, FRAMES | REMOTE_FRAMES);
             if (if frames { mime != FRAME_MIME } else { !native(&mime, kind, profile) })
-                || remote_still(profile)
+                || (remote_still(profile) || profile == GLM_INLINE)
                     && !matches!(mime.as_str(), "image/png" | "image/jpeg")
             {
                 return Err(invalid());
@@ -703,15 +705,13 @@ impl Adapter {
             return Err(error("media_conversion_not_enabled", 400, path));
         }
         let kimi = matches!(profile, "kimi-live-v1" | FRAMES | REMOTE_FRAMES | REMOTE_VIDEO);
-        let deepseek = profile == "deepseek" || remote_still(profile);
-        let limit = if matches!(profile, REMOTE_VIDEO | REMOTE_FRAMES) {
-            https::MAX_VIDEO_BYTES
-        } else if kimi && kind == "video" {
-            crate::models::kimi::MAX_VIDEO_BYTES
+        let deepseek = matches!(profile, "deepseek" | GLM_INLINE) || remote_still(profile);
+        let limit = if kimi && kind == "video" {
+            VIDEO_INPUT
         } else if kimi {
             256 * 1024 * 1024
         } else if remote_still(profile) || profile == REMOTE_ANIM {
-            https::MAX_BYTES
+            DEEPSEEK_INPUT
         } else if deepseek {
             DEEPSEEK_INPUT
         } else if kind == "image" {
@@ -942,12 +942,20 @@ impl Adapter {
         let model = body["model"].as_str().unwrap_or("").to_owned();
         let inline_supported = worker_model(&model);
         let mut slots = slots(body, api);
+        let limits = policy.and_then(|inputs| inputs.limits);
+        let mut remaining = limits.map_or(usize::MAX, |l| l.total_mib << 20);
         if let Some(inputs) = policy {
+            let mut images = 0;
+            let mut videos = 0;
             for slot in &slots {
                 let part = body.pointer(&slot.pointer).unwrap();
                 let mode = part["type"].as_str().unwrap();
                 let remote = remote_reference(part, url_field(mode)).is_some();
                 if kind(mode) == Some("video") {
+                    videos += 1;
+                    if limits.is_some_and(|l| videos > l.max_videos) {
+                        return Err(error("too_many_videos", 400, &slot.location));
+                    }
                     let method = if remote { inputs.video_url } else { inputs.video_inline };
                     if method == VideoInput::Off || !self.video || !slot.user {
                         return Err(error("video_not_supported", 400, &slot.location));
@@ -955,12 +963,19 @@ impl Adapter {
                     if mode == "video" && !matches!(part["source"]["type"].as_str(), Some("url" | "base64")) {
                         return Err(error("invalid_media", 400, &slot.location));
                     }
-                } else if (remote && !inputs.image_url) || (!remote && !inputs.image_inline) {
-                    return Err(error("image_not_supported", 400, &slot.location));
+                } else {
+                    images += 1;
+                    if limits.is_some_and(|l| images > l.max_images) {
+                        return Err(error("too_many_images", 413, &slot.location));
+                    }
+                    if (remote && !inputs.image_url) || (!remote && !inputs.image_inline) {
+                        return Err(error("image_not_supported", 400, &slot.location));
+                    }
                 }
             }
         }
-        if remote_only {
+        let glm_inline = model == "glm-5.3-flash" && limits.is_some();
+        if remote_only && !glm_inline {
             // Keep native inline images, video and their limits on this binding.
             slots.retain(|slot| {
                 let part = body.pointer(&slot.pointer).unwrap();
@@ -993,7 +1008,7 @@ impl Adapter {
             if video && remote_video {
                 return Err(error("too_many_videos", 400, &slot.location));
             }
-            if !video && remote.len() - usize::from(remote_video) == https::MAX_IMAGES {
+            if limits.is_none() && !video && remote.len() - usize::from(remote_video) == https::MAX_IMAGES {
                 return Err(error("too_many_media_urls", 413, &path));
             }
             let url = url.ok_or_else(|| error("invalid_media", 400, &path))?;
@@ -1040,6 +1055,7 @@ impl Adapter {
                     return Err(error("invalid_media", 400, &slot.location));
                 }
                 if media["type"] != "base64" {
+                    if limits.is_some() { return Err(error("invalid_media", 400, &slot.location)); }
                     continue;
                 }
                 let declared = media["media_type"].as_str().unwrap_or("");
@@ -1086,6 +1102,17 @@ impl Adapter {
                 mime
             };
             let encoded = url.len() - offset;
+            if let Some(l) = limits {
+                let size = decoded_base64_len(&url[offset..])
+                    .ok_or_else(|| error("invalid_media", 400, &slot.location))?;
+                let single = if kind == "video" { l.video_mib } else { l.image_mib } << 20;
+                if size > remaining.min(single) {
+                    return Err(error("media_too_large", 413, &slot.location));
+                }
+                remaining -= size;
+            } else if kind == "video" && kimi && decoded_base64_len(&url[offset..]).is_some_and(|n| n > crate::models::kimi::MAX_VIDEO_BYTES) {
+                return Err(error("media_too_large", 413, &slot.location));
+            }
             if deepseek && encoded > 4 * DEEPSEEK_INPUT.div_ceil(3) {
                 return Err(error("media_too_large", 413, &slot.location));
             }
@@ -1102,8 +1129,16 @@ impl Adapter {
                 download: None,
             });
         }
-        let scratch = if (deepseek && !candidates.is_empty()) || has_remote || (frames && videos != 0) {
-            let input_scratch = if remote_video {
+        let image_cap = limits.map_or(https::MAX_BYTES, |l| l.image_mib << 20);
+        let video_cap = limits.map_or(https::MAX_VIDEO_BYTES, |l| l.video_mib << 20);
+        let bounded = deepseek || glm_inline;
+        // Native K31 inline jobs already have the ingress reservation. Do not
+        // charge a 256 MiB conversion result up front for every small JPEG.
+        let scratch = if (bounded && !candidates.is_empty()) || has_remote || (frames && videos != 0) {
+            let input_scratch = if has_remote && limits.is_some() {
+                let raw = remaining.min(if remote_video { image_cap.max(video_cap) } else { image_cap });
+                largest_inline.max(2 * raw + 4 * raw.div_ceil(3))
+            } else if remote_video {
                 largest_inline.max(https::VIDEO_SCRATCH)
             } else if has_remote {
                 largest_inline.max(https::REQUEST_SCRATCH)
@@ -1118,7 +1153,7 @@ impl Adapter {
                 let wire = if candidate.kind == "video" && frames {
                     max_result_scratch = max_result_scratch.max(4 * FRAME_LIMIT);
                     FRAME_LIMIT + 4096
-                } else if candidate.bounded_image_result(deepseek) {
+                } else if candidate.bounded_image_result(bounded) {
                     DEEPSEEK_IMAGE_WIRE
                 } else {
                     max_result_scratch = OTHER_RESULT_SCRATCH;
@@ -1129,6 +1164,9 @@ impl Adapter {
             let scratch = input_scratch
                 .checked_add(max_result_scratch)
                 .ok_or_else(overloaded)?;
+            // Unified requests charge actual retained results, not 600 worst-case
+            // buffers. Scratch still covers the active codec result and encoding.
+            if limits.is_some() { outputs = 0; }
             reservation.grow(outputs.checked_add(scratch).ok_or_else(overloaded)?)?;
             Some(Arc::new(reservation.split_off(scratch)))
         } else {
@@ -1164,7 +1202,7 @@ impl Adapter {
                 .ok()
                 .and_then(|permit| {
                     let extra = if scratch.is_some() {
-                        let result = if next.bounded_image_result(deepseek) {
+                        let result = if next.bounded_image_result(bounded) {
                             DEEPSEEK_RESULT_SCRATCH
                         } else {
                             OTHER_RESULT_SCRATCH
@@ -1182,9 +1220,10 @@ impl Adapter {
             };
             let url = if let Some((target, path)) = &current.download {
                 let fetcher = fetcher.unwrap();
-                let (mime, bytes) = if current.kind == "video" {
-                    fetcher.fetch_kind(target.clone(), path, true).await?
-                } else { fetcher.fetch(target.clone(), path).await? };
+                let video = current.kind == "video";
+                let cap = remaining.min(if video { video_cap } else { image_cap });
+                let (mime, bytes) = fetcher.fetch_bounded(target.clone(), path, video, cap).await?;
+                remaining -= bytes.len();
                 let prefix = if current.bare {
                     String::new()
                 } else {
@@ -1224,7 +1263,7 @@ impl Adapter {
                 "kimi-live-v1"
             } else if glm {
                 if kind == "image" {
-                    "glm-image-v1"
+                    if glm_inline { GLM_INLINE } else { "glm-image-v1" }
                 } else {
                     "glm-video-v1"
                 }
@@ -1290,7 +1329,7 @@ impl Adapter {
                 && self.video;
             let (out_mime, out, changed) = if animated {
                 videos += 1;
-                if videos > 1 {
+                if videos > limits.map_or(1, |l| l.max_videos) {
                     return Err(error("too_many_videos", 400, &slot.location));
                 }
                 // Only reserve a video-sized response once the codec actually detects animation.
@@ -1313,6 +1352,9 @@ impl Adapter {
             } else {
                 result?
             };
+            if limits.is_some() && (download.is_some() || changed || out_mime == FRAME_MIME) {
+                reservation.grow(2 * (out.len() + 128))?;
+            }
             if out_mime == FRAME_MIME {
                 frame_replacement = Some((slot.pointer.clone(), frame_parts(api, &out, path)?));
                 *rewrites.entry((declared, "ordered_frames".into())).or_default() += 1;

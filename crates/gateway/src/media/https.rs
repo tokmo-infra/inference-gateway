@@ -181,21 +181,28 @@ impl Fetcher {
         .ok_or_else(|| error("media_url_fetch_failed", 502, path))
     }
 
+    #[cfg(test)]
     pub(super) async fn fetch(&self, url: Url, path: &str) -> Result<(String, Vec<u8>)> {
         self.fetch_kind(url, path, false).await
     }
 
+    #[cfg(test)]
     pub(super) async fn fetch_kind(&self, url: Url, path: &str, video: bool) -> Result<(String, Vec<u8>)> {
+        self.fetch_bounded(url, path, video, if video { MAX_VIDEO_BYTES } else { MAX_BYTES }).await
+    }
+
+    pub(super) async fn fetch_bounded(&self, url: Url, path: &str, video: bool, cap: usize) -> Result<(String, Vec<u8>)> {
+        if cap == 0 { return Err(error("media_too_large", 413, path)); }
         let _permit = self
             .downloads
             .try_acquire()
             .map_err(|_| error("media_url_busy", 503, path))?;
-        let limits = if video { (Duration::from_secs(45), MAX_VIDEO_BYTES) } else { (DEADLINE, MAX_BYTES) };
+        let limits = (if video || cap > MAX_BYTES { Duration::from_secs(45) } else { DEADLINE }, cap);
         #[cfg(test)]
         let (deadline, max_bytes) = self
             .fixture
             .as_ref()
-            .map_or(limits, |f| (f.deadline, f.max_bytes));
+            .map_or(limits, |f| (f.deadline, f.max_bytes.min(cap)));
         #[cfg(not(test))]
         let (deadline, max_bytes) = limits;
         let mut phase = "resolving the image host";

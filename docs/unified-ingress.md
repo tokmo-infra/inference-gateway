@@ -69,5 +69,15 @@ Rust 统一入口只对 `dynamo-contract` 的出站 `X-Tenant-ID` 应用此策�
     }
 
 - native 仅用于 K31 Router Chat。外链视频先在隔离 Worker 重编码为 MP4。frames 是通用的画面兼容模式：每请求一个视频，按时间顺序取至多 8 张 JPEG，不含音频，可能漏掉短暂画面。可按 endpoint 将 video_url 或 video_inline 单独设为 off。不要为未经验证的后端配置 native。
-- Chat 使用 video_url.url；Responses 使用 input_video.video_url；Messages 使用 video.source（type=url、url，或 type=base64、media_type、data）。Chat/Responses 内嵌输入使用 data:video/mp4;base64,...。图片对应 image_url、input_image 和 image。外链只允许直接返回媒体的公网 HTTPS 域名，443 端口。每请求最多 8 个图片链接，每图 16 MiB，视频链接 128 MiB。仍受下载时间、内容类型、像素与转码预算约束。
-- K31 内嵌视频原文件最多 100 MiB，整个入口 JSON 最多 150,000,000 字节，另受调用方、前置代理和 New API 限制。外链上限仅适用于被原样转发的 URL。须开启 SHIM_MEDIA_ENABLE、SHIM_MEDIA_ENABLE_VIDEO 和 SHIM_MEDIA_REMOTE_IMAGES，并部署支持新配置的隔离 Worker。先更新 Worker，再发布新网关及规则。外链和内嵌、抽帧及原生结果各有独立缓存键。
+- Chat 使用 video_url.url；Responses 使用 input_video.video_url；Messages 使用 video.source（type=url、url，或 type=base64、media_type、data）。Chat/Responses 内嵌输入使用 data:video/mp4;base64,...。图片对应 image_url、input_image 和 image。外链只允许直接返回媒体的公网 HTTPS 域名，443 端口。未启用统一限额时，每请求最多 8 个图片链接，每图 16 MiB，视频链接 128 MiB。仍受下载时间、内容类型、像素与转码预算约束。
+- 未启用统一限额时，K31 内嵌视频原文件最多 100 MiB，整个入口 JSON 最多 150,000,000 字节，另受调用方、前置代理和 New API 限制。外链上限仅适用于被原样转发的 URL。须开启 SHIM_MEDIA_ENABLE、SHIM_MEDIA_ENABLE_VIDEO 和 SHIM_MEDIA_REMOTE_IMAGES，并部署支持新配置的隔离 Worker。先更新 Worker，再发布新网关及规则。外链和内嵌、抽帧及原生结果各有独立缓存键。
+
+### 统一媒体额度（Rust + 隔离 Worker）
+
+在 rules.json 根节点配置，示例见 configs/backend-bindings.loopback.json：
+
+    "media_limits": {"max_images":600,"max_videos":1,"image_mib":128,"video_mib":150,"total_mib":150,"body_mib":256}
+
+- 上述数值也是可配置的最高值；max_videos 可设为 0，其他项须为正整数。使用该策略时，三款模型的每个业务 endpoint 均需显式配置 media_inputs，count_tokens 除外。DS 4.1 Flash、GLM 5.3 Flash 只开放图片，K31 另开放视频（模式见上）。GLM 保持 remote-images-worker，开启统一策略后内嵌静态图片也先交 Worker，必要时压缩为不超过 4 MiB 的 JPEG/PNG，保留合规 JPEG/PNG 字节。支持静态 JPEG、PNG、WebP、BMP、GIF、HEIC/HEIF 和 AVIF；动图不是静态图。
+- 单图 128 MiB、单视频 150 MiB，每请求合计 150 MiB；按解码后文件与下载实际字节累计，重复图片逐次计数，含展开的历史。HTTP JSON 最多 256 MiB，仍取调用方和监听器限额中较小值；不能据此推断 New API、模型上下文或后端上限。大于 100 MiB 的 K31 原视频先转码，不放宽原生直通门槛。
+- 原子替换 rules.json，既有监视器每 2 秒检查元数据，变更后异步验证并整份替换。非法变更保留旧快照，已接收的请求不切换预算。先升级 Worker 和网关，再启用规则。未配置 media_limits 保持旧入口限额。线上按发布控制器同步更新持久化规则及校验记录。

@@ -15,7 +15,7 @@ from fractions import Fraction
 from pathlib import Path
 
 import av
-from .media_formats import KIMI_PIXELS, KIMI_FFMPEG_SECONDS, KIMI_VIDEO_INPUT, REMOTE_VIDEO_INPUT
+from .media_formats import KIMI_PIXELS, KIMI_FFMPEG_SECONDS, KIMI_VIDEO_INPUT, KIMI_VIDEO_SOURCE, REMOTE_VIDEO_INPUT
 
 MIB = 1024 * 1024
 VIDEO_BYTES = KIMI_VIDEO_INPUT
@@ -94,7 +94,7 @@ def inspect_video(raw, demuxer="mov"):
 
 
 def normalize_video(raw, budget, *, native=True, demuxer="mov", spool=None, remote=False):
-    if len(raw) > (REMOTE_VIDEO_INPUT if remote else KIMI_VIDEO_INPUT):
+    if len(raw) > (REMOTE_VIDEO_INPUT if remote else KIMI_VIDEO_SOURCE):
         raise MediaPolicyError("Source video exceeds the input limit")
     # External containers must never reach the inference backend unmodified.
     native = native and not remote

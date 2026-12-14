@@ -87,7 +87,7 @@ class RustClient:
             'SHIM_WORKERS':'4', 'SHIM_RULES_PATH':str(root / 'rules.json'),
             'SHIM_HISTORY_ENABLE':'1', 'SHIM_HISTORY_NODE':'local', 'SHIM_HISTORY_IDENTITY':'bearer',
             'SHIM_HISTORY_DIR':str(root / 'history'), 'SHIM_HISTORY_CLUSTER_KEY_FILE':str(root / 'cluster.key'),
-            'SHIM_REQUEST_MEMORY_MIB':'2048', 'SHIM_STREAM_MEMORY_MIB':'256'}
+            'SHIM_REQUEST_MEMORY_MIB':str(self.spec.get('request_memory_mib', 2048)), 'SHIM_STREAM_MEMORY_MIB':'256'}
         for name in ('SHIM_PEER_PORT','SHIM_HISTORY_PEER_NODE','SHIM_HISTORY_PEER_URL','SHIM_MEDIA_LINK_BPS'):
             env.pop(name, None)
         self.log = (root / 'server.log').open('w+')

@@ -1134,6 +1134,7 @@ async fn process_inner(
     let cap = caller
         .as_ref()
         .map_or(256 * 1024 * 1024, ingress::VerifiedCaller::body_limit)
+        .min(rules.media_limits.map_or(usize::MAX, |l| l.body_mib << 20))
         .min(if canary.is_some() { maintenance_canary::BODY_CAP } else { usize::MAX });
     if let Some(n) = content_length(&parts.headers) {
         if n > cap as u64 {
@@ -1382,7 +1383,8 @@ async fn process_inner(
         }
         body["store"] = json!(false);
     }
-    if family == Family::Kimi && obs.inbytes > crate::models::kimi::MAX_BODY_BYTES {
+    if family == Family::Kimi && obs.inbytes > crate::models::kimi::MAX_BODY_BYTES
+        && binding.media_inputs.get(api.endpoint()).and_then(|p| p.limits).is_none() {
         return Err(ApiError {
             status: 413,
             code: "request_too_large".into(),

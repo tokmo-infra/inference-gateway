@@ -10,11 +10,11 @@ REMOTE_FRAMES = 'remote-video-frames-v1'
 VIDEO_FRAME_MIME = 'application/vnd.shim.frames+json'
 VIDEO_FRAME_PROFILES = frozenset({VIDEO_FRAMES, REMOTE_FRAMES})
 REMOTE_VIDEOS = frozenset({KIMI_REMOTE_VIDEO, REMOTE_FRAMES})
-REMOTE_VIDEO_INPUT = 128 * 2**20
+REMOTE_VIDEO_INPUT = 150 * 2**20
 REMOTE_ANIM = 'remote-kimi-animation-v2'
 REMOTE_STILLS = frozenset({REMOTE_IMAGE_PROFILE, REMOTE_DS, REMOTE_KIMI, REMOTE_GLM})
-DEEPSEEK_IMAGE_PROFILES = REMOTE_STILLS | {'deepseek'}
-HTTP_IMAGE_INPUT = 16 * 2**20
+DEEPSEEK_IMAGE_PROFILES = REMOTE_STILLS | {'deepseek', 'glm-inline-v2'}
+HTTP_IMAGE_INPUT = 128 * 2**20
 HTTP_IMAGE_PIXELS = 24_000_000
 
 
@@ -50,7 +50,7 @@ def upload_digest(kind, profile, scope, mime):
     return h
 
 # The worker decides if native bytes are already within the selected profile.
-IMAGE_PROFILES = REMOTE_STILLS | frozenset({'default', 'kimi', 'kimi-live-v1', 'deepseek', REMOTE_IMAGE_PROFILE, 'glm-image-v1'})
+IMAGE_PROFILES = REMOTE_STILLS | frozenset({'default', 'kimi', 'kimi-live-v1', 'deepseek', REMOTE_IMAGE_PROFILE, 'glm-image-v1', 'glm-inline-v2'})
 VIDEO_PROFILES = REMOTE_VIDEOS | VIDEO_FRAME_PROFILES | frozenset({REMOTE_ANIM, 'default', 'kimi-live-v1', 'glm-video-v1'})
 GLM_VIDEO = frozenset({'video/mp4','video/mov','video/x-matroska','video/webm'})
 VIDEO_INPUT = 150 * 2**20
@@ -84,7 +84,8 @@ ALIASES = {
 KIMI_PROFILE = 'kimi-live-v1'
 KIMI_JOBS = REMOTE_VIDEOS | VIDEO_FRAME_PROFILES | {KIMI_PROFILE}
 KIMI_INPUT = 256 * 2**20  # Image admission and codec workspace budget.
-KIMI_VIDEO_INPUT = 100 * 2**20  # Source file bytes before Base64 encoding.
+KIMI_VIDEO_INPUT = 100 * 2**20  # Legacy Python ingress and native backend ceiling.
+KIMI_VIDEO_SOURCE = VIDEO_INPUT  # Larger sources must be normalized first.
 KIMI_PIXELS = 178_956_970
 KIMI_PROCESS_SECONDS = 210.0
 KIMI_FFMPEG_SECONDS = 90.0

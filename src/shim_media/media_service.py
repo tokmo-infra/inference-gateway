@@ -29,7 +29,7 @@ except ImportError:  # Python 3.10 uses the aiohttp runtime dependency.
     from async_timeout import timeout
 from .media_formats import (ANIM_TYPES, IMAGE_PROFILES, IMAGE_TYPES, VIDEO_INPUT, VIDEO_PROFILES,
                            VIDEO_TYPES, NATIVE_IMAGES, job_digest, upload_digest, KIMI_PROFILE,
-                           KIMI_INPUT, KIMI_VIDEO_INPUT, KIMI_PROCESS_SECONDS, DEEPSEEK_INPUT, DEEPSEEK_PIXELS,
+                           KIMI_INPUT, KIMI_VIDEO_SOURCE, KIMI_PROCESS_SECONDS, DEEPSEEK_INPUT, DEEPSEEK_PIXELS,
                            DEEPSEEK_PROCESS_SECONDS, DEEPSEEK_QUEUE_SECONDS, DEEPSEEK_DECODE_MEMORY,
                            REMOTE_IMAGE_PROFILE, DEEPSEEK_IMAGE_PROFILES, HTTP_IMAGE_TYPES,
                            HTTP_IMAGE_INPUT, REMOTE_STILLS, REMOTE_PIXELS, REMOTE_ANIM,
@@ -524,7 +524,7 @@ class Service:
         kimi_image = kimi and self.args.kind == 'image'
         deepseek = profile in DEEPSEEK_IMAGE_PROFILES
         input_limit = (REMOTE_VIDEO_INPUT if profile in REMOTE_VIDEOS else
-                       KIMI_INPUT if kimi_image else KIMI_VIDEO_INPUT if kimi else
+                       KIMI_INPUT if kimi_image else KIMI_VIDEO_SOURCE if kimi else
                        HTTP_IMAGE_INPUT if remote_image or profile == REMOTE_ANIM else
                        DEEPSEEK_INPUT if deepseek else
                        GLM_FRAME_INPUT if reference else self.max_input)

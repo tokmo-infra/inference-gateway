@@ -153,6 +153,8 @@ def still(mime, src, dst, profile='default', reserved_pixels=None):
                   ds_size(w,h) if profile in DEEPSEEK_IMAGE_PROFILES else (w,h))
         limit = KIMI_INPUT if profile == KIMI_PROFILE else IMAGE_LIMIT if profile != 'default' else IMAGE_OUT
         native = NATIVE_IMAGES | {'image/gif'} if profile in DEEPSEEK_IMAGE_PROFILES else NATIVE_IMAGES
+        if profile == 'glm-inline-v2':
+            native = {'image/jpeg', 'image/png'}
         if not gain_map and not remote and mime in native and target == (w,h) and src.stat().st_size <= limit:
             os.link(src, dst)
             return mime, False

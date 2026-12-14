@@ -23,11 +23,37 @@ pub enum VideoInput {
     Frames,
 }
 
+/// Source limits after Base64 decoding and before conversion.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaLimits {
+    pub max_images: usize,
+    pub max_videos: usize,
+    pub image_mib: usize,
+    pub video_mib: usize,
+    pub total_mib: usize,
+    pub body_mib: usize,
+}
+
+impl MediaLimits {
+    pub fn validate(self) -> Result<(), String> {
+        if !(1..=600).contains(&self.max_images) || self.max_videos > 1
+            || !(1..=128).contains(&self.image_mib) || !(1..=150).contains(&self.video_mib)
+            || !(1..=150).contains(&self.total_mib) || !(1..=256).contains(&self.body_mib)
+        {
+            return Err("media_limits exceed supported bounds".into());
+        }
+        Ok(())
+    }
+}
+
 /// An explicitly configured endpoint is an allowlist. Omitted endpoints keep
 /// their existing backend contract, including native inline video on K31 Chat.
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MediaInputs {
+    #[serde(skip)]
+    pub limits: Option<MediaLimits>,
     pub image_inline: bool,
     pub image_url: bool,
     pub video_inline: VideoInput,
@@ -321,6 +347,7 @@ impl ModerationRoute {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct Rules {
+    pub media_limits: Option<MediaLimits>,
     #[serde(default)]
     pub moderation_routes: std::collections::BTreeMap<String, ModerationRoute>,
     #[serde(default)]
@@ -342,6 +369,22 @@ pub struct Rules {
 }
 
 impl Rules {
+    pub fn install_media_limits(&mut self) -> Result<(), String> {
+        if let Some(limits) = self.media_limits {
+            limits.validate()?;
+            for (name, binding) in &mut self.backend_bindings {
+                if !crate::media::worker_model(name) { continue; }
+                for endpoint in &binding.endpoints {
+                    if endpoint == "messages/count_tokens" { continue; }
+                    let policy = binding.media_inputs.get_mut(endpoint)
+                        .ok_or_else(|| format!("{name}: media_limits require explicit media_inputs for {endpoint}"))?;
+                    policy.limits = Some(limits);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         let mut seen = HashSet::new();
         for (model, binding) in &self.backend_bindings {

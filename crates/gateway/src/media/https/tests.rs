@@ -1269,7 +1269,8 @@ async fn media_policy_rejects_disallowed_video_before_io() {
 #[tokio::test]
 #[ignore = "requires a local Worker with remote media enabled and synthetic fixtures"]
 async fn worker_protocol_matrix() {
-    let rules: Rules = serde_json::from_str(include_str!("../../../../../configs/backend-bindings.loopback.json")).unwrap();
+    let mut rules: Rules = serde_json::from_str(include_str!("../../../../../configs/backend-bindings.loopback.json")).unwrap();
+    rules.install_media_limits().unwrap();
     let (origin, _server) = fixture_origin(Duration::from_secs(8), MAX_VIDEO_BYTES).await;
     let mut adapter = Adapter::new(true, true, &std::env::var("SHIM_TEST_SOCKET").unwrap(), true).unwrap();
     adapter.https.as_mut().unwrap().fixture = Some(origin);
@@ -1318,4 +1319,25 @@ async fn worker_protocol_matrix() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn unified_policy_validates_counts_and_raw_bytes_before_io() {
+    let mut rules: Rules = serde_json::from_str(include_str!("../../../../../configs/backend-bindings.loopback.json")).unwrap();
+    rules.media_limits.as_mut().unwrap().total_mib = 1;
+    rules.install_media_limits().unwrap();
+    let policy = rules.backend_bindings[MODEL].media_inputs["chat/completions"];
+    let scope = "b".repeat(64);
+    let adapter = Adapter::new(true, true, "/nonexistent-worker", true).unwrap();
+    let budget = Budget::new(4096 * 1024 * 1024);
+    for (count, bytes, code) in [(601, 1, "too_many_images"), (2, 524289, "media_too_large"), (600, 1, "media_worker_unavailable")] {
+        let mut b = payload(Api::Chat, None, false);
+        b["model"] = json!("glm-5.3-flash");
+        let url = format!("data:image/png;base64,{}", STANDARD.encode(vec![1; bytes]));
+        b["messages"][0]["content"] = Value::Array(vec![json!({"type":"image_url","image_url":{"url":url}});count]);
+        let err = adapter.transform_with_policy(&mut b, Api::Chat, "remote-images-worker", Some(policy), Some(&scope), &mut budget.reservation()).await.unwrap_err();
+        assert_eq!(err.code, code);
+    }
+    rules.media_limits.as_mut().unwrap().max_images = 601;
+    assert!(rules.install_media_limits().is_err());
 }

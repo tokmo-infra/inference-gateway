@@ -94,6 +94,7 @@ fn load_rules(path: &Path, candidate: Option<&Candidate>) -> Result<Rules, Error
             rules.hot_backend_origins = Some(hot);
         }
     }
+    rules.install_media_limits()?;
     rules.validate()?;
     // Unported legacy routes must fail at startup, never silently select another model.
     if rules.backend_bindings.is_empty()

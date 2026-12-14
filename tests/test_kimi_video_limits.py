@@ -44,9 +44,17 @@ async def boundary_gateway(tmp_path, monkeypatch, implementation, received):
     async with TestServer(backend) as endpoint:
         configure(tmp_path, monkeypatch, SimpleNamespace(url=str(endpoint.make_url('')).rstrip('/')),
                   media_owner='worker')
-        if implementation == 'rust':
+        if implementation in ('rust', 'unified'):
             from test_rust_http import RustClient
-            client = RustClient({})
+            if implementation == 'unified':
+                path = tmp_path / 'rules.json'
+                rules = json.loads(path.read_text())
+                sample = json.loads((Path(__file__).resolve().parents[1] / 'configs/backend-bindings.loopback.json').read_text())
+                rules['media_limits'] = sample['media_limits']
+                model = 'kimi-k3.1-pro'
+                rules['backend_bindings'][model]['media_inputs'] = sample['backend_bindings'][model]['media_inputs']
+                path.write_text(json.dumps(rules))
+            client = RustClient({'request_memory_mib': 4096})
         else:
             client = TestClient(TestServer(server.create_app(), handler_cancellation=True))
         async with client:
@@ -78,7 +86,10 @@ def test_json_body_exact_limit_and_one_byte_over(tmp_path, monkeypatch, implemen
     asyncio.run(run())
 
 
-def test_base64_video_exact_100_mib_and_one_byte_over(tmp_path, monkeypatch, implementation):
+@pytest.mark.parametrize('implementation', ['python', 'rust', 'unified'])
+def test_base64_video_exact_limit_and_one_byte_over(tmp_path, monkeypatch, implementation):
+    if implementation != 'python' and not os.getenv('RUST_SHIM_BINARY'):
+        pytest.skip('requires Rust gateway')
     # An ISO BMFF free box grows the file without adding frames or inference work.
     source = tmp_path / 'tiny.mp4'
     subprocess.run([get_ffmpeg_exe(), '-v', 'error', '-f', 'lavfi', '-i',
@@ -98,7 +109,7 @@ def test_base64_video_exact_100_mib_and_one_byte_over(tmp_path, monkeypatch, imp
                 monkeypatch.setenv('SHIM_MEDIA_SOCKET', sock)
                 async with boundary_gateway(tmp_path, monkeypatch, implementation, received) as client:
                     for extra in (0, 1):
-                        size = 100 * 2**20 + extra
+                        size = (150 if implementation == 'unified' else 100) * 2**20 + extra
                         free = size - len(small)
                         raw = small + struct.pack('>I4s', free, b'free') + bytes(free - 8)
                         url = 'data:video/mp4;base64,' + base64.b64encode(raw).decode()
@@ -110,7 +121,10 @@ def test_base64_video_exact_100_mib_and_one_byte_over(tmp_path, monkeypatch, imp
                         reply = await client.post('/v1/chat/completions', json=body)
                         text = await reply.text()
                         assert reply.status == (400 if extra == 0 else 413), text
-                        assert received == [100 * 2**20]
+                        if implementation == 'unified':
+                            assert len(received) == 1 and 0 < received[0] < 100 * 2**20
+                        else:
+                            assert received == [100 * 2**20]
                         if extra:
                             assert 'media_too_large' in text
     assert KIMI_VIDEO_INPUT == 104_857_600
@@ -136,7 +150,7 @@ def test_worker_rejects_oversized_known_and_chunked_uploads(tmp_path, monkeypatc
     from aiohttp import ClientSession, UnixConnector
     monkeypatch.setenv('PYTHONPATH', str(Path(server.__file__).resolve().parents[1]))
     async def chunks():
-        for _ in range(1600):
+        for _ in range(2400):
             yield bytes(65536)
         yield b'\0'
 
@@ -148,7 +162,7 @@ def test_worker_rejects_oversized_known_and_chunked_uploads(tmp_path, monkeypatc
                         headers = {'Content-Type': 'video/mp4', 'X-Media-Scope': 'a' * 64,
                                    'X-Media-Profile': KIMI_PROFILE}
                         if known_length:
-                            headers['Content-Length'] = str(100 * 2**20 + 1)
+                            headers['Content-Length'] = str(150 * 2**20 + 1)
                         async with client.post('http://media/video/v1/jobs', headers=headers,
                                                data=chunks()) as reply:
                             assert reply.status == 413

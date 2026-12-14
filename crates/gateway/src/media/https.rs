@@ -265,7 +265,22 @@ impl Fetcher {
                 continue;
             }
             if status != StatusCode::OK {
-                return Err(ApiError { message: format!("The image host returned HTTP {}; a direct image URL must return 200.", status.as_u16()), ..failed() });
+                // A private, expired or missing image is a bad request, not a
+                // failure of the inference service. Never echo the URL or body.
+                let cause = match status.as_u16() {
+                    400 | 401 | 403 | 404 | 410 | 414 | 415 | 422 => {
+                        error("media_url_fetch_failed", 400, path)
+                    }
+                    413 => error("media_too_large", 413, path),
+                    _ => failed(),
+                };
+                return Err(ApiError {
+                    message: format!(
+                        "The image host returned HTTP {}; a direct image URL must return 200.",
+                        status.as_u16()
+                    ),
+                    ..cause
+                });
             }
             if response.headers().contains_key(header::CONTENT_ENCODING)
                 && !one_header(response.headers(), header::CONTENT_ENCODING)

@@ -103,6 +103,11 @@ async fn origin(req: Request) -> Response {
 
         "/userinfo" => redirect("https://user@images.example.test/png"),
         "/missing-location" => reply(302, &[], Body::empty()),
+        "/expired" => redirect("/404?signed=never-echo"),
+        "/private-file" => reply(403, &[], Body::from("private-body")),
+        "/too-big" => reply(413, &[], Body::empty()),
+        "/busy" => reply(429, &[], Body::empty()),
+        "/unavailable" => reply(503, &[], Body::empty()),
         "/text" => reply(
             200,
             &[("content-type", "text/html")],
@@ -269,7 +274,12 @@ async fn tls_download_validates_every_redirect_and_rejects_unbounded_or_non_imag
         ("downgrade", "media_url_not_supported", 400),
         ("userinfo", "media_url_not_supported", 400),
         ("missing-location", "media_url_fetch_failed", 502),
-        ("404", "media_url_fetch_failed", 502),
+        ("404", "media_url_fetch_failed", 400),
+        ("expired", "media_url_fetch_failed", 400),
+        ("private-file", "media_url_fetch_failed", 400),
+        ("too-big", "media_too_large", 413),
+        ("busy", "media_url_fetch_failed", 502),
+        ("unavailable", "media_url_fetch_failed", 502),
         ("text", "unsupported_media_type", 415),
         ("encoded", "unsupported_media_encoding", 415),
         ("large", "media_too_large", 413),
@@ -290,6 +300,10 @@ async fn tls_download_validates_every_redirect_and_rejects_unbounded_or_non_imag
             "{route}"
         );
         assert!(!err.message.contains("never-echo"));
+        assert!(!err.message.contains("private-body"));
+        if matches!(route, "404" | "expired") {
+            assert!(err.message.contains("HTTP 404"));
+        }
     }
 }
 

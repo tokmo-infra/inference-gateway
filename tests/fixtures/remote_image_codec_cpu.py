@@ -26,7 +26,7 @@ def main():
                 capture_output=True, check=True, text=True, timeout=90)
             return json.loads(result.stdout)
 
-        for fmt in ('PNG', 'JPEG', 'GIF', 'WEBP', 'BMP', 'HEIF'):
+        for fmt in ('PNG', 'JPEG', 'GIF', 'WEBP', 'BMP', 'HEIF', 'AVIF'):
             img = Image.new('RGBA' if fmt == 'PNG' else 'RGB', (100, 100), 'red')
             if fmt == 'PNG':
                 img.putpixel((0, 0), (0, 0, 0, 0))

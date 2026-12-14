@@ -91,6 +91,7 @@ async fn origin(req: Request) -> Response {
     let png = || Body::from(STANDARD.decode(PNG).unwrap());
     match req.uri().path() {
         "/png" => reply(200, &[("content-type", "image/x-png; marker=1")], png()),
+        "/cdn-webp-label" => reply(200, &[("content-type", "image/webp")], png()),
         "/needs-query" if req.uri().query() == Some("signed=fixture%2Btoken") => {
             reply(200, &[("content-type", "image/png")], png())
         }
@@ -255,7 +256,7 @@ async fn tls_download_validates_every_redirect_and_rejects_unbounded_or_non_imag
         fixture: Some(fixture),
         ..Fetcher::new()
     };
-    for route in ["png", "redirect", "needs-query?signed=fixture%2Btoken"] {
+    for route in ["png", "cdn-webp-label", "redirect", "needs-query?signed=fixture%2Btoken"] {
         let url = target(&format!("https://{HOST}/{route}"), None, "fixture").unwrap();
         let (mime, data) = fetcher.fetch(url, "fixture").await.unwrap();
         assert_eq!(mime, "image/png");
@@ -1162,6 +1163,21 @@ async fn ds41_urls_and_inline_images_have_equal_wire_payloads_on_all_three_proto
     }
 }
 
+#[test]
+fn still_labels_are_hints_but_do_not_bypass_format_checks() {
+    use crate::media::{alias, inline_raster_mime};
+    let webp = STANDARD.encode(b"RIFF\x10\x00\x00\x00WEBPVP8 ");
+    let avif = b"\x00\x00\x00\x14ftypavif\x00\x00\x00\x00mif1";
+    assert_eq!(inline_raster_mime(alias("image/jpg"), &webp), "image/webp");
+    assert_eq!(inline_raster_mime(alias("image/heif"), &STANDARD.encode(avif)), "image/avif");
+    assert!(image_signature("image/avif", avif));
+    assert!(!image_signature("image/avif", &avif[..12]));
+    assert!(!image_signature("image/avif", b"\x00\x00\x00\x10ftypheicavif"));
+    assert_eq!(alias("image/mpo"), "image/jpeg");
+    assert_eq!(alias("image/apng"), "image/png");
+    assert_eq!(inline_raster_mime(alias("image/gif"), PNG), "image/gif");
+}
+
 #[tokio::test]
 async fn inline_wrong_raster_label_uses_worker_and_rewrites_unchanged_result() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
@@ -1188,6 +1204,7 @@ async fn inline_wrong_raster_label_uses_worker_and_rewrites_unchanged_result() {
     let scope = "a".repeat(64);
     for (declared, actual, data, ok) in [("image/png","image/jpeg","/9j/AQID",true),
         ("image/jpeg","image/png",PNG,true),("image/png","image/png",PNG,true),
+        ("image/x-webp","image/png",PNG,true),
         ("image/png","image/jpeg","/9j/AA==",false),("image/gif","image/gif",PNG,false)] {
         let mut req = json!({"model":"deepseek-v4.1-flash-1017","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":format!("data:{declared};base64,{data}"),"detail":"high"}}]}]});
         let mut charge = Budget::new(128 * 1024 * 1024).reservation();

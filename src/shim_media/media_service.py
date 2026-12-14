@@ -39,8 +39,8 @@ from .image_cache import MediaCache, DEFAULT_MAX_BYTES, DEFAULT_TTL, READ_CHUNK,
 MIB = 1 << 20
 # Resident per-instance limits. Spool reservations include outputs/animation scratch.
 DEFAULT = {
-    'image': (16, 8, .2, 3., 40*MIB, 88*MIB, 4*1024*MIB),
-    'video': (4, 2, .5, 20., VIDEO_INPUT, 448*MIB, 8*1024*MIB),
+    'image': (16, 8, 1., 6., 40*MIB, 88*MIB, 4*1024*MIB),
+    'video': (4, 2, 1., 30., VIDEO_INPUT, 448*MIB, 8*1024*MIB),
 }
 MIMES = {'image': frozenset(IMAGE_TYPES), 'video': VIDEO_TYPES.keys() | ANIM_TYPES.keys()}
 BAD_REQUEST = {'invalid_media','media_is_animated','unsupported_animation','media_too_large',
@@ -521,10 +521,10 @@ class Service:
         # the first write; the HTTP length is also enforced on every chunk.
         upload_limit = input_limit if request.content_length is None else request.content_length
         reservation = (upload_limit if kimi_image else kimi_workspace if kimi else
-                       input_limit + 8*MIB if deepseek else self.reservation)
+                       upload_limit + 8*MIB if deepseek else self.reservation)
         busy_status = 429 if kimi else 503
         # Production K31 admitted three requests per worker and waited for an
-        # active slot without the generic Worker's 0.2/0.5-second queue expiry.
+        # active slot without the generic Worker's short queue expiry.
         admission_limit = self.args.workers * 3 if kimi else self.args.workers + self.args.queue
         if request.content_length is not None and not 0 < request.content_length <= input_limit:
             return error('media_too_large', 413)
@@ -554,6 +554,11 @@ class Service:
         wire_digest = upload_digest(self.args.kind, profile, scope, mime) if expected or cache_candidate else None
         content_digest = hashlib.sha256() if cache_candidate and self.args.kind == 'image' else None
         carry = b''
+        # JPEG MPF can require a real conversion even for Kimi's native
+        # format. Look for a split marker too, without parsing EXIF here.
+        check_mpf = kimi_image and mime == 'image/jpeg'
+        has_mpf = False
+        tail = b''
         try:
             path = Path(tempfile.mkdtemp(prefix='job-', dir=self.spool))
             size = 0
@@ -567,6 +572,9 @@ class Service:
                         if size > upload_limit:
                             return error('media_too_large', 413)
                         digest.update(chunk)
+                        if check_mpf and not has_mpf:
+                            has_mpf = b'MPF\0' in chunk or b'MPF\0' in tail + chunk[:3]
+                            tail = (tail + chunk[-3:])[-3:]
                         if content_digest is not None:
                             content_digest.update(chunk)
                         if wire_digest is not None:
@@ -623,6 +631,10 @@ class Service:
                     return self.busy('decode_budget', busy_status)
             elif profile == REMOTE_ANIM:
                 decode_bytes = self.decode_budget
+            elif mime == 'image/avif' and not kimi_image:
+                # Pillow's AVIF opener reads the entire file. Leave that work
+                # in the bounded codec child, including for inline uploads.
+                decode_bytes = min(self.decode_budget, DEEPSEEK_DECODE_MEMORY)
             elif deepseek:
                 try:
                     decode_bytes = await asyncio.to_thread(deepseek_decode_bytes, path/'src', mime)
@@ -654,10 +666,8 @@ class Service:
             if len(self.jobs) >= 2048:
                 return self.busy('jobs', busy_status)
             if kimi_image:
-                # still() restricts PIL to the declared format. On native MIME
-                # it either rejects (including animation) or verifies and links
-                # src to out. It must NEVER copy/encode on this low-charge path.
-                native = mime in NATIVE_IMAGES
+                # The low-charge path may only verify and hardlink the input.
+                native = mime in NATIVE_IMAGES and not has_mpf
                 needed = size if native else kimi_workspace
                 delta = needed - reservation
                 if delta > 0:
@@ -932,7 +942,11 @@ def main():
     if capacity not in ('16', '64'):
         arg.error('SHIM_MEDIA_IMAGE_CAPACITY must be 16 or 64')
     capacity = int(capacity)
-    limits = {'image': (capacity, capacity // 2), 'video': DEFAULT['video'][:2]}
+    multiplier = os.getenv('SHIM_MEDIA_QUEUE_MULTIPLIER', '1')
+    if multiplier not in ('1', '3') or (multiplier == '3' and capacity != 64):
+        arg.error('SHIM_MEDIA_QUEUE_MULTIPLIER=3 requires image capacity 64; otherwise use 1')
+    limits = {'image': (capacity, capacity // 2 * int(multiplier)),
+              'video': (DEFAULT['video'][0], DEFAULT['video'][1] * int(multiplier))}
     for kind,(workers,queue) in limits.items():
         arg.add_argument('--'+kind+'-workers',type=int,default=workers)
         arg.add_argument('--'+kind+'-queue',type=int,default=queue)

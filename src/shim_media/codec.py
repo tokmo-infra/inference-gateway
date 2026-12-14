@@ -30,14 +30,38 @@ class MediaError(Exception):
     pass
 
 
+def is_gain_map_pair(im):
+    # Pillow reports some Ultra HDR JPEGs as MPO when only the auxiliary
+    # JPEG has the Adobe gain-map XMP. Never flatten an arbitrary stereo pair.
+    if im.n_frames != 2:
+        return False
+    primary, auxiliary = im.mpinfo[0xB002]
+    if (primary['Attribute']['MPType'] != 'Baseline MP Primary Image'
+            or auxiliary['Attribute']['MPType'] != 'Undefined'):
+        return False
+    width, height = im.size
+    # seek() reuses the first frame's info dict. Require the extension in
+    # the second frame itself and leave the original decoder on the primary.
+    with Image.open(im.filename, formats=['JPEG']) as other:
+        other.info.pop('xmp', None)
+        other.seek(1)
+        xmp = other.info.get('xmp', b'')
+        return (other.width <= width and other.height <= height
+                and b'http://ns.adobe.com/hdr-gain-map/1.0/' in xmp
+                and b'hdrgm:Version' in xmp)
+
+
 def image_open(path, formats, max_pixels=IMAGE_PIXELS):
     im = Image.open(path, formats=sorted(formats))
-    if im.format not in formats:
+    try:
+        if im.width * im.height > max_pixels:
+            raise MediaError('media_too_large')
+        if im.format not in formats:
+            if im.format != 'MPO' or 'JPEG' not in formats or not is_gain_map_pair(im):
+                raise MediaError('invalid_media')
+    except Exception:
         im.close()
-        raise MediaError('invalid_media')
-    if im.width * im.height > max_pixels:
-        im.close()
-        raise MediaError('media_too_large')
+        raise
     return im
 
 
@@ -110,9 +134,11 @@ def still(mime, src, dst, profile='default', reserved_pixels=None):
     if remote and reserved_pixels is not None:
         source_pixels = min(source_pixels, reserved_pixels)
     with image_open(src, {IMAGE_TYPES[mime]}, source_pixels) as im:
-        if getattr(im, 'is_animated', False) or getattr(im, 'n_frames', 1) > 1:
+        gain_map = im.format == 'MPO' or (im.format == 'JPEG' and 'mp' in im.info
+                                          and b'hdrgm:Version' in im.info.get('xmp', b''))
+        if not gain_map and (getattr(im, 'is_animated', False) or getattr(im, 'n_frames', 1) > 1):
             raise MediaError('media_is_animated' if mime in ANIM_TYPES else 'unsupported_animation')
-        if profile == KIMI_PROFILE and mime in NATIVE_IMAGES:
+        if not gain_map and profile == KIMI_PROFILE and mime in NATIVE_IMAGES:
             # Match production: structural validation, no full RGB decode or
             # resize in the gateway. The engine owns the model pixel budget.
             im.verify()
@@ -126,7 +152,7 @@ def still(mime, src, dst, profile='default', reserved_pixels=None):
                   ds_size(w,h) if profile in DEEPSEEK_IMAGE_PROFILES else (w,h))
         limit = KIMI_INPUT if profile == KIMI_PROFILE else IMAGE_LIMIT if profile != 'default' else IMAGE_OUT
         native = NATIVE_IMAGES | {'image/gif'} if profile in DEEPSEEK_IMAGE_PROFILES else NATIVE_IMAGES
-        if not remote and mime in native and target == (w,h) and src.stat().st_size <= limit:
+        if not gain_map and not remote and mime in native and target == (w,h) and src.stat().st_size <= limit:
             os.link(src, dst)
             return mime, False
         if orientation != 1:
@@ -343,6 +369,9 @@ def main():
     parser.add_argument('--reserved-pixels', type=int)
     a = parser.parse_args()
     pillow_heif.register_heif_opener(thumbnails=False, decode_threads=1)
+    if a.mime == 'image/avif':
+        from PIL import AvifImagePlugin
+        AvifImagePlugin.DEFAULT_MAX_THREADS = 1
     Image.MAX_IMAGE_PIXELS = (KIMI_PIXELS if a.profile in (KIMI_PROFILE, REMOTE_ANIM) else
                               REMOTE_PIXELS[a.profile] if a.profile in REMOTE_STILLS else
                               DEEPSEEK_PIXELS if a.profile in DEEPSEEK_IMAGE_PROFILES else IMAGE_PIXELS)

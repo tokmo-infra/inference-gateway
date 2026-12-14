@@ -253,9 +253,10 @@ fn has_inline_screenshot(body: &Value, api: Api, passive_history: bool) -> bool 
 fn alias(mime: &str) -> String {
     let lower = mime.to_ascii_lowercase();
     match lower.as_str() {
-        "image/jpg" | "image/pjpeg" => "image/jpeg",
-        "image/x-png" => "image/png",
-        "image/x-ms-bmp" => "image/bmp",
+        "image/jpg" | "image/pjpeg" | "image/mpo" => "image/jpeg",
+        "image/x-png" | "image/apng" => "image/png",
+        "image/x-ms-bmp" | "image/x-bmp" => "image/bmp",
+        "image/x-webp" => "image/webp",
         "video/quicktime" => "video/mov",
         "video/x-msvideo" => "video/avi",
         "video/flv" => "video/x-flv",
@@ -283,27 +284,31 @@ fn image_type(mime: &str) -> bool {
             | "image/bmp"
             | "image/heic"
             | "image/heif"
+            | "image/avif"
     )
 }
-/// Choose the worker decoder for two interchangeable inline raster labels. This
-/// is only a format hint: the worker still validates the complete image and
-/// returns the MIME to forward, including on cache hits and unchanged results.
-fn inline_raster_mime(declared: String, encoded: &str) -> String {
-    match declared.as_str() {
-        "image/png" if encoded.starts_with("/9j/") => "image/jpeg".into(),
-        "image/jpeg" => {
-            let mut prefix = [0; 9];
-            if encoded.as_bytes().get(..12).is_some_and(|s| {
-                STANDARD.decode_slice(s, &mut prefix).is_ok_and(|n| {
-                    prefix[..n].starts_with(b"\x89PNG\r\n\x1a\n")
-                })
-            }) {
-                "image/png".into()
-            } else {
-                declared
+/// CDNs sometimes switch encodings without changing the declared raster MIME.
+/// Only select a decoder; the worker still validates the image and animation.
+fn raster_mime(declared: String, prefix: &[u8]) -> String {
+    if matches!(declared.as_str(), "image/jpeg" | "image/png" | "image/webp" | "image/avif" | "image/heif" | "image/heic") {
+        for mime in ["image/jpeg", "image/png", "image/webp"] {
+            if https::image_signature(mime, prefix) {
+                return if declared == mime { declared } else { mime.to_owned() };
             }
         }
-        _ => declared,
+        if prefix.get(4..8) == Some(b"ftyp") && matches!(prefix.get(8..12), Some(b"avif" | b"avis")) {
+            return "image/avif".into();
+        }
+    }
+    declared
+}
+
+fn inline_raster_mime(declared: String, encoded: &str) -> String {
+    let mut prefix = [0; 12];
+    let head = &encoded.as_bytes()[..encoded.len().min(16)];
+    match STANDARD.decode_slice(head, &mut prefix) {
+        Ok(n) => raster_mime(declared, &prefix[..n]),
+        Err(_) => declared,
     }
 }
 pub fn data_header(url: &str) -> Option<(String, usize, String)> {
@@ -434,6 +439,7 @@ pub struct Adapter {
     video: bool,
     tokens: Arc<Semaphore>,
     video_tokens: Arc<Semaphore>,
+    image_backlog: usize,
     expanded: bool,
     https: Option<https::Fetcher>,
 }
@@ -470,7 +476,14 @@ impl Adapter {
         // All inline and URL conversions share this pool and the same Unix
         // worker. The health capability is checked before the first download.
         let https = remote_images.then(https::Fetcher::from_env).transpose()?;
-        let tokens = Arc::new(Semaphore::new(if expanded { 64 } else { 30 }));
+        // These permits include queued jobs. The worker still runs at most 64
+        // image codecs, subject to its shared decode reservation.
+        let image_backlog = match std::env::var("SHIM_MEDIA_QUEUE_MULTIPLIER").as_deref() {
+            Err(&std::env::VarError::NotPresent) | Ok("1") => 0,
+            Ok("3") if expanded => 96,
+            _ => return Err(error("invalid_media_capacity", 500, "SHIM_MEDIA_QUEUE_MULTIPLIER")),
+        };
+        let tokens = Arc::new(Semaphore::new(if expanded { 64 + image_backlog } else { 30 }));
         let video_tokens = if expanded {
             Arc::new(Semaphore::new(30))
         } else {
@@ -481,6 +494,7 @@ impl Adapter {
             video,
             tokens,
             video_tokens,
+            image_backlog,
             expanded,
             https,
         })
@@ -669,7 +683,7 @@ impl Adapter {
                 .try_acquire_owned()
                 .map_err(|_| error("media_queue_full", 429, path))?
         } else {
-            tokio::time::timeout(Duration::from_millis(200), tokens.clone().acquire_owned())
+            tokio::time::timeout(Duration::from_secs(1), tokens.clone().acquire_owned())
                 .await
                 .map_err(|_| error("media_queue_full", 503, path))?
                 .map_err(|_| error("media_worker_unavailable", 503, path))?
@@ -700,9 +714,9 @@ impl Adapter {
                 request.timeout(Duration::from_secs(if deepseek {
                     DEEPSEEK_RESULT_SECONDS
                 } else if kind == "image" {
-                    4
+                    9 // 1s queue + 6s conversion + result transfer
                 } else {
-                    21
+                    35 // 1s queue + 30s conversion + result transfer
                 }))
             }
         };
@@ -1062,7 +1076,7 @@ impl Adapter {
             // A second inline conversion gets its own scratch charge on the
             // reserved path. If the extra charge cannot fit, proceed serially.
             let lane = if prefetched.is_none()
-                && self.tokens.available_permits() >= 16
+                && self.tokens.available_permits() >= 16 + self.image_backlog
                 && current.kind == "image"
                 && current.download.is_none()
                 && let Some(next) = candidates.peek()

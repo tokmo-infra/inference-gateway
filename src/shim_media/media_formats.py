@@ -54,7 +54,7 @@ ANIM_TYPES = {'image/gif': 'GIF', 'image/webp': 'WEBP'}
 IMAGE_TYPES = {
     'image/jpeg': 'JPEG', 'image/png': 'PNG', 'image/webp': 'WEBP',
     'image/gif': 'GIF', 'image/bmp': 'BMP',
-    'image/heic': 'HEIF', 'image/heif': 'HEIF',
+    'image/heic': 'HEIF', 'image/heif': 'HEIF', 'image/avif': 'AVIF',
 }
 HTTP_IMAGE_TYPES = frozenset(IMAGE_TYPES)
 VIDEO_TYPES = {
@@ -64,8 +64,9 @@ VIDEO_TYPES = {
     'video/x-matroska': 'matroska',
 }
 ALIASES = {
-    'image/jpg': 'image/jpeg', 'image/pjpeg': 'image/jpeg',
-    'image/x-png': 'image/png', 'image/x-ms-bmp': 'image/bmp',
+    'image/jpg': 'image/jpeg', 'image/pjpeg': 'image/jpeg', 'image/mpo': 'image/jpeg',
+    'image/x-png': 'image/png', 'image/apng': 'image/png', 'image/x-ms-bmp': 'image/bmp',
+    'image/x-bmp': 'image/bmp', 'image/x-webp': 'image/webp',
     'video/quicktime': 'video/mov', 'video/x-msvideo': 'video/avi',
     'video/flv': 'video/x-flv', 'video/x-ms-wmv': 'video/wmv',
     'video/mkv': 'video/x-matroska',

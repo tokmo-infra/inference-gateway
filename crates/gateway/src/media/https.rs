@@ -301,6 +301,7 @@ impl Fetcher {
                 }
                 bytes.extend_from_slice(&chunk);
             }
+            let mime = super::raster_mime(mime, &bytes);
             if !image_signature(&mime, &bytes) {
                 return Err(ApiError::bad_request(
                     "invalid_media",
@@ -335,14 +336,18 @@ fn fetch_timeout(path: &str, phase: &str) -> ApiError {
     }
 }
 
-fn image_signature(mime: &str, bytes: &[u8]) -> bool {
+pub(super) fn image_signature(mime: &str, bytes: &[u8]) -> bool {
     match mime {
         "image/bmp" => bytes.starts_with(b"BM"),
-        "image/heic" | "image/heif" => {
+        "image/heic" | "image/heif" | "image/avif" => {
             let Some(size) = bytes.get(..4).and_then(|b| <[u8; 4]>::try_from(b).ok()) else { return false };
             let end = u32::from_be_bytes(size) as usize;
             bytes.get(4..8) == Some(b"ftyp") && end >= 16 && end <= bytes.len() && end % 4 == 0 &&
-                bytes[8..end].chunks_exact(4).enumerate().any(|(i, brand)| i != 1 && matches!(brand, b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1"))
+                bytes[8..end].chunks_exact(4).enumerate().any(|(i, brand)| i != 1 && if mime == "image/avif" {
+                    matches!(brand, b"avif" | b"avis")
+                } else {
+                    matches!(brand, b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1")
+                })
         }
         "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
         "image/jpeg" => bytes.starts_with(b"\xff\xd8\xff"),

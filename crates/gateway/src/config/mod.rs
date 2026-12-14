@@ -118,11 +118,10 @@ impl Binding {
             );
         }
         if self.responses_encrypted_reasoning == Some(true)
-            && (!self.endpoints.iter().any(|e| e == "responses")
-                || self.history_owner(model) == "backend")
+            && !self.endpoints.iter().any(|e| e == "responses")
         {
             return Err(
-                "encrypted reasoning requires stateless or Shim-owned Responses history".into(),
+                "encrypted reasoning requires Responses".into(),
             );
         }
         if self.responses_echo_controls == Some(true)

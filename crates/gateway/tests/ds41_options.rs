@@ -471,7 +471,11 @@ async fn encrypted_reasoning_round_trips_without_storing_the_turn() {
     // Same signed caller and upstream, but an independent public model and binding.
     let mut ported = config["backend_bindings"][MODEL].clone();
     ported["profile"] = json!("independent");
-    ported["responses_encrypted_reasoning"] = json!(true);
+    // No model-specific opt-in. An explicit false blocks both directions.
+    let mut blocked = ported.clone();
+    blocked["responses_encrypted_reasoning"] = json!(false);
+    config["backend_bindings"]["blocked"] = blocked;
+    config["model_routes"]["blocked"] = config["model_routes"][MODEL].clone();
     ported["responses_echo_controls"] = json!(true);
     config["backend_bindings"]["ported"] = ported;
     config["model_routes"]["ported"] = config["model_routes"][MODEL].clone();
@@ -521,6 +525,15 @@ async fn encrypted_reasoning_round_trips_without_storing_the_turn() {
             .header("x-shim-history-proof", proof(tenant))
             .json(&body)
     };
+    for body in [
+        json!({"model":"blocked","input":"first","include":["reasoning.encrypted_content"]}),
+        json!({"model":"blocked","store":false,"input":[{"type":"reasoning","id":"item","encrypted_content":"shim-r1.invalid"}]}),
+    ] {
+        let reply = post("alpha", body).send().await.unwrap();
+        assert_eq!(reply.status(), 400);
+        assert!(reply.text().await.unwrap().contains("disabled on this model"));
+    }
+    assert!(upstream.try_recv().is_err());
     for (model, stream) in [
         ("deepseek-4.1-flash", false),
         ("deepseek-4.1-flash", true),

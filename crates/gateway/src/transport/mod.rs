@@ -1317,10 +1317,16 @@ async fn process_inner(
         .received(&body, api, binding.target == Target::Router);
     let ds41_responses =
         api == Api::Responses && backends::prepare::ds41_dynamo_options(&model, binding);
+    // Apply the hot policy after resolving aliases. No channel grant is added:
+    // ordinary ingress authorization and inline-only checks still apply.
+    if api == Api::Responses && binding.responses_encrypted_reasoning == Some(false)
+        && (reasoning_tokens::requested(&body) || reasoning_tokens::has_input(&body))
+    {
+        return Err(ApiError::invalid("reasoning.encrypted_content",
+            "Encrypted reasoning is disabled on this model."));
+    }
     let encrypted_reasoning = api == Api::Responses
-        && binding.responses_encrypted_reasoning.unwrap_or_else(|| {
-            ds41_responses || (app.reasoning_keys.is_some() && binding.history_owner(&model) != "backend")
-        });
+        && binding.responses_encrypted_reasoning.unwrap_or(ds41_responses || app.reasoning_keys.is_some());
     let restore_reasoning = encrypted_reasoning && reasoning_tokens::has_input(&body);
     if api == Api::Responses && !encrypted_reasoning && reasoning_tokens::has_shim_input(&body) {
         return Err(ApiError::invalid(

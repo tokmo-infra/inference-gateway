@@ -32,7 +32,18 @@ const NONCE: usize = 12;
 struct KeyFile {
     active: String,
     keys: HashMap<String, String>,
+    // Old keyrings with explicit grants retain their caller-bound AAD. Only
+    // omission selects model scope; malformed, empty or null grants fail closed.
+    #[serde(default, deserialize_with = "explicit_callers")]
     callers: Vec<String>,
+}
+
+fn explicit_callers<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<String>, D::Error> {
+    let grants = Vec::<String>::deserialize(d)?;
+    if grants.is_empty() {
+        return Err(serde::de::Error::custom("empty caller list"));
+    }
+    Ok(grants)
 }
 
 /// Fixed, process-lifetime counters. Never label with request or key data.
@@ -94,7 +105,7 @@ impl Keys {
         let file: KeyFile = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
         if !(1..=8).contains(&file.keys.len())
             || !file.keys.contains_key(&file.active)
-            || !(1..=128).contains(&file.callers.len())
+            || file.callers.len() > 128
             || file.callers.iter().any(|s| !valid_id(s, 128))
         {
             return Err(invalid());
@@ -116,6 +127,10 @@ impl Keys {
         })
     }
 
+    pub fn model_scope(&self) -> bool {
+        self.callers.is_empty()
+    }
+
     pub fn session(
         self: &Arc<Self>,
         caller: &str,
@@ -124,13 +139,17 @@ impl Keys {
         issue: bool,
         counters: Arc<Counters>,
     ) -> Result<Session> {
-        if !self.callers.iter().any(|s| s == caller) {
+        if !self.model_scope() && !self.callers.iter().any(|s| s == caller) {
             return Err(counters.denied());
         }
         Ok(Session {
             keys: self.clone(),
             counters,
-            scope: json!([binding, model, caller]).to_string(),
+            scope: if self.model_scope() {
+                json!(["model-v1", model]).to_string()
+            } else {
+                json!([binding, model, caller]).to_string()
+            },
             issue,
             issued: HashMap::new(),
             bytes: 0,
@@ -425,4 +444,39 @@ pub fn stored_output(output: &Value) -> Value {
         }
     }
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_scoped_tokens_cross_channels_but_not_models_or_policy_modes() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut cfg = json!({"active":"a","keys":{"a":B64.encode([7;32])}});
+        let load = |cfg: &Value| {
+            std::fs::write(file.path(), cfg.to_string()).unwrap();
+            Keys::load(file.path()).map(Arc::new)
+        };
+        let keys = load(&cfg).unwrap();
+        let session = |keys: &Arc<Keys>, caller: &str, model: &str| {
+            keys.session(caller, model, caller, true, Arc::default()).unwrap()
+        };
+        let mut item = json!({"type":"reasoning", "id":"r1",
+            "content":[{"type":"reasoning_text","text":"test"}]});
+        session(&keys, "a", "m1").item(&mut item, true).unwrap();
+        let token = item["encrypted_content"].as_str().unwrap();
+        let now = seconds().unwrap();
+        let other = session(&keys, "b", "m1");
+        assert_eq!(other.open("r1", token, now).unwrap(), item["content"]);
+        assert!(other.open("r2", token, now).is_err());
+        assert!(other.open("r1", token, now + TTL).is_err());
+        assert!(session(&keys, "a", "m2").open("r1", token, now).is_err());
+        for bad in [json!([]), Value::Null, json!([""])] {
+            cfg["callers"] = bad;
+            assert!(load(&cfg).is_err());
+        }
+        cfg["callers"] = json!(["a"]);
+        assert!(session(&load(&cfg).unwrap(), "a", "m1").open("r1", token, now).is_err());
+    }
 }

@@ -40,7 +40,7 @@
 
 ## Worker 和分支开关
 
-Rust 使用一个进程和按 CPU 预算设置的 `SHIM_RUNTIME_THREADS`，默认 32；所有模型共享上游连接池，媒体 Worker 独立运行。不同带宽双机的初始配置见[双机部署](asymmetric-nodes.md)，运行预算和指标见[Rust 运行说明](rust-runtime.md)。Python 回退须显式设置 `SHIM_IMPLEMENTATION=python`，其多进程配置见[历史验证记录](ttft-and-workers.md)。
+Rust 使用一个进程和按 CPU 预算设置的 `SHIM_RUNTIME_THREADS`，默认 32；所有模型共享上游连接池，媒体 Worker 独立运行。不同带宽双机的初始配置见[双机部署](asymmetric-nodes.md)，运行预算和指标见[Rust 运行说明](rust-runtime.md)。仅内部绑定服务使用 --binding-only；主备服务显式使用 --primary-standby 或 --wait-primary-standby。回滚使用上一个 Rust 制品。
 
 默认普通请求沿用现役规则，内网旧 Router 保有媒体所有权。对单独验证过的新 Router，在 router_contract 中按实际上游 URL 启用；先确认该实例同时关闭 VLLM_ROUTER_K31_MEDIA_WORKERS 和 VLLM_ROUTER_DS41_IMAGE_WORKERS，再设 media_owner 为 worker 且 router_media_disabled 为 true。严禁把旧 Router 写成 Worker owner。公网媒体 URL 不下载；按发布配置拒绝外链。
 

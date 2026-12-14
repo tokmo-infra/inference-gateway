@@ -303,16 +303,13 @@ impl Candidate {
     }
 
     pub fn from_env(explicit: bool) -> Result<Option<Self>, String> {
-        let selected = env::var("SHIM_INGRESS_IMPLEMENTATION").as_deref() == Ok("primary-standby");
-        if !explicit
-            && !selected
-            && !env::vars_os()
-                .any(|(k, _)| k.as_encoded_bytes().starts_with(b"SHIM_PRIMARY_STANDBY_"))
-        {
+        if !explicit {
+            if env::vars_os().any(|(k, _)| k.as_encoded_bytes().starts_with(b"SHIM_PRIMARY_STANDBY_"))
+                || env::var_os("SHIM_INGRESS_IMPLEMENTATION").is_some()
+            {
+                return Err("primary-standby inputs require an explicit primary-standby flag".into());
+            }
             return Ok(None);
-        }
-        if !selected && (!explicit || env::var_os("SHIM_INGRESS_IMPLEMENTATION").is_some()) {
-            return Err("set SHIM_INGRESS_IMPLEMENTATION=primary-standby explicitly".into());
         }
         let get = |k: &str| env::var(k).map_err(|_| format!("missing {k}"));
         for (k, _) in env::vars_os() {
@@ -326,6 +323,7 @@ impl Candidate {
                         | "SHIM_PORT"
                         | "SHIM_TLS_PORT"
                         | "SHIM_MANAGEMENT_PORT"
+                        | "SHIM_INGRESS_IMPLEMENTATION"
                         | "SHIM_IMPLEMENTATION"
                         | "SHIM_LEGACY_ENTRYPOINT"
                         | "SHIM_UPSTREAM"

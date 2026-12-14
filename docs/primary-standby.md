@@ -18,7 +18,7 @@ For IPv4 applications that already call the local business ports, version 3 requ
 
 Existing inventories without `non_identity_addresses` still parse. The original flat `wireguard`, `lan` and `public` review arrays still work only when all supplied destinations equal `service_ip`; both serving sockets then bind just that IP. Use version 2 for different VIP/WG destinations. Do not copy the VIP into the review to make a distinct address pass.
 
-**Start or preflight.** Package the matching launcher and binary. Pin the service command to `scripts/start-shim --primary-standby` or select it with `SHIM_INGRESS_IMPLEMENTATION=primary-standby`. Supply private, reviewed configuration:
+**Start or preflight.** Package the matching launcher and binary. Pin the service command to `scripts/start-shim --primary-standby` (remove obsolete implementation selectors first). Supply private, reviewed configuration:
 
 - Absolute paths in `SHIM_PRIMARY_STANDBY_CONFIG` and `SHIM_PRIMARY_STANDBY_REVIEWED_DESTINATIONS_PATH`. Set `SHIM_PRIMARY_STANDBY_NODE` and `SHIM_PRIMARY_STANDBY_MODE` as in the table.
 - Absolute `SHIM_RULES_PATH`, `SHIM_INGRESS_CALLERS_PATH`, `SHIM_TLS_CERT`, `SHIM_TLS_KEY`, `SHIM_BINDING_KEY_FILE` and the trusted `SHIM_BINDING_TENANT`. The certificate must cover the names or IPs the TLS clients verify.

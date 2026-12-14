@@ -147,9 +147,6 @@ class ContractGateway:
                         if body.get(field) is not None:
                             raise ProtocolError(field, "This history parameter is not supported by the selected binding.")
                     if config.get("history_store") == "local":
-                        from .server import worker_count
-                        if worker_count() > 1:
-                            raise ValueError("multiple workers require shared Responses history")
                         body, store, previous = self.history.prepare(body, scope)
                     else:
                         if config.get("history_store", "shared") != "shared":

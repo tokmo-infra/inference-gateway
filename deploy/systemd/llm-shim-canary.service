@@ -11,7 +11,7 @@ WorkingDirectory=/opt/shim-canary
 EnvironmentFile=/etc/shim/shim-canary.env
 Environment=SHIM_HOME=/opt/shim-canary/current
 Environment=SHIM_HISTORY_DIR=/var/lib/shim-history-canary
-ExecStart=/opt/shim-canary/current/scripts/start-shim
+ExecStart=/opt/shim-canary/current/scripts/start-shim --binding-only
 Restart=always
 RestartSec=2s
 KillMode=control-group

@@ -1,5 +1,4 @@
-#!/usr/bin/env python3
-"""llm-shim v1.1: 请求适配 + 按模型路由的转发层 (2026-08-25)
+"""Test-only reference: llm-shim v1.1: 请求适配 + 按模型路由的转发层 (2026-08-25)
 v1.1: ①reasoning_effort high→max 全局改写 ②model_routes 按模型选 router
 v1.2 (2026-10-08): SHIM_ERRSAN_01 上游报错不再原样转发（中性文案、401/403→502）；SHIM_MIDSTREAM_01 回答发到一半出错时直接断开，
       不再往已发出的回答里拼 502；SHIM_HDR_01 内部路由头只回给机房内来源，不再透出上游的 Server 头
@@ -1059,8 +1058,6 @@ def history_error(request, error, request_id):
 
 
 def create_app(*, history=None, history_models=None, history_legacy_models=None):
-    from .server import validate_history
-    validate_history(rules())
     app = web.Application(client_max_size=256 * 1024 * 1024)
     app.cleanup_ctx.append(upstream_connections)
     if history is None and os.environ.get("SHIM_HISTORY_ENABLE") == "1":
@@ -1107,12 +1104,3 @@ def create_app(*, history=None, history_models=None, history_legacy_models=None)
     app.router.add_get("/shim_health", shim_health)
     app.router.add_route("*", "/{tail:.*}", handle)
     return app
-
-
-def main():
-    from .server import main as run
-    run()
-
-
-if __name__ == "__main__":
-    main()

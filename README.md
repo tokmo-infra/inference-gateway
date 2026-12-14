@@ -5,7 +5,7 @@
 | 目录 | 内容 |
 |---|---|
 | crates/gateway/src/ | Rust 核心；config、models、backends、protocol、transport、history、media 分别负责配置、模型策略、后端、协议、传输、历史和媒体客户端 |
-| src/shim/ | Python 兼容参考与显式回退入口 |
+| src/shim/ | 仅用于协议测试的 Python 参考实现，不随 wheel 发布 |
 | src/shim_media/ | 独立媒体 Worker，对应拟部署的 /opt/shim-media |
 | configs/ | 安全起步配置和参数预设示例 |
 | deploy/systemd/、scripts/ | llm-shim.service、llm-shim-canary.service 和 shim-media.service 的独立启动入口 |
@@ -21,11 +21,11 @@
 
 新后端通过显式 `backend_bindings` 接入实际 HTTP 入口，示例见 [本机联调配置](configs/backend-bindings.loopback.json)。此路径只用于已由入口隔离的固定租户，Dynamo / Router 的 Responses 可显式接入持久化 Shim 历史，跨节点续轮由 ID 指定的 shard 处理；`local` 仍只用于单个固定 owner 的本机联调。配置条件、真实 HTTP 回归命令及待验收范围见 [后端对接](docs/backend-contract.md) 和 [2026-12-04 联调记录](docs/backend-integration-20261204.md)。
 
-Rust 入口要求每个模型路由有明确绑定，使用 `history_store=shared`。旧的无绑定规则继续由 Python 回退入口承接，迁移时需要显式补齐能力和策略；不会把错误配置静默转发到默认模型。配置无效则启动失败，热加载无效则保留上次验证通过的完整快照。
+Rust 入口要求每个模型路由有明确绑定，使用 `history_store=shared`。迁移时需要显式补齐能力和策略；不会把错误配置静默转发到默认模型。配置无效则启动失败，热加载无效则保留上次验证通过的完整快照。
 
 模型后端换址、非 VIP 节点灰度见 [Shim 滚动维护](docs/shim-rolling-maintenance.md)；入口版本的预检、切换、排空和回滚见 [入口切换工具](docs/ingress-rollout-tool.md)。
 
-`scripts/start-shim` 默认启动 Rust 统一入口。正式回退使用 `SHIM_INGRESS_IMPLEMENTATION=legacy` 和保留的旧入口 launcher；现役内部绑定单元沿用显式的 `SHIM_IMPLEMENTATION`。模型参数与 Router / Dynamo 类型独立选择，连接池、资源限额、取消和 TTFT 指标覆盖全部模型。万并发与媒体带宽配置见 [Rust 运行与容量](docs/rust-runtime.md)、[不同带宽双机部署](docs/asymmetric-nodes.md) 和 [验证范围](docs/rust-validation.md)。
+`scripts/start-shim` 只启动 Rust。统一入口为默认，主备使用 --primary-standby，内部绑定使用 --binding-only。移除旧版实现选择环境变量后启动，回滚使用上一版 Rust。模型参数与 Router / Dynamo 类型独立选择，连接池、资源限额、取消和 TTFT 指标覆盖全部模型。万并发与媒体带宽配置见 [Rust 运行与容量](docs/rust-runtime.md)、[不同带宽双机部署](docs/asymmetric-nodes.md) 和 [验证范围](docs/rust-validation.md)。
 
 DeepSeek 内联静态图片先经过媒体 Worker，压缩后再验证模型输入限制。原件资源上限为 128 MiB、100,000,000 像素；超出返回 413。每张输出独立满足 4 MiB、最长边 8192 和 `ds_span <= 1024`，追加图片不会按整轮数量重压旧图。此原件预算是网关预处理扩展，不代表原厂上传限制。Worker 按预计解码内存共享 2 GiB 准入预算，排队 30 秒、转换 60 秒；超时或资源不足仍明确失败。
 

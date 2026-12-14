@@ -121,7 +121,7 @@ class PrimaryStandby(unittest.TestCase):
         self.command('--primary-standby', env={'SHIM_HOME':str(self.root)})
         self.command(env=dict(self.env, SHIM_INGRESS_IMPLEMENTATION='legacy'))
         self.assertIn('primary-standby inputs require', self.command(env={
-            'SHIM_HOME': str(self.root), 'SHIM_INGRESS_IMPLEMENTATION': 'legacy',
+            'SHIM_HOME': str(self.root),
             'SHIM_PRIMARY_STANDBY_REVIEWED_DESTINATIONS_PATH': str(self.root/'reviewed-destinations'),
         }))
         env = self.env.copy()
@@ -404,11 +404,11 @@ class PrimaryStandby(unittest.TestCase):
     def test_staged_listeners_and_reload(self):
         plan = self.command('--check-primary-standby', ok=True)
         self.assertIn(f'http=127.0.0.1:{self.http} tls=127.0.0.1:{self.tls}', plan)
-        env = dict(self.env, SHIM_INGRESS_IMPLEMENTATION='primary-standby')
+        env = self.env.copy()
         del env['SHIM_PRIMARY_STANDBY_REVIEWED_DESTINATIONS_PATH']
         log_path = self.root/'log'
         with log_path.open('w') as log:
-            proc = subprocess.Popen([LAUNCH], env=env,
+            proc = subprocess.Popen([LAUNCH, "--primary-standby"], env=env,
                                     stdout=log, stderr=subprocess.STDOUT)
         def until(fn):
             deadline = time.monotonic() + 8
@@ -443,9 +443,9 @@ class PrimaryStandby(unittest.TestCase):
 
     @contextlib.contextmanager
     def tls_stage(self, **overrides):
-        env = dict(self.env, SHIM_INGRESS_IMPLEMENTATION='primary-standby', **overrides)
+        env = dict(self.env, **overrides)
         with (self.root/'serving.log').open('w') as log:
-            proc = subprocess.Popen([LAUNCH], env=env, stdout=log, stderr=subprocess.STDOUT)
+            proc = subprocess.Popen([LAUNCH, "--primary-standby"], env=env, stdout=log, stderr=subprocess.STDOUT)
         try:
             self.wait_until(lambda: self.get(self.mgmt, '/shim_health')[0] == 200, proc)
             yield proc
@@ -556,7 +556,7 @@ class PrimaryStandby(unittest.TestCase):
             # Use the regular unified listener; the primary-standby suite also
             # exercises the same TLS server during anchor loss and rule reload.
             env = {k: v for k, v in self.env.items() if not k.startswith('SHIM_PRIMARY_STANDBY_')}
-            env.update(SHIM_INGRESS_IMPLEMENTATION='rust', SHIM_HOST='127.0.0.1', SHIM_PORT=str(self.http),
+            env.update(SHIM_HOST='127.0.0.1', SHIM_PORT=str(self.http),
                        SHIM_TLS_PORT=str(self.tls), SHIM_MANAGEMENT_PORT=str(self.mgmt),
                        SHIM_TLS_FIRST_REQ_S='0', SHIM_TLS_KEEPALIVE='.2')
             acl = json.loads((self.root/'callers').read_text())

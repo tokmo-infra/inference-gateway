@@ -1318,7 +1318,9 @@ async fn process_inner(
     let ds41_responses =
         api == Api::Responses && backends::prepare::ds41_dynamo_options(&model, binding);
     let encrypted_reasoning = api == Api::Responses
-        && binding.responses_encrypted_reasoning.unwrap_or(ds41_responses);
+        && binding.responses_encrypted_reasoning.unwrap_or_else(|| {
+            ds41_responses || (app.reasoning_keys.is_some() && binding.history_owner(&model) != "backend")
+        });
     let restore_reasoning = encrypted_reasoning && reasoning_tokens::has_input(&body);
     if api == Api::Responses && !encrypted_reasoning && reasoning_tokens::has_shim_input(&body) {
         return Err(ApiError::invalid(
@@ -1482,7 +1484,9 @@ async fn process_inner(
                 reasoning_tokens::unavailable()
             })?.load_full();
             let caller_id = match caller.as_ref() {
-                Some(c) if public_tls && c.auth == "key" && !c.ephemeral() => {
+                // Registered ingress sources already passed listener, peer, path and
+                // model ACLs. Model-scoped inline tokens grant no stored history access.
+                Some(c) if keys.model_scope() || (public_tls && c.auth == "key" && !c.ephemeral()) => {
                     format!("ingress-caller:{}", c.name())
                 }
                 None => {

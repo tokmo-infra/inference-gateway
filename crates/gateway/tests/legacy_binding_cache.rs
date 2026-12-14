@@ -19,9 +19,10 @@ fn binding(target: &str) -> Binding {
 }
 
 #[test]
-fn only_four_exact_models_and_targets_are_eligible() {
+fn only_reviewed_models_and_targets_are_eligible() {
     for (name, allowed) in [
         (DS, Target::Dynamo),
+        ("deepseek-v4.1-flash-1214", Target::Dynamo),
         (K31, Target::Router),
         ("glm-5.3", Target::Legacy),
         ("glm-5.3-flash", Target::Legacy),

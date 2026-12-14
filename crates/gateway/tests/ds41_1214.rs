@@ -1,0 +1,56 @@
+use http::{HeaderMap, HeaderValue};
+use serde_json::json;
+use tokmo_gateway::{
+    backends::{BindingScope, bind_scoped},
+    config::Rules,
+    models::Family,
+};
+const OLD: &str = "deepseek-v4.1-flash-1017";
+const NEW: &str = "deepseek-v4.1-flash-1214";
+
+#[test]
+fn isolate_ds41_deployments_without_changing_defaults() {
+    let binding = |version: &str, ns: &str| {
+        json!({
+            "target": "dynamo-contract", "profile": "performance-default-v1",
+            "version": version, "namespace": ns, "measured_usage": true,
+            "session_affinity_header": "X-Session-ID",
+            "endpoints": ["chat/completions","responses","messages"],
+            "responses_history": "shim", "deepseek_stateless_compat": true,
+            "responses_optional_hosted_text": true, "media_owner": "worker",
+            "media_inputs": {
+                "chat/completions": {"image_inline":true,"image_url":true},
+                "responses": {"image_inline":true,"image_url":true},
+                "messages": {"image_inline":true,"image_url":true}
+            }
+        })
+    };
+    let mut rules: Rules = serde_json::from_value(json!({
+        "model_alias": {"deepseek-v4.1-flash": OLD, "deepseek-4.1-flash": OLD},
+        "model_routes": {OLD:"http://127.0.0.1:30117", NEW:"http://127.0.0.1:31214"},
+        "backend_bindings": {OLD:binding("20261205-t01", "old"),
+                             NEW:binding("20261214-t01", "new")}
+    }))
+    .unwrap();
+    rules.validate().unwrap();
+    assert_eq!(rules.resolve("deepseek-v4.1-flash"), OLD);
+    assert_eq!(rules.resolve("Deepseek-4.1-Flash"), OLD);
+    assert_eq!(rules.resolve(NEW), NEW);
+    assert_eq!(rules.route(OLD, "s", ""), "http://127.0.0.1:30117");
+    assert_eq!(rules.route(NEW, "s", ""), "http://127.0.0.1:31214");
+    assert_eq!(Family::resolve(NEW, None), Family::DeepSeek);
+    assert_eq!(
+        Family::resolve("deepseek-v4.1-flash-other", None),
+        Family::Generic
+    );
+    let mut h = HeaderMap::new();
+    h.insert("x-session-id", HeaderValue::from_static("same"));
+    let scope = BindingScope::new("test", &[1; 32]);
+    let old = bind_scoped(&rules.backend_bindings[OLD], OLD, scope, "r", &h).unwrap();
+    let new = bind_scoped(&rules.backend_bindings[NEW], NEW, scope, "r", &h).unwrap();
+    assert_ne!(old.session, new.session);
+    assert_ne!(old.scope, new.scope);
+    assert_ne!(old.headers["x-tenant-id"], new.headers["x-tenant-id"]);
+    rules.backend_bindings.get_mut(NEW).unwrap().version = "20261205-t01".into();
+    assert!(rules.validate().is_err());
+}

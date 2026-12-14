@@ -161,7 +161,7 @@ pub fn slots(body: &Value, api: Api) -> Vec<Slot> {
         let external_only = root == "previous_input_messages"
             && !matches!(
                 body["model"].as_str(),
-                Some("deepseek-v4.1-flash" | "deepseek-v4.1-flash-1017" | "deepseek-4.1-flash")
+                Some("deepseek-v4.1-flash" | "deepseek-v4.1-flash-1017" | "deepseek-v4.1-flash-1214" | "deepseek-4.1-flash")
             );
         if let Some(nodes) = body[root].as_array() {
             for (i, msg) in nodes.iter().enumerate() {
@@ -287,6 +287,7 @@ pub(crate) fn worker_model(model: &str) -> bool {
             "kimi-k3.1-pro"
                 | "deepseek-v4.1-flash"
                 | "deepseek-v4.1-flash-1017"
+                | "deepseek-v4.1-flash-1214"
                 | "deepseek-4.1-flash"
                 | "glm-5.3-flash"
     )

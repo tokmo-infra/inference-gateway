@@ -117,6 +117,11 @@ pub(super) fn normalize_chat_store(body: &mut Value, model: &str, binding: &Bind
             "performance-default-v1",
             "20261205-t01"
         ) | (
+            "deepseek-v4.1-flash-1214",
+            Target::Dynamo,
+            "performance-default-v1",
+            "20261214-t01"
+        ) | (
             "kimi-k3.1-pro",
             Target::Router,
             "official-first-v1",

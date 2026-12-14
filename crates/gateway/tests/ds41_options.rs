@@ -28,7 +28,7 @@ async fn origin(
         "prompt_tokens_details":{"cached_tokens":3}});
     if body["stream"] == true {
         let frame = json!({"id":"chatcmpl-fixture","object":"chat.completion.chunk",
-            "model":MODEL,"created":1,"choices":[{"index":0,"delta":{"content":"OK"},
+            "model":body["model"],"created":1,"choices":[{"index":0,"delta":{"content":"OK"},
             "finish_reason":"stop"}],"usage":usage});
         (
             [(header::CONTENT_TYPE, "text/event-stream")],
@@ -36,7 +36,7 @@ async fn origin(
         )
     } else {
         let msg = json!({"id":"chatcmpl-fixture","object":"chat.completion",
-            "model":MODEL,"created":1,"choices":[{"index":0,"message":{"role":"assistant",
+            "model":body["model"],"created":1,"choices":[{"index":0,"message":{"role":"assistant",
             "content":"OK"},"finish_reason":"stop"}],"usage":usage});
         (
             [(header::CONTENT_TYPE, "application/json")],
@@ -71,10 +71,14 @@ async fn deployed_binding_handles_chat_options_and_rejects_templates_before_hist
             .with_state(sent),
     )
     .await;
-    let config = json!({"model_alias":{"deepseek-v4.1-flash":MODEL,"deepseek-4.1-flash":MODEL},
-        "model_routes":{MODEL:origin_url}, "backend_bindings":{MODEL:{"target":"dynamo-contract",
+    const LATEST: &str = "deepseek-v4.1-flash-1214";
+    let mut config = json!({"model_alias":{"deepseek-v4.1-flash":MODEL,"deepseek-4.1-flash":MODEL},
+        "model_routes":{MODEL:origin_url, LATEST:origin_url}, "backend_bindings":{MODEL:{"target":"dynamo-contract",
         "profile":"performance-default-v1", "version":"20261205-t01", "namespace":"ds41-test",
         "endpoints":["chat/completions","responses"],"responses_history":"shim","measured_usage":true}}});
+    config["backend_bindings"][LATEST] = config["backend_bindings"][MODEL].clone();
+    config["backend_bindings"][LATEST]["namespace"] = json!("ds41-1214-test");
+    config["backend_bindings"][LATEST]["version"] = json!("20261214-t01");
     let rules: Rules = serde_json::from_value(config).unwrap();
     rules.validate().unwrap();
     let client = reqwest::Client::builder()
@@ -131,6 +135,18 @@ async fn deployed_binding_handles_chat_options_and_rejects_templates_before_hist
         assert_eq!(baseline_wire["prompt_cache_key"], "preserved");
         assert!(baseline_body.contains("\"prompt_cache_hit_tokens\":3"));
         assert_eq!(baseline_body.contains("[DONE]"), stream);
+
+        let mut latest = body.clone();
+        latest["model"] = json!(LATEST);
+        latest["verbosity"] = json!("medium");
+        let response = client.post(&chat).json(&latest).send().await.unwrap()
+            .error_for_status().unwrap().text().await.unwrap();
+        let wire = upstream.try_recv().unwrap();
+        assert_eq!(wire["model"], LATEST);
+        assert!(wire.get("verbosity").is_none());
+        assert!(response.contains(LATEST));
+        assert!(!response.contains(MODEL));
+        assert_eq!(response.contains("[DONE]"), stream);
 
         // 021–030 use these five wire values, each in JSON and SSE.
         for (field, value) in [

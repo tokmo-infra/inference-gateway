@@ -24,7 +24,7 @@ impl Family {
             _ if model == "kimi-k3.1-pro" => Self::Kimi,
             _ if matches!(
                 model,
-                "deepseek-v4.1-flash-1017" | "deepseek-v4.1-flash" | "deepseek-4.1-flash"
+                "deepseek-v4.1-flash-1017" | "deepseek-v4.1-flash-1214" | "deepseek-v4.1-flash" | "deepseek-4.1-flash"
             ) =>
             {
                 Self::DeepSeek

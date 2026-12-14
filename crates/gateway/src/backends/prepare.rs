@@ -10,11 +10,13 @@ use serde_json::{Value, json};
 type Result<T> = std::result::Result<T, ApiError>;
 
 pub(crate) fn ds41_dynamo_options(model: &str, binding: &Binding) -> bool {
-    model == "deepseek-v4.1-flash-1017"
-        && binding.target == Target::Dynamo
+    binding.target == Target::Dynamo
         && binding.profile == models::deepseek_controls::PROFILE
-        // Reviewed deployment and the repository's loopback binding.
-        && matches!(binding.version.as_str(), "20261205-t01" | "20261205")
+        && matches!(
+            (model, binding.version.as_str()),
+            ("deepseek-v4.1-flash-1017", "20261205-t01" | "20261205")
+                | ("deepseek-v4.1-flash-1214", "20261214-t01")
+        )
 }
 
 fn chat_compat_options(body: &mut Value, ignore: bool, labels: &mut Vec<String>) -> Result<()> {

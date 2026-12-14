@@ -1276,7 +1276,7 @@ async fn process_inner(
             api == Api::Responses
                 && matches!(
                     (model.as_str(), binding.target),
-                    ("deepseek-v4.1-flash-1017", Target::Dynamo)
+                    ("deepseek-v4.1-flash-1017" | "deepseek-v4.1-flash-1214", Target::Dynamo)
                         | ("kimi-k3.1-pro", Target::Router)
                 )
         });

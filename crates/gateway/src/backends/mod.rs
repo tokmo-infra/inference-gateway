@@ -85,7 +85,7 @@ impl LegacyBindingCache {
     pub fn supports(model: &str, target: Target) -> bool {
         matches!(
             (model, target),
-            ("deepseek-v4.1-flash-1017", Target::Dynamo)
+            ("deepseek-v4.1-flash-1017" | "deepseek-v4.1-flash-1214", Target::Dynamo)
                 | ("kimi-k3.1-pro", Target::Router)
                 | ("glm-5.3" | "glm-5.3-flash", Target::Legacy)
         )

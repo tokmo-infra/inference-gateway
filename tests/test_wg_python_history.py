@@ -11,7 +11,9 @@ from test_plain_source_compat import lab, write
 
 
 PATH = '/v1/responses'
-WG_MODELS = ('deepseek-v4.1-flash-1017', 'kimi-k3.1-pro')
+DS = 'deepseek-v4.1-flash-1017'
+DS1214 = 'deepseek-v4.1-flash-1214'
+WG_MODELS = (DS, DS1214, 'kimi-k3.1-pro')
 GLM_MODELS = ('glm-5.3', 'glm-5.3-flash')
 A, B, UNCONFIGURED = ('127.0.0.1', '127.0.0.2', '127.0.0.3')
 
@@ -23,11 +25,14 @@ def test_wg_python_history(lab, tmp_path):
     rules = json.loads((Path(__file__).resolve().parents[1] /
                         'configs/backend-bindings.loopback.json').read_text())
     bindings = rules['backend_bindings']
+    bindings[DS1214] = dict(bindings[DS], namespace='ds41-loopback-1214', version='20261214-t01')
     for model in WG_MODELS:
         bindings[model].update(responses_history='shim', history_store='shared', history_require_identity=True)
     for model in GLM_MODELS:
         bindings[model] = dict(target='legacy', namespace=model, profile='test', version='1',
                                endpoints=['responses'], responses_history='stateless')
+    # Explicit text-only worker policy is required when the template sets global media limits.
+    bindings['glm-5.3-flash'].update(media_owner='remote-images-worker', media_inputs={'responses': {}})
     rules['model_routes'] = dict.fromkeys(bindings, origin)
     write(tmp_path / 'rules', rules)
 
@@ -82,6 +87,9 @@ def test_wg_python_history(lab, tmp_path):
             })
             assert root['store'] is True and root['id'].startswith('resp_shim_wgnewpython_')
             parent = root['id']
+            if model in (DS, DS1214):
+                other = DS if model == DS1214 else DS1214
+                post(B, other, headers=auth, parent=parent, status=404)
             child = continue_from(B, model, parent, 'authorization-root', auth)
             for headers in (
                 {'Authorization': 'Bearer different-fixture', 'X-Api-Key': auth['Authorization']},

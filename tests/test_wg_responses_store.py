@@ -12,7 +12,9 @@ import pytest
 from test_plain_source_compat import lab, request, write
 
 DS = 'deepseek-v4.1-flash-1017'
+DS1214 = 'deepseek-v4.1-flash-1214'
 K = 'kimi-k3.1-pro'
+STORED_MODELS = (DS, DS1214, K)
 GLMS = ['glm-5.3', 'glm-5.3-flash']
 BIN = os.environ.get('RUST_SHIM_BINARY')
 pytestmark = pytest.mark.skipif(not BIN, reason='requires built gateway')
@@ -23,7 +25,7 @@ def test_exclusive_channel_fresh_owner_restart(lab, tmp_path):
     tokens = {name: secrets.token_hex(32) for name in ['A', 'B', 'replacement', 'unknown']}
     def digest(name): return hashlib.sha256(tokens[name].encode()).hexdigest()
     acl = json.loads((tmp_path/'callers').read_text())
-    row = acl['callers']['source']; row['models'] = [DS, K, *GLMS]
+    row = acl['callers']['source']; row['models'] = [*STORED_MODELS, *GLMS]
     row['legacy_binding_cache'] = True
     row['wg_history_channels'] = {'first': [digest('A')], 'second': [digest('B')]}
     write(tmp_path/'callers', acl)
@@ -66,11 +68,13 @@ def test_exclusive_channel_fresh_owner_restart(lab, tmp_path):
         try:
             template=json.loads((Path(__file__).resolve().parents[1]/'configs/backend-bindings.loopback.json').read_text())
             bindings=template['backend_bindings'];bindings[K].update(responses_history='shim',history_require_identity=True,history_store='shared');bindings[DS]['history_require_identity']=True
+            bindings[DS1214] = dict(bindings[DS], namespace='ds41-loopback-1214', version='20261214-t01')
             for g in GLMS:bindings[g]=dict(target='legacy',namespace=g,profile='test',version='1',endpoints=['responses'],responses_history='stateless')
+            bindings['glm-5.3-flash'].update(media_owner='remote-images-worker', media_inputs={'responses': {}})
             template['model_routes']={m:f'http://127.0.0.1:{backend.server_port}' for m in bindings};write(tmp_path/'rules',template)
             parents={}
             with gateway(BIN,**env) as p:
-                for model in (DS,K):
+                for model in STORED_MODELS:
                     a=post('A',model,'first-'+model,stream=model==K);assert a['store'] is True and a['previous_response_id'] is None and a['id'].startswith('resp_shim_wgnewfixture_');parents[model]=a['id']
                     b=post('B',model,'separate',store=True);assert b['store'] is True;post('A',model,previous_response_id=b['id'],status=404)
                     post('A',model,previous_response_id=old_id,status=404)
@@ -80,7 +84,7 @@ def test_exclusive_channel_fresh_owner_restart(lab, tmp_path):
                     post(None,model,store=True,status=400);assert post('unknown',model)['store'] is False
                 for model in GLMS:
                     assert post('A',model)['store'] is False;post('A',model,store=True,status=400);post('A',model,previous_response_id=parents[DS],status=404)
-                assert len(stored())==4
+                assert len(stored()) == 2 * len(STORED_MODELS)
                 # A second writer must fail even before attempting public bind.
                 with gateway(BIN,ready=False,**env) as other:assert other.wait(5)!=0
                 assert 'writer already active' in (tmp_path/'log').read_text()
@@ -90,12 +94,14 @@ def test_exclusive_channel_fresh_owner_restart(lab, tmp_path):
             with gateway(BIN,**env):
                 for model,parent in parents.items():
                     post('A',model,previous_response_id=parent,status=404);post('B',model,previous_response_id=parent,status=404)
-                    post('replacement',K if model==DS else DS,previous_response_id=parent,status=404)
+                    for other in STORED_MODELS:
+                        if other != model:
+                            post('replacement', other, previous_response_id=parent, status=404)
                     child=post('replacement',model,previous_response_id=parent);assert child['previous_response_id']==parent and child['store'] is True
                     wire=json.dumps(calls[-1]['input']);assert 'first-'+model in wire and 'fixture-answer' in wire and 'follow' in wire
                     assert stored()[child['id']]==parent
                     no=post('replacement',model,store=False,previous_response_id=child['id']);assert no['store'] is False and no['id'] not in stored();post('replacement',model,previous_response_id=no['id'],status=404)
-                assert len(stored())==6
+                assert len(stored()) == 3 * len(STORED_MODELS)
             with gateway(BIN,ready=False,**{**env,'SHIM_HISTORY_NODE':'wgnewother'}) as p: assert p.wait(5)!=0
             assert set(parents.values())<=stored().keys() and hashlib.sha256(legacy.read_bytes()).digest()==old_digest
         finally:backend.shutdown()

@@ -45,3 +45,7 @@ tower = { version = "0.5", features = ["util"] }
 flate2 = "1.1"
 rcgen = { version = "0.13.2", default-features = false, features = ["ring"] }
 tempfile = "3"
+
+[features]
+# Only enabled on ingress builds with a pinned libzstd development archive.
+wan-zstd = []

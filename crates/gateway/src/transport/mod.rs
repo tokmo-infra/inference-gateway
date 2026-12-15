@@ -11,6 +11,8 @@ pub mod maintenance_canary;
 pub mod metrics;
 mod moderation;
 mod plain_compat;
+#[cfg(feature = "wan-zstd")]
+mod wan_zstd;
 pub mod tls;
 pub mod tls_callers;
 use crate::{
@@ -768,6 +770,8 @@ async fn metrics(State(app): State<Arc<App>>) -> String {
     if let Some(b) = &app.bandwidth {
         text.push_str(&format!("shim_media_budget_payload_bytes_per_second {}\nshim_media_budget_charged_bytes_total {}\nshim_media_budget_wait_seconds_total {}\n",b.payload_bytes_per_second(),b.charged_bytes.load(Ordering::Relaxed),b.wait_us.load(Ordering::Relaxed)as f64/1e6));
     }
+    #[cfg(feature = "wan-zstd")]
+    text.push_str(&wan_zstd::metrics());
     text.push_str(&failure_reason::metrics());
     if let Some(ledger) = &app.ledger {
         text.push_str(&ledger.metrics());
@@ -1152,6 +1156,10 @@ async fn process_inner(
     } else {
         900
     };
+    #[cfg(feature = "wan-zstd")]
+    let frame = wan_zstd::classify(&parts.headers, &obs.source, caller.as_ref())?;
+    #[cfg(feature = "wan-zstd")]
+    let cap = if frame.is_some() { cap.min(wan_zstd::MAX) } else { cap };
     let mut read = Vec::new();
     let received = wait(
         Some(obs.start + Duration::from_secs(listener_upload_seconds)),
@@ -1164,7 +1172,21 @@ async fn process_inner(
         ),
     )
     .await;
+    let upload_time = obs.start.elapsed();
     let raw = Bytes::from(read);
+    #[cfg(feature = "wan-zstd")]
+    let (raw, reservation) = if let Some(frame) = frame {
+        // Never send partial compressed data to the JSON diagnostics pipeline.
+        if let Err(error) = &received {
+            return Err(error.clone());
+        }
+        let start = Instant::now();
+        let decoded = cpu(&app, move || frame.unpack(raw, reservation, cap)).await?;
+        wan_zstd::observe_decode(start.elapsed());
+        decoded
+    } else {
+        (raw, reservation)
+    };
     obs.inbytes = raw.len();
     if let Some((_, record)) = &mut obs.failure {
         if received.is_ok() || !raw.is_empty() {
@@ -1175,7 +1197,7 @@ async fn process_inner(
     app.metrics
         .input_bytes
         .fetch_add(raw.len() as u64, Ordering::Relaxed);
-    app.metrics.observe(0, obs.start.elapsed());
+    app.metrics.observe(0, upload_time);
     obs.diagnostic.stage = "json_parse";
     obs.stage("validate_request");
     let (mut body, mut reservation) = cpu(&app, move || {

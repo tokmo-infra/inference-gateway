@@ -72,7 +72,7 @@ impl SamplingCanary {
         headers: &HeaderMap,
         scope: super::BindingScope<'_>,
         binding: &Binding,
-        anonymous: bool,
+        plain_deployment: Option<&str>,
     ) -> bool {
         if api == Api::CountTokens
             || !self.endpoints.iter().any(|e| e == api.endpoint())
@@ -89,9 +89,6 @@ impl SamplingCanary {
         let Cohort::Sessions { percent } = self.cohort else {
             return true;
         };
-        if anonymous {
-            return false;
-        }
         let name = binding
             .session_affinity_header
             .as_deref()
@@ -99,11 +96,14 @@ impl SamplingCanary {
         let Ok(Some(session)) = super::logical_session_key(headers, Some(name)) else {
             return false;
         };
-        let id = super::opaque_id(
-            scope.key,
-            "sampling/v1",
-            &[scope.tenant, &binding.namespace, &session],
-        );
+        // Registered source-compatible relays intentionally use a fresh
+        // request tenant on every call. Only sampling can reuse the logical
+        // session across those relays. Cache, auth and history stay isolated.
+        let (domain, tenant) = match plain_deployment {
+            Some(deployment) => ("sampling/plain/v1", deployment),
+            None => ("sampling/v1", scope.tenant),
+        };
+        let id = super::opaque_id(scope.key, domain, &[tenant, &binding.namespace, &session]);
         let bucket =
             u32::from_str_radix(&id[3..11], 16).expect("opaque id starts with v1. and hex") % 100;
         bucket < u32::from(percent)
@@ -188,7 +188,7 @@ mod tests {
             &h,
             BindingScope::new("t", b"key"),
             b,
-            false,
+            None,
         )
     }
     #[test]
@@ -202,6 +202,35 @@ mod tests {
             assert!(binding("all", pct).validate(MODEL).is_err());
         }
     }
+    #[test]
+    fn registered_plain_uses_the_session_and_never_the_request_nonce() {
+        let b = binding("short_text", 5);
+        let policy = b.sampling_canary.as_ref().unwrap();
+        let select = |h: &HeaderMap, nonce: &str| {
+            policy.select(
+                &json!({"input":"hello"}),
+                42,
+                Api::Responses,
+                h,
+                BindingScope::new(nonce, b"stable"),
+                &b,
+                Some("deployment"),
+            )
+        };
+        let mut h = HeaderMap::new();
+        assert!(!select(&h, "first"));
+        let mut count = 0;
+        for i in 0..1000 {
+            h.insert("x-session-id", i.to_string().parse().unwrap());
+            let before = select(&h, "nonce-A");
+            assert_eq!(before, select(&h, "nonce-B"));
+            count += usize::from(before);
+        }
+        assert!((15..90).contains(&count));
+        h.append("x-session-id", "duplicate".parse().unwrap());
+        assert!(!select(&h, "other"));
+    }
+
     #[test]
     fn native_controls_stay_authoritative() {
         let b = binding("all", 100);

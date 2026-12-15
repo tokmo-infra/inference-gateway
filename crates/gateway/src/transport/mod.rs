@@ -1446,7 +1446,10 @@ async fn process_inner(
         scope.legacy_cache = Some(app.legacy_cache.as_ref().ok_or_else(ApiError::backend)?);
     }
     let low_temperature = binding.sampling_canary.as_ref().is_some_and(|policy| {
-        policy.select(&body, obs.inbytes, api, &parts.headers, scope, binding, anonymous)
+        let plain_deployment = caller.as_ref()
+            .filter(|c| c.ephemeral())
+            .map(|_| app.tenant.as_str());
+        policy.select(&body, obs.inbytes, api, &parts.headers, scope, binding, plain_deployment)
     });
     let mut bound = backends::bind_scoped(binding, &model, scope, &obs.id, &parts.headers)?;
     if anonymous

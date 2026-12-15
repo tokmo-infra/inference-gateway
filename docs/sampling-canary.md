@@ -1,6 +1,6 @@
 # Session sampling canary
 
-The optional backend binding field below selects 1% of authenticated short text
+The optional backend binding field below selects 1% of eligible short text
 sessions that carry a valid session header. Remove the field to restore the
 original policy. Each canonical binding is independently configured. Aliases
 use that binding. Deploy and verify both temperature settings on **all** K31
@@ -18,8 +18,11 @@ gateway canary and drain outstanding requests before reverting the workers.
 ```
 
 Session selection uses a separate keyed hash of tenant, namespace and the
-configured logical session header (default X-Session-ID). Missing, ambiguous
-and anonymous sessions keep their existing policy. A fixed percentage keeps
+configured logical session header (default X-Session-ID). Registered source-compatible
+relays use a separate keyed hash domain scoped to the deployment, namespace
+and logical session because their request tenants rotate on every request.
+This assignment cannot grant any authorization or cache/history access.
+Missing and ambiguous sessions keep their existing policy. A fixed percentage keeps
 membership stable across retries and replicas sharing the binding key.
 The per-turn sampling controls and risk checks still apply. The isolated
 cohort mode is for a dedicated test listener only. It selects all requests

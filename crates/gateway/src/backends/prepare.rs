@@ -19,8 +19,19 @@ pub(crate) fn ds41_dynamo_options(model: &str, binding: &Binding) -> bool {
         )
 }
 
-fn chat_compat_options(body: &mut Value, ignore: bool, labels: &mut Vec<String>) -> Result<()> {
+fn chat_compat_options(body: &mut Value, reviewed: bool, labels: &mut Vec<String>) -> Result<()> {
     let obj = body.as_object_mut().expect("validated request object");
+    // The V4.1 renderer embeds any response_format as a mandatory schema.
+    // Plain text is the default. Forward all other shapes for backend validation.
+    if reviewed
+        && obj
+            .get("response_format")
+            .and_then(Value::as_object)
+            .is_some_and(|f| f.len() == 1 && f.get("type").and_then(Value::as_str) == Some("text"))
+    {
+        obj.remove("response_format");
+        labels.push("response_format:text-default".into());
+    }
     for (field, allowed, message) in [
         (
             "prompt_cache_retention",
@@ -40,7 +51,7 @@ fn chat_compat_options(body: &mut Value, ignore: bool, labels: &mut Vec<String>)
             return Err(ApiError::invalid(field, message));
         }
         // Only the reviewed binding treats these standard controls as hints.
-        if ignore {
+        if reviewed {
             if !value.is_null() {
                 labels.push(format!("{field}:ignored"));
             }

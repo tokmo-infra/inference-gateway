@@ -148,6 +148,50 @@ async fn deployed_binding_handles_chat_options_and_rejects_templates_before_hist
         assert!(!response.contains(MODEL));
         assert_eq!(response.contains("[DONE]"), stream);
 
+        // Text must render exactly like an omitted format on 1214. Only
+        // canonical text is a no-op. Leave validation and JSON guidance intact.
+        for (model, format, omit) in [
+            (LATEST, json!({"type":"text"}), true),
+            (MODEL, json!({"type":"text"}), false),
+            (LATEST, json!({"type":"json_object"}), false),
+            (
+                LATEST,
+                json!({"type":"json_schema","json_schema":{
+                "name":"record","strict":true,"schema":{"type":"object",
+                "properties":{},"additionalProperties":false}}}),
+                false,
+            ),
+            (LATEST, json!({"type":"text","extra":true}), false),
+            (LATEST, json!({"type":"invalid"}), false),
+            (LATEST, Value::Null, false),
+        ] {
+            let mut request = body.clone();
+            request["model"] = json!(model);
+            request["response_format"] = format.clone();
+            let mut expected = if model == LATEST {
+                wire.clone()
+            } else {
+                baseline_wire.clone()
+            };
+            if !omit {
+                expected["response_format"] = format;
+            }
+            let result = client
+                .post(&chat)
+                .json(&request)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert!(result.contains("\"content\":\"OK\""));
+            assert_eq!(result.contains("[DONE]"), stream);
+            assert_eq!(upstream.try_recv().unwrap(), expected);
+        }
+
         // 021–030 use these five wire values, each in JSON and SSE.
         for (field, value) in [
             ("prompt_cache_retention", json!("in_memory")),

@@ -9,6 +9,7 @@ pub mod prompt_registry;
 pub mod reasoning_tokens;
 mod request_errors;
 pub mod request_shape;
+pub(crate) mod public_ids;
 pub mod responses;
 pub mod stream;
 pub mod tools;

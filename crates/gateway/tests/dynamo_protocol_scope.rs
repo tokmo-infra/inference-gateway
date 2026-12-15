@@ -112,6 +112,7 @@ async fn generic_dynamo_binding_adapts_protocol_without_inheriting_ds_policy() {
     for stream in [false, true] {
         let mut request = legacy.clone();
         request["stream"] = json!(stream);
+        request["response_format"] = json!({"type":"text"});
         let reply = client
             .post(&chat)
             .json(&request)
@@ -129,6 +130,7 @@ async fn generic_dynamo_binding_adapts_protocol_without_inheriting_ds_policy() {
         );
         assert_eq!(sent["parallel_tool_calls"], false);
         assert_eq!(sent["verbosity"], "low");
+        assert_eq!(sent["response_format"], request["response_format"]);
         assert_eq!(sent["prompt_cache_retention"], "24h");
         assert!(!data.contains("\"tool_calls\""));
         assert!(data.contains(r#""finish_reason":"function_call""#));

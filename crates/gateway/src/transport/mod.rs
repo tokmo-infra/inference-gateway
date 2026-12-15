@@ -1289,7 +1289,7 @@ async fn process_inner(
     }
     let echo_controls = binding.protocol_compat()
         && binding.responses_echo_controls.unwrap_or(binding.target == Target::Dynamo);
-    let response_echo = (api == Api::Responses && echo_controls)
+    let mut response_echo = (api == Api::Responses && echo_controls)
         .then(|| crate::protocol::responses::ResponseEcho::capture(&body));
     let wg_channel = caller
         .as_ref()
@@ -1467,6 +1467,12 @@ async fn process_inner(
     if legacy_cache {
         scope.legacy_cache = Some(app.legacy_cache.as_ref().ok_or_else(ApiError::backend)?);
     }
+    let low_temperature = binding.sampling_canary.as_ref().is_some_and(|policy| {
+        let plain_deployment = caller.as_ref()
+            .filter(|c| c.ephemeral())
+            .map(|_| app.tenant.as_str());
+        policy.select(&body, obs.inbytes, api, &parts.headers, scope, binding, plain_deployment)
+    });
     let mut bound = backends::bind_scoped(binding, &model, scope, &obs.id, &parts.headers)?;
     if anonymous
         && !legacy_cache
@@ -1696,6 +1702,12 @@ async fn process_inner(
             &mut reservation,
         )
         .await?;
+        if low_temperature {
+            backends::sampling::apply(&mut body, &mut labels);
+            if let Some(echo) = response_echo.as_mut() {
+                echo.canonical_low = true;
+            }
+        }
         if beta_prefix {
             labels.push("deepseek-beta-prefix".into());
         }

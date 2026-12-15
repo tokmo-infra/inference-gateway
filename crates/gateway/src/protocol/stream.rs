@@ -384,9 +384,7 @@ impl Projector {
                 || line.starts_with("retry:")
                 || matches!(line, "id" | "retry")
             {
-                if !super::public_ids::contains_address(line) {
-                    metadata.push(line);
-                }
+                metadata.push(line);
             }
         }
         let has_data = !data.is_empty();
@@ -397,7 +395,6 @@ impl Projector {
             } else {
                 serde_json::from_str(&text).map_err(|_| ProtocolFailure("invalid event JSON"))?
             };
-            super::public_ids::project(&mut value);
             if self.api == Api::Chat {
                 if let Some(writes) = self.cache_writes {
                     writes.project_chat(&mut value);

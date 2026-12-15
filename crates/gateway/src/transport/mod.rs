@@ -1879,7 +1879,6 @@ async fn process_inner(
         .collect();
     for (name, value) in upstream.headers() {
         if !hop(name.as_str())
-            && !value.to_str().is_ok_and(crate::protocol::public_ids::contains_address)
             && !nominated.iter().any(|s| s == name.as_str())
             && !(public_tls && name.as_str().replace('_', "-").starts_with("x-shim-"))
         {
@@ -2040,7 +2039,6 @@ async fn process_inner(
     obs.diagnostic.stage = "response_projection";
     let (mut value, measured) = cpu(&app, move || {
         let mut value: Value = serde_json::from_slice(&raw).map_err(|_| ApiError::backend())?;
-        crate::protocol::public_ids::project(&mut value);
         let mut measured = ledger::Usage::default();
         measured.observe(&value, api);
         if dynamo {

@@ -62,6 +62,7 @@ pub struct MediaInputs {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Binding {
+    pub sampling_canary: Option<crate::backends::sampling::SamplingCanary>,
     pub target: Target,
     pub id: Option<String>,
     pub profile: String,
@@ -143,6 +144,9 @@ impl Binding {
     }
     pub fn validate(&self, model: &str) -> Result<(), String> {
         use crate::models::kimi_k3_chat;
+        if let Some(policy) = &self.sampling_canary {
+            policy.validate(model, self)?;
+        }
         if self.deepseek_stateless_compat && !(self.target == Target::Dynamo && self.protocol_compat()
             && crate::models::Family::resolve(model,self.model_family.as_deref()) == crate::models::Family::DeepSeek) {
             return Err("deepseek_stateless_compat requires a DeepSeek Dynamo protocol binding".into());

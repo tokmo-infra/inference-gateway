@@ -1,6 +1,7 @@
 //! Backend metadata is derived only from validated configuration and identity.
 mod protocol_options;
 pub mod prepare;
+pub mod sampling;
 use crate::{
     config::{Binding, Target},
     error::ApiError,

@@ -9,6 +9,7 @@ pub struct ResponseEcho {
     temperature: Option<Value>,
     top_p: Option<Value>,
     effort: Option<Value>,
+    pub(crate) canonical_low: bool,
 }
 
 impl ResponseEcho {
@@ -29,6 +30,7 @@ impl ResponseEcho {
                 .filter(|v| v.as_f64().is_some_and(|n| (0.0..=1.0).contains(&n)))
                 .cloned(),
             effort: effort.cloned(),
+            canonical_low: false,
         }
     }
 
@@ -36,6 +38,14 @@ impl ResponseEcho {
         let Some(response) = response.as_object_mut() else {
             return;
         };
+        // Dynamo's JSON encoder widens f32 to f64, while SSE uses the
+        // shortest decimal. Canonicalize only this exact representation.
+        // Never supply a missing field or conceal a different engine value.
+        if self.canonical_low && self.temperature.is_none()
+            && response.get("temperature").and_then(Value::as_f64) == Some(f64::from(0.1_f32))
+        {
+            response.insert("temperature".into(), json!(0.1));
+        }
         for (key, value) in [("temperature", &self.temperature), ("top_p", &self.top_p)] {
             if let Some(value) = value {
                 response.insert(key.into(), value.clone());

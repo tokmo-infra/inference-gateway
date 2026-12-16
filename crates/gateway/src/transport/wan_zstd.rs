@@ -5,7 +5,6 @@ use http::HeaderMap;
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-pub(super) const MAX: usize = 8 << 20;
 const MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 const CHECK: &str = "x-tokmo-body-sha256";
 static WIRE: AtomicU64 = AtomicU64::new(0);
@@ -57,6 +56,7 @@ pub(super) fn classify(
     h: &HeaderMap,
     peer: &str,
     caller: Option<&ingress::VerifiedCaller>,
+    cap: usize,
 ) -> Result<Option<Frame>> {
     // Non-backhaul traffic keeps its previous handling. Never infer trust from XFF.
     if !caller.is_some_and(|c| {
@@ -88,7 +88,7 @@ pub(super) fn classify(
     let wire = one(h, "content-length")?
         .parse::<usize>()
         .map_err(|_| invalid())?;
-    if wire == 0 || wire > MAX {
+    if wire == 0 || wire > cap {
         return Err(body_too_large());
     }
     let mut digest = [0; 32];
@@ -116,26 +116,37 @@ impl Frame {
         if size == 0 || size >= u64::MAX - 1 {
             return Err(invalid());
         }
-        if size > cap.min(MAX).min(src.len() * 64) as u64 {
+        if size > cap.min(src.len().saturating_mul(64)) as u64 {
             return Err(body_too_large());
         }
         Ok(size as usize)
+    }
+
+    // Match uncompressed upload admission, including its bounded wait. Charge
+    // both buffers before queueing CPU work or allocating the expanded body.
+    pub(super) async fn reserve(
+        &self,
+        reservation: &mut Reservation,
+        len: usize,
+    ) -> Result<()> {
+        let total = Self::charge(len).saturating_add(self.wire.saturating_mul(2));
+        reservation.resize_wait(total).await
+    }
+
+    fn charge(len: usize) -> usize {
+        len.saturating_mul(8).saturating_add(65536)
     }
 
     pub(super) fn unpack(
         self,
         src: Bytes,
         mut reservation: Reservation,
-        cap: usize,
+        len: usize,
     ) -> Result<(Bytes, Reservation)> {
-        let len = self.expanded_bytes(&src, cap)?;
         // SAFETY: read at most src.len() bytes. Reject trailing or joined frames.
         if unsafe { ZSTD_findFrameCompressedSize(src.as_ptr(), src.len()) } != src.len() {
             return Err(invalid());
         }
-        // Charge the expanded size and the still-live wire buffer *before* allocating.
-        let charge = len * 8 + 65536;
-        reservation.resize(charge + src.len() * 2)?;
         let mut out = vec![0u8; len];
         // SAFETY: distinct live buffers with their actual lengths. Require exact output.
         let n = unsafe { ZSTD_decompress(out.as_mut_ptr(), out.len(), src.as_ptr(), src.len()) };
@@ -143,7 +154,7 @@ impl Frame {
             return Err(invalid());
         }
         drop(src);
-        reservation.resize(charge)?;
+        reservation.resize(Self::charge(len))?;
         WIRE.fetch_add(self.wire as u64, Relaxed);
         PLAIN.fetch_add(len as u64, Relaxed);
         DECODED.fetch_add(1, Relaxed);

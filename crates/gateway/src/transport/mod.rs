@@ -1150,9 +1150,7 @@ async fn process_inner(
     }
     let listener_upload_seconds = caller.as_ref().map_or(900, ingress::VerifiedCaller::upload_seconds);
     #[cfg(feature = "wan-zstd")]
-    let frame = wan_zstd::classify(&parts.headers, &obs.source, caller.as_ref())?;
-    #[cfg(feature = "wan-zstd")]
-    let cap = if frame.is_some() { cap.min(wan_zstd::MAX) } else { cap };
+    let frame = wan_zstd::classify(&parts.headers, &obs.source, caller.as_ref(), cap)?;
     let mut read = Vec::new();
     let received = wait(
         Some(obs.start + Duration::from_secs(listener_upload_seconds)),
@@ -1174,10 +1172,12 @@ async fn process_inner(
             return Err(error.clone());
         }
         let start = Instant::now();
+        let len = frame.expanded_bytes(&raw, cap)?;
         if let Some(tx) = &mut obs.tls_request {
-            tx.read_bytes(frame.expanded_bytes(&raw, cap)?)?;
+            tx.read_bytes(len)?;
         }
-        let decoded = cpu(&app, move || frame.unpack(raw, reservation, cap)).await?;
+        frame.reserve(&mut reservation, len).await?;
+        let decoded = cpu(&app, move || frame.unpack(raw, reservation, len)).await?;
         wan_zstd::observe_decode(start.elapsed());
         decoded
     } else {

@@ -6,9 +6,11 @@
 
 在 88 的 Rust 1.95 Linux x86_64 构建容器内使用 `cargo build --locked --offline --release --features wan-zstd --bin tokmo-gateway`。按日常流程传入完整的 `SHIM_GIT_COMMIT`。静态链接构建镜像的 libzstd.a，默认搜索 /usr/lib/x86_64-linux-gnu，也可以显式给 SHIM_ZSTD_LIB_DIR。发布前确认构建镜像和归档已通过内部版本审查。按 Shim 蓝绿手册，先备机再主机，核实所有接流进程、开机选版，以及可能接管或保有旧连接的进程。旧版尚有云端可复用连接时不能开启压缩。
 
-只有经原有 plain_source_compat 认证且实际对端为 10.98.0.2 或 10.98.0.3 的内部请求参与。来源由连接识别，沿用调用方、路径与模型权限。请求的大小限制取调用方、媒体规则与 8 MiB 压缩通道限制的最小值。接收端在分配解压结果前预留内存。拒绝多帧、尾随字节、未知解压长度、解压比超过 64 和摘要不一致的输入。上游请求仍走原有 JSON 解析、缓存、路由、鉴权与计量逻辑。
+只对经原有 plain_source_compat 认证且实际对端为 10.98.0.2 或 10.98.0.3 的内部请求，以及通过 hk_https_backhaul 认证的香港 HTTPS 回源启用。来源由连接识别，沿用调用方、路径与模型权限。压缩体和解压后正文都遵守原路由的请求体上限，取调用方、媒体规则和维护入口适用限额中的最小值。压缩不再另设 8 MiB 上限。TLS 按展开体积检查预算。接收端在进入 CPU 池前为压缩体和展开正文一起预留内存，沿用上传阶段的等待预算。拒绝多帧、尾随字节、未知解压长度、解压比超过 64 和摘要不一致的输入。上游请求仍走原有 JSON 解析、缓存、路由、鉴权与计量逻辑。
 
 ## 发送端
+
+广州生产发送器在 tokmo-mass 的 relay/channel。先确认主备和所有可复用连接都支持大请求，再开启 SHIM_ZSTD_LARGE_ENABLED。回退时先关闭该开关并排空大帧。
 
 [Go 组件](newapi/wanbody.go) 是可独立测试的参考实现，需由维护 New API 的团队接入实际 HTTP 请求构造处。示例模块的 Go 版本为 1.25。先核对线上 Go 版本和依赖，再按项目既有方式引入。每个进程初始化一次 `pool, err := wanbody.New()`，处理错误并保持关闭。两套编码器均单线程，繁忙时原样发送。
 
@@ -26,10 +28,10 @@ req.Header = h
 _ = packed
 ```
 
-- 仅向 http://10.98.0.1:8080 的 Chat、Responses、Messages、Count Tokens 或 beta Chat 地址发送。只对 32 KiB 至 8 MiB 的 application/json POST 尝试，和模型名称无关。压缩节省不足 10%、压缩比超过 64、原有编码或签名等情况保留原文。流式上传、已有签名和二进制媒体继续走原有路径。
+- 仅向 http://10.98.0.1:8080 的 Chat、Responses、Messages、Count Tokens 或 beta Chat 地址发送。此目录的旧版参考发送器只对 32 KiB 至 8 MiB 的 application/json POST 尝试，和模型名称无关。压缩节省不足 10%、压缩比超过 64、原有编码或签名等情况保留原文。流式上传、已有签名和二进制媒体继续走原有路径。
 - 请求正文为一个含原始长度的标准 Zstd 帧。保留 Content-Type，设置 Content-Encoding 为 zstd。X-Tokmo-Body-Sha256 为最终原始 JSON 字节的 SHA-256 小写十六进制摘要，用于一致性校验。保留 Authorization 和 X-Session-ID。不得继承原始 Content-Length、重复编码或使用分块传输发送压缩体。不改 Accept-Encoding 与 SSE，不设置自动失败重放。
 - 请求已发出后遇到错误时禁止额外重发一份原始请求，以免重复执行或计费。关闭发送端开关只影响后续请求。排空已发送的压缩请求后才可回退接收端。
-- Shim 管理指标 `shim_wan_zstd_{decoded_total,invalid_total,wire_bytes_total,decoded_bytes_total,decode_microseconds_total}` 为进程累计量。按同一进程、同一窗口计算增量。解压计时含 CPU 调度，read_body 在解压前结束。invalid 计协议或数据错误，资源超限还需看 413、429。未带压缩的请求不在压缩字节统计里。
+- Shim 管理指标 `shim_wan_zstd_{decoded_total,invalid_total,wire_bytes_total,decoded_bytes_total,decode_microseconds_total}` 为进程累计量。按同一进程、同一窗口计算增量。解压计时含 CPU 调度，read_body 在解压前结束。invalid 计协议或数据错误，资源超限还需看 413、429、503。未带压缩的请求不在压缩字节统计里。
 
 ## 联调自检
 

@@ -7,6 +7,7 @@ use axum::{
     response::IntoResponse,
     routing::post,
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{sync::Arc, time::Duration};
@@ -77,7 +78,10 @@ async fn backend(
 #[tokio::test]
 async fn wireguard_ingress_decodes_before_model_policy_and_rejects_invalid_frames() {
     let (tx, mut seen) = mpsc::unbounded_channel();
-    let (origin, worker) = serve(Router::new().fallback(post(backend)).with_state(tx)).await;
+    let (origin, worker) = serve(Router::new()
+        .fallback(post(backend))
+        .layer(axum::extract::DefaultBodyLimit::max(16 << 20))
+        .with_state(tx)).await;
     let models = [
         "deepseek-v4.1-flash-1214",
         "deepseek-v4.1-flash-1017",
@@ -113,7 +117,7 @@ async fn wireguard_ingress_decodes_before_model_policy_and_rejects_invalid_frame
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("callers.json");
     let policy = |ip: &str| {
-        json!({"plain_source_compat":true,"src_cidrs":[ip],
+        json!({"plain_source_compat":true,"src_cidrs":[ip],"max_body_bytes":(13 << 20),
         "listeners":["plain"],"paths":["/v1/chat/completions"],"models":models})
     };
     std::fs::write(
@@ -131,10 +135,10 @@ async fn wireguard_ingress_decodes_before_model_policy_and_rejects_invalid_frame
     let registry = Registry::load(&file, None, false).unwrap();
     let client = reqwest::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(20))
         .build()
         .unwrap();
-    let budget = Budget::new(4 << 20);
+    let budget = Budget::new(160 << 20);
     let app = Arc::new(App {
         moonshot_messages_path: false,
         reasoning_keys: None,
@@ -202,6 +206,35 @@ async fn wireguard_ingress_decodes_before_model_policy_and_rejects_invalid_frame
     let r = send(&hk, &body, compress(&body)).bearer_auth("hk-test").send().await.unwrap();
     assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
     assert_eq!(seen.try_recv().unwrap()["messages"][0]["content"], text);
+    // Deterministic high-entropy Base64 yields a wire frame and a JSON body
+    // both larger than 8 MiB. The same request still pays the TLS byte budget.
+    let mut state = 1214u32;
+    let binary: Vec<u8> = (0..(9 << 20))
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        })
+        .collect();
+    let content = STANDARD.encode(binary);
+    let mut raw = sample(&content);
+    let wire = compress(&raw);
+    assert!(wire.len() > 8 << 20 && wire.len() < raw.len());
+    let r = send(&hk, &raw, wire.clone()).bearer_auth("hk-test").send().await.unwrap();
+    assert_eq!(r.status(), 413);
+    assert!(seen.try_recv().is_err());
+    let r = send(&url, &raw, wire).send().await.unwrap();
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    assert!(seen.try_recv().unwrap()["messages"][0]["content"] == content);
+    // Exceed the caller limit after expansion only, then on the wire too.
+    raw.resize((13 << 20) + 1, b' ');
+    let wire = compress(&raw);
+    assert!(wire.len() < 13 << 20);
+    for payload in [wire, raw.clone()] {
+        assert_eq!(send(&url, &raw, payload).send().await.unwrap().status(), 413);
+    }
+    assert!(seen.try_recv().is_err());
     hk_task.abort();
     for model in models {
         if let Ok(dir) = std::env::var("WAN_FIXTURE_DIR") {
@@ -287,6 +320,9 @@ async fn wireguard_ingress_decodes_before_model_policy_and_rejects_invalid_frame
             .status(),
         413
     );
+    // Simulate other requests occupying all but 4 MiB of the shared budget.
+    let mut busy = budget.reservation();
+    busy.resize(156 << 20).unwrap();
     let large: Vec<_> = (0..44_000u32)
         .flat_map(|i| {
             i.to_string()
@@ -303,6 +339,7 @@ async fn wireguard_ingress_decodes_before_model_policy_and_rejects_invalid_frame
             .status(),
         503
     );
+    drop(busy);
     let oversized = vec![0u8; (8 << 20) + 1];
     assert_eq!(
         send(&url, &oversized, compress(&oversized))

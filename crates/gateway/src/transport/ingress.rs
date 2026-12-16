@@ -113,6 +113,7 @@ struct Policy {
     listeners: Option<Vec<Listener>>,
     allow_keyless_src: bool,
     plain_source_compat: bool,
+    hk_https_backhaul: bool,
     wg_python_history_compat: bool,
     legacy_binding_cache: bool,
     #[serde(deserialize_with = "unique_labels")]
@@ -135,6 +136,7 @@ impl Default for Policy {
             listeners: None,
             allow_keyless_src: false,
             plain_source_compat: false,
+            hk_https_backhaul: false,
             wg_python_history_compat: false,
             legacy_binding_cache: false,
             wg_history_channels: BTreeMap::new(),
@@ -337,6 +339,12 @@ impl Registry {
                 || policy.src_cidrs.is_empty()
                 || policy.src_cidrs.iter().any(|n| n.addr() != n.network())
                 || !policy.valid_auth()
+                // A backhaul grant must not turn into a source-only or plain listener.
+                || (policy.hk_https_backhaul
+                    && (name != "hk"
+                        || policy.allow_keyless_src
+                        || policy.listeners() != [Listener::Tls]
+                        || policy.deepseek_large_media))
                 || [
                     policy.max_pending.unwrap_or(0),
                     policy.max_queue,
@@ -346,7 +354,7 @@ impl Registry {
                 .any(|n| n > 1_000_000)
                 || !(0.0..=3600.).contains(&policy.max_wait_s)
                 || policy.max_body_bytes
-                    > if policy.plain_source_compat {
+                    > if policy.plain_source_compat || policy.hk_https_backhaul {
                         PRIVATE_BODY
                     } else {
                         LARGE_BODY
@@ -666,6 +674,12 @@ impl VerifiedCaller {
             .as_ref()
             .is_none_or(|v| v.iter().any(|s| s.eq_ignore_ascii_case(model)))
     }
+    pub(super) fn hk_https_backhaul(&self) -> bool {
+        self.caller.policy.hk_https_backhaul && self.listener == Listener::Tls && self.auth == "key"
+    }
+    pub(super) fn upload_seconds(&self) -> u64 {
+        if self.listener == Listener::Plain || self.hk_https_backhaul() { 900 } else { 300 }
+    }
     pub fn body_limit(&self) -> usize {
         match &self.caller.policy {
             p if p.max_body_bytes != 0 => p.max_body_bytes,
@@ -789,6 +803,42 @@ mod compat_tests {
             .to_string()
             .replace("\"stable\":", &format!("\"stable\":{grant},\"stable\":"));
         assert!(Registry::parse(duplicate.as_bytes(), None).is_err());
+    }
+    #[test]
+    fn hk_backhaul_requires_explicit_keyed_tls_grant() {
+        let ip = "192.0.2.5".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer known".parse().unwrap());
+        let mut row = keyed();
+        let ordinary = parse(json!({"hk":row})).unwrap()
+            .authenticate(&headers, ip, Listener::Tls).unwrap();
+        assert_eq!(ordinary.upload_seconds(), 300);
+        assert!(!ordinary.hk_https_backhaul());
+        row["hk_https_backhaul"] = json!(true);
+        row["max_body_bytes"] = json!(PRIVATE_BODY);
+        row["paths"] = json!(["/v1/messages", "/v1/messages/count_tokens"]);
+        assert!(parse(json!({"other":row})).is_err());
+        let registry = parse(json!({"hk":row})).unwrap();
+        assert!(registry.authenticate(&headers, ip, Listener::Plain).is_err());
+        assert!(registry.authenticate(&HeaderMap::new(), ip, Listener::Tls).is_err());
+        assert!(registry.authenticate(&headers, "192.0.2.6".parse().unwrap(), Listener::Tls).is_err());
+        let hk = registry.authenticate(&headers, ip, Listener::Tls).unwrap();
+        assert_eq!(hk.upload_seconds(), 900);
+        assert_eq!(hk.body_limit(), 256 << 20);
+        assert_eq!(hk.non_media_body_limit(), hk.body_limit());
+        assert!(hk.path_allowed("/v1/messages") && hk.path_allowed("/v1/messages/count_tokens"));
+        assert!(!hk.path_allowed("/v1/responses"));
+        for (field, value) in [
+            ("max_body_bytes", json!(PRIVATE_BODY + 1)),
+            ("allow_keyless_src", json!(true)),
+            ("listeners", json!(["plain", "tls"])),
+            ("key_sha256", json!([])),
+            ("deepseek_large_media", json!(true)),
+        ] {
+            let mut bad = row.clone();
+            bad[field] = value;
+            assert!(parse(json!({"hk":bad})).is_err(), "{field}");
+        }
     }
     #[test]
     fn private_body_ceiling_does_not_expand_tls() {

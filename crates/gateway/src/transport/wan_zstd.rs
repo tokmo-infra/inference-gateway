@@ -59,11 +59,12 @@ pub(super) fn classify(
     caller: Option<&ingress::VerifiedCaller>,
 ) -> Result<Option<Frame>> {
     // Non-backhaul traffic keeps its previous handling. Never infer trust from XFF.
-    if !matches!(peer, "10.98.0.2" | "10.98.0.3")
-        || !caller.is_some_and(|c| {
-            c.listener == ingress::Listener::Plain && c.auth == "plain_source_compat"
-        })
-    {
+    if !caller.is_some_and(|c| {
+        c.hk_https_backhaul()
+            || (matches!(peer, "10.98.0.2" | "10.98.0.3")
+                && c.listener == ingress::Listener::Plain
+                && c.auth == "plain_source_compat")
+    }) {
         return Ok(None);
     }
     if !(h.get_all("content-encoding").iter().any(|v| {
@@ -104,30 +105,34 @@ unsafe extern "C" {
 }
 
 impl Frame {
+    // Read only the fixed-size frame header on the async executor. The full frame
+    // scan, digest verification and decompression remain on the CPU pool.
+    pub(super) fn expanded_bytes(&self, src: &[u8], cap: usize) -> Result<usize> {
+        if src.len() != self.wire || !src.starts_with(&MAGIC) {
+            return Err(invalid());
+        }
+        // SAFETY: the immutable slice covers src.len() initialized bytes.
+        let size = unsafe { ZSTD_getFrameContentSize(src.as_ptr(), src.len()) };
+        if size == 0 || size >= u64::MAX - 1 {
+            return Err(invalid());
+        }
+        if size > cap.min(MAX).min(src.len() * 64) as u64 {
+            return Err(body_too_large());
+        }
+        Ok(size as usize)
+    }
+
     pub(super) fn unpack(
         self,
         src: Bytes,
         mut reservation: Reservation,
         cap: usize,
     ) -> Result<(Bytes, Reservation)> {
-        if src.len() != self.wire || !src.starts_with(&MAGIC) {
+        let len = self.expanded_bytes(&src, cap)?;
+        // SAFETY: read at most src.len() bytes. Reject trailing or joined frames.
+        if unsafe { ZSTD_findFrameCompressedSize(src.as_ptr(), src.len()) } != src.len() {
             return Err(invalid());
         }
-        // SAFETY: both functions read at most src.len() bytes. A size_t error cannot
-        // match this small input length. Reject skippable, trailing and joined frames.
-        let (frame, size) = unsafe {
-            (
-                ZSTD_findFrameCompressedSize(src.as_ptr(), src.len()),
-                ZSTD_getFrameContentSize(src.as_ptr(), src.len()),
-            )
-        };
-        if frame != src.len() || size == 0 || size >= u64::MAX - 1 {
-            return Err(invalid());
-        }
-        if size > cap.min(MAX).min(src.len() * 64) as u64 {
-            return Err(body_too_large());
-        }
-        let len = size as usize;
         // Charge the expanded size and the still-live wire buffer *before* allocating.
         let charge = len * 8 + 65536;
         reservation.resize(charge + src.len() * 2)?;

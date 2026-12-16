@@ -1148,14 +1148,7 @@ async fn process_inner(
             tx.read_bytes(n as usize)?;
         }
     }
-    let listener_upload_seconds = if caller
-        .as_ref()
-        .is_some_and(|c| c.listener == ingress::Listener::Tls)
-    {
-        300
-    } else {
-        900
-    };
+    let listener_upload_seconds = caller.as_ref().map_or(900, ingress::VerifiedCaller::upload_seconds);
     #[cfg(feature = "wan-zstd")]
     let frame = wan_zstd::classify(&parts.headers, &obs.source, caller.as_ref())?;
     #[cfg(feature = "wan-zstd")]
@@ -1181,6 +1174,9 @@ async fn process_inner(
             return Err(error.clone());
         }
         let start = Instant::now();
+        if let Some(tx) = &mut obs.tls_request {
+            tx.read_bytes(frame.expanded_bytes(&raw, cap)?)?;
+        }
         let decoded = cpu(&app, move || frame.unpack(raw, reservation, cap)).await?;
         wan_zstd::observe_decode(start.elapsed());
         decoded

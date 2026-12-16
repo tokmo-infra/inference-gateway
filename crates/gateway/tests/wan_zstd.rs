@@ -119,7 +119,12 @@ async fn wireguard_ingress_decodes_before_model_policy_and_rejects_invalid_frame
     std::fs::write(
         &file,
         json!({"callers":{"test":policy("10.98.0.2/32"),
-        "other":policy("192.0.2.5/32")}})
+        "other":policy("192.0.2.5/32"),
+        "hk":{"hk_https_backhaul":true,"listeners":["tls"],"src_cidrs":["192.0.2.6/32"],
+        "paths":["/v1/chat/completions"], "max_body_bytes":(256 << 20),
+        "key_sha256":[hex::encode(Sha256::digest(b"hk-test"))]},
+        "tls":{"listeners":["tls"],"src_cidrs":["192.0.2.6/32"],
+        "key_sha256":[hex::encode(Sha256::digest(b"other-test"))]}}})
         .to_string(),
     )
     .unwrap();
@@ -134,7 +139,7 @@ async fn wireguard_ingress_decodes_before_model_policy_and_rejects_invalid_frame
         moonshot_messages_path: false,
         reasoning_keys: None,
         prompt_edge_identity: None,
-        tls_callers: None,
+        tls_callers: Some(transport::tls_callers::Metrics::new("0.125").unwrap()),
         ledger: None,
         node: "test".into(),
         callers: Some(arc_swap::ArcSwap::from_pointee(registry)),
@@ -176,6 +181,27 @@ async fn wireguard_ingress_decodes_before_model_policy_and_rejects_invalid_frame
             .header("x-session-id", "wan-smoke")
             .body(payload)
     };
+    // Model the authenticated TLS dispatch boundary with a synthetic peer.
+    let tls = transport::public_router(app.clone(), transport::ingress::Listener::Tls)
+        .layer(Extension(ConnectInfo(Peer("192.0.2.6:1234".parse().unwrap()))));
+    let (hk, hk_task) = serve(tls).await;
+    let sample = |text: &str| serde_json::to_vec(&json!({"model":models[2],
+        "messages":[{"role":"user","content":text}]})).unwrap();
+    let body = sample(&text);
+    for key in ["other-test", "invalid"] {
+        let r = send(&hk, &body, compress(&body)).bearer_auth(key).send().await.unwrap();
+        assert!(r.status().is_client_error());
+        assert!(seen.try_recv().is_err());
+    }
+    let big = sample(&text.repeat(4));
+    assert!(big.len() > 131072 && compress(&big).len() < 131072);
+    let r = send(&hk, &big, compress(&big)).bearer_auth("hk-test").send().await.unwrap();
+    assert_eq!(r.status(), 429);
+    assert!(seen.try_recv().is_err());
+    let r = send(&hk, &body, compress(&body)).bearer_auth("hk-test").send().await.unwrap();
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    assert_eq!(seen.try_recv().unwrap()["messages"][0]["content"], text);
+    hk_task.abort();
     for model in models {
         if let Ok(dir) = std::env::var("WAN_FIXTURE_DIR") {
             // Optional cross-language fixture written by the New API sender test.

@@ -152,6 +152,14 @@ pub async fn request_scoped(
 ) -> Result<Vec<String>> {
     body["model"] = json!(model);
     let mut labels = vec!["backend-contract".into()];
+    // Default before model normalization so model-specific constraints still win.
+    if api != Api::CountTokens
+        && let Some(t) = binding.default_temperature
+        && body.get("temperature").is_none()
+    {
+        body["temperature"] = json!(t);
+        labels.push("sampling:default-temperature".into());
+    }
     let dynamo = binding.target == Target::Dynamo;
     if dynamo && binding.protocol_compat() {
         if binding.deepseek_stateless_compat && matches!(api, Api::Messages | Api::CountTokens) {

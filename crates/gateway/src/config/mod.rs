@@ -62,6 +62,8 @@ pub struct MediaInputs {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Binding {
+    /// Applied only to generation requests that omitted the field, before model policy.
+    pub default_temperature: Option<f64>,
     pub sampling_canary: Option<crate::backends::sampling::SamplingCanary>,
     pub target: Target,
     pub id: Option<String>,
@@ -144,6 +146,13 @@ impl Binding {
     }
     pub fn validate(&self, model: &str) -> Result<(), String> {
         use crate::models::kimi_k3_chat;
+        if let Some(t) = self.default_temperature {
+            if !(0.0..=2.0).contains(&t) || self.sampling_canary.is_some() {
+                return Err(format!(
+                    "default_temperature for {model} requires 0..=2 and no sampling_canary"
+                ));
+            }
+        }
         if let Some(policy) = &self.sampling_canary {
             policy.validate(model, self)?;
         }

@@ -206,3 +206,50 @@ def test_cache_scope(candidate, model):
     other_model = FLASH if model == FULL else FULL
     w, _ = send(origins[other_model], tls, other_model, CHAT, key='alice', tls=trust, extra=dict(cache_salt='partition-a'))
     assert w['cache_salt'] != a
+
+
+def test_temperature_reload_per_model(candidate, tmp_path):
+    origins, plain, tls, trust = candidate
+    path = tmp_path / 'candidate/rules.json'
+    rules = json.loads(path.read_text())
+    binding = rules['backend_bindings'][FLASH]
+
+    def publish(value):
+        if value is None:
+            binding.pop('default_temperature')
+        else:
+            binding['default_temperature'] = value
+        tmp = path.with_suffix('.tmp')
+        tmp.write_text(json.dumps(rules))
+        tmp.replace(path)
+
+    def observe(expected):
+        until = time.monotonic() + 6
+        while True:
+            status, _ = request(plain, CHAT, body=dict(model=FLASH, messages=[
+                dict(role='user', content='hello')], stream=False, max_tokens=16))
+            assert status == 200
+            wire = origins[FLASH].seen[-1][0]
+            if wire.get('temperature') == expected:
+                assert ('temperature' in wire) == (expected is not None)
+                return
+            assert time.monotonic() < until
+            time.sleep(.15)
+
+    observe(None)
+    publish(.1)
+    observe(.1)  # no session header
+    for api in ROUTES[FLASH]:
+        for supplied in ({}, {'temperature': 0}, {'temperature': .73}):
+            wire, _ = send(origins[FLASH], tls, FLASH, api, stream=True, tls=trust,
+                           key='alice', extra={**supplied, 'top_p': .8})
+            assert wire['temperature'] == supplied.get('temperature', .1)
+            assert wire['top_p'] == .8
+    assert 'temperature' not in send(origins[FULL], plain, FULL, CHAT)[0]
+    publish(0)
+    observe(0)
+    publish(2.1)
+    time.sleep(2.5)
+    observe(0)  # last valid snapshot remains live
+    publish(None)
+    observe(None)

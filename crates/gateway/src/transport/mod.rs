@@ -1211,6 +1211,7 @@ async fn process_inner(
     if !body.is_object() {
         return Err(ApiError::invalid("", "Request body must be an object."));
     }
+    let client_fields = errors::ClientFields::capture(&body);
     if let Some(canary) = canary {
         canary.check(&mut body, &parts.uri)?;
     }
@@ -1950,7 +1951,7 @@ async fn process_inner(
         .await?;
         let raw = Bytes::from(raw);
         obs.diagnostic.upstream_body(&raw, api);
-        let error = errors::from_http_body(status.as_u16(), &raw, api, clipped).error;
+        let error = errors::from_http_with_fields(status.as_u16(), &raw, api, clipped, &client_fields).error;
         obs.error_code = Some(error.code.clone());
         if let Some((_, record)) = &mut obs.failure {
             record.stage("upstream_http");

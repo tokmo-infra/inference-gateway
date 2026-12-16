@@ -93,3 +93,20 @@ File-writer tests advance time to verify the seven-day boundary without waiting 
 week, and verify segment rotation, oldest-first eviction, private permissions,
 restart persistence and exclusive writer ownership. HTTP tests exercise both
 stderr and private files for each protocol.
+
+## Client-facing validation errors
+
+For HTTP 400 and 422 the Rust ingress recognizes Dynamo validation messages,
+Serde failures and structured validation paths. It constructs a public message
+and code, keeping the endpoint's error format. For example, a rejected Chat
+`reasoning` option reports `unsupported_parameter` with `param=reasoning` and
+points to `reasoning_effort`. This is a response translation only. It does not
+remove fields, change successful requests or retry inference.
+
+Only fixed public paths or short identifier-like top-level field names checked
+against the original request are eligible. The latter are limited to the first
+64 keys, ASCII identifiers of at most 40 bytes, excluding credential-like names.
+Multiple unsupported fields are listed without choosing a misleading single
+`param`. Nested key names, raw rejected values, backend-only names, unknown
+free text and truncated errors are never copied from an upstream diagnostic.
+In-stream errors use fixed public fields only and retain native event formats.

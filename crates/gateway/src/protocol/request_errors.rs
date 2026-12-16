@@ -1,4 +1,6 @@
 //! Translate known rejections without returning backend prose or request values.
+mod validation;
+pub(crate) use validation::ClientFields;
 use super::{Api, diagnostics, errors::Classified};
 use crate::error::ApiError;
 use regex::Regex;
@@ -134,8 +136,8 @@ fn chat_error(text: &str) -> Option<Classified> {
     Some(at("max_tokens_out_of_range", field, message))
 }
 
-pub(super) fn classify(api: Api, body: Option<&Value>, text: &str) -> Option<Classified> {
-    if let Some(error) = body.and_then(|b| structured_error(api, b)) {
+pub(super) fn classify(api: Api, body: Option<&Value>, text: &str, fields: &ClientFields) -> Option<Classified> {
+    if let Some(error) = body.and_then(|b| structured_error(api, b, fields)) {
         return Some(error);
     }
     if text.len() > 4096 {
@@ -143,6 +145,9 @@ pub(super) fn classify(api: Api, body: Option<&Value>, text: &str) -> Option<Cla
     }
     let text = text.trim();
     let text = text.strip_prefix("Validation: ").unwrap_or(text);
+    if let Some(error) = validation::classify(api, text, fields) {
+        return Some(error);
+    }
     if api == Api::Chat
         && let Some(error) = chat_error(text)
     {
@@ -184,7 +189,7 @@ pub(super) fn classify(api: Api, body: Option<&Value>, text: &str) -> Option<Cla
     if let Some(detail) =
         text.strip_prefix("Failed to deserialize the JSON body into the target type: ")
     {
-        return Some(schema_error(api, detail));
+        return Some(schema_error(api, detail, fields));
     }
     None
 }
@@ -209,7 +214,7 @@ fn context_error(api: Api, limit: u64, actual: Option<u64>) -> Option<Classified
     Some(at("context_length_exceeded", field, message))
 }
 
-fn structured_error(api: Api, body: &Value) -> Option<Classified> {
+fn structured_error(api: Api, body: &Value, fields: &ClientFields) -> Option<Classified> {
     // Dynamo's structured public details can survive a generic "Invalid request".
     let details = body
         .get("error")
@@ -222,16 +227,32 @@ fn structured_error(api: Api, body: &Value) -> Option<Classified> {
         };
         return context_error(api, d["limit"].as_u64()?, actual);
     }
+    if let Some(error) = body.get("error")
+        && matches!(error["code"].as_str(), Some("unsupported_parameter" | "unknown_parameter"))
+        && let Some(key) = error["param"].as_str().filter(|s| !s.contains(['.', '[']))
+    {
+        return Some(validation::extra(api, key, fields));
+    }
     let detail = body["detail"]
         .as_array()
         .filter(|v| v.len() == 1)?
         .first()?;
+    if matches!(detail["type"].as_str(), Some("extra_forbidden" | "value_error.extra"))
+        && let Some(loc) = detail["loc"].as_array()
+        && let [key] = (if loc.first().and_then(Value::as_str) == Some("body") { &loc[1..] } else { &loc[..] })
+    {
+        return Some(validation::extra(api, key.as_str()?, fields));
+    }
     let path = diagnostics::detail_parameter(body, api)?;
     let (code, message) = match detail["type"].as_str()? {
         "missing" | "value_error.missing" => (
             "missing_required_parameter",
             "Provide this required parameter.",
         ),
+        "extra_forbidden" | "value_error.extra" => ("unsupported_parameter", "Remove this unsupported field."),
+        "literal_error" | "enum" | "type_error.enum" => ("invalid_parameter_value", "Check the allowed values for this field."),
+        "greater_than" | "greater_than_equal" | "less_than" | "less_than_equal" => ("parameter_out_of_range", "Value outside the supported range."),
+        "float_type" | "float_parsing" | "type_error.float" => ("invalid_parameter_type", "Expected a number."),
         "string_type" | "type_error.str" => ("invalid_parameter_type", "Expected a string."),
         "int_type" | "int_parsing" | "type_error.integer" => {
             ("invalid_parameter_type", "Expected an integer.")
@@ -246,7 +267,7 @@ fn structured_error(api: Api, body: &Value) -> Option<Classified> {
     Some(at(code, &path, message))
 }
 
-fn schema_error(api: Api, detail: &str) -> Classified {
+fn schema_error(api: Api, detail: &str, fields: &ClientFields) -> Classified {
     let (head, tail) = detail.split_once(": ").unwrap_or(("", detail));
     let path = diagnostics::public_path(head, api);
     let rest = if path.is_some() { tail } else { detail };
@@ -268,6 +289,9 @@ fn schema_error(api: Api, detail: &str) -> Classified {
             path,
             "User message content must be a string or an array of supported content blocks. Check each block's type and required fields.",
         );
+    }
+    if let Some(error) = validation::schema(api, path.as_deref(), rest, fields) {
+        return error;
     }
     // Serde may quote a field name. Publish it only if it is on the public schema.
     if let Some(field) = rest.strip_prefix("missing field ").and_then(|s| {

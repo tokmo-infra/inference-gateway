@@ -1,5 +1,6 @@
 //! Classify upstream failures without exposing backend text or credentials.
 use crate::{error::ApiError, protocol::Api};
+pub(crate) use super::request_errors::ClientFields;
 use regex::Regex;
 use serde_json::{Value, json};
 use std::sync::LazyLock;
@@ -238,13 +239,17 @@ pub fn from_body(status: u16, raw: &[u8]) -> Classified {
 }
 
 pub fn from_http_body(status: u16, raw: &[u8], api: Api, clipped: bool) -> Classified {
+    from_http_with_fields(status, raw, api, clipped, &ClientFields::default())
+}
+
+pub(crate) fn from_http_with_fields(status: u16, raw: &[u8], api: Api, clipped: bool, fields: &ClientFields) -> Classified {
     if clipped {
         return classify(status, "");
     }
     let parsed = serde_json::from_slice::<Value>(raw).ok();
     let text = body_text(parsed.as_ref(), raw);
     if matches!(status, 400 | 422)
-        && let Some(classified) = super::request_errors::classify(api, parsed.as_ref(), &text)
+        && let Some(classified) = super::request_errors::classify(api, parsed.as_ref(), &text, fields)
     {
         return classified;
     }
@@ -282,7 +287,7 @@ fn code(values: &[&Value]) -> Option<u16> {
         })
     })
 }
-fn stream_class(status: Option<u16>, kinds: &[&Value], text: &str) -> Classified {
+fn stream_class(api: Api, status: Option<u16>, kinds: &[&Value], text: &str) -> Classified {
     let kinds: Vec<_> = kinds
         .iter()
         .filter_map(|v| v.as_str())
@@ -292,10 +297,9 @@ fn stream_class(status: Option<u16>, kinds: &[&Value], text: &str) -> Classified
     if has(&["context_length_exceeded"]) || CTX.is_match(text) {
         return classify(400, CONTEXT);
     }
-    if let Some(s @ 400..=599) = status {
-        return classify(s, text);
-    }
-    let s = if has(&["rate_limit_error", "rate_limit_exceeded", "rate_limited"]) {
+    let s = if let Some(s @ 400..=599) = status {
+        s
+    } else if has(&["rate_limit_error", "rate_limit_exceeded", "rate_limited"]) {
         429
     } else if has(&["overloaded_error", "service_unavailable"]) {
         503
@@ -308,12 +312,18 @@ fn stream_class(status: Option<u16>, kinds: &[&Value], text: &str) -> Classified
         "invalid_prompt",
         "invalid_request",
         "invalid_parameter",
+        "unsupported_parameter",
         "bad_request",
     ]) {
         400
     } else {
         500
     };
+    if matches!(s, 400 | 422)
+        && let Some(mapped) = super::request_errors::classify(api, None, text, &ClientFields::default())
+    {
+        return mapped;
+    }
     classify(s, text)
 }
 fn response_code(class: &str) -> &'static str {
@@ -329,6 +339,10 @@ fn field<'a>(value: &'a Value, key: &str) -> &'a Value {
 }
 
 pub fn sanitize_event(value: &mut Value) {
+    sanitize_api_event(value, Api::Chat);
+}
+
+pub(super) fn sanitize_api_event(value: &mut Value, api: Api) {
     if !value.is_object() {
         return;
     }
@@ -343,7 +357,7 @@ pub fn sanitize_event(value: &mut Value) {
             let status = code(&[field(e, "code")]).or_else(|| {
                 (field(e, "type") == "timeout_error").then_some(504)
             });
-            let c = stream_class(status, &[field(e, "type")], &message);
+            let c = stream_class(api, status, &[field(e, "type")], &message);
             let (kind, message) = if field(e, "type")
                 .as_str()
                 .is_some_and(|s| s.eq_ignore_ascii_case("overloaded_error"))
@@ -360,7 +374,7 @@ pub fn sanitize_event(value: &mut Value) {
             value["error"] = json!({"type":kind,"message":message});
         } else {
             let c = stream_class(
-                code(&[field(e, "code"), field(value, "code")]),
+                api, code(&[field(e, "code"), field(value, "code")]),
                 &[field(e, "type"), field(e, "code")],
                 &message,
             );
@@ -373,7 +387,7 @@ pub fn sanitize_event(value: &mut Value) {
         }
     } else if value.get("object").and_then(Value::as_str) == Some("error") {
         let c = stream_class(
-            code(&[field(value, "code")]),
+            api, code(&[field(value, "code")]),
             &[field(value, "type"), field(value, "code")],
             &field(value, "message").as_str().unwrap_or_default(),
         );
@@ -382,7 +396,7 @@ pub fn sanitize_event(value: &mut Value) {
         && (value.get("message").is_some() || value.get("code").is_some())
     {
         let c = stream_class(
-            code(&[field(value, "code")]),
+            api, code(&[field(value, "code")]),
             &[field(value, "code")],
             field(value, "message").as_str().unwrap_or_default(),
         );
@@ -397,7 +411,7 @@ pub fn sanitize_event(value: &mut Value) {
     {
         let e = &value["response"]["error"];
         let c = stream_class(
-            code(&[field(e, "code")]),
+            api, code(&[field(e, "code")]),
             &[field(e, "code")],
             field(e, "message").as_str().unwrap_or_default(),
         );

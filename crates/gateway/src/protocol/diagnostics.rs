@@ -4,6 +4,12 @@ use serde_json::{Value, json};
 static SCHEMAS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
     serde_json::from_str(include_str!("diagnostic_fields.json")).unwrap()
 });
+// Public top-level names can also identify an option sent to the wrong API.
+pub(super) fn known_root(name: &str) -> bool {
+    name.len() <= 64 && [Api::Chat, Api::Responses, Api::Messages]
+        .iter().any(|api| SCHEMAS[api.endpoint()].get(name).is_some())
+}
+
 fn checked(parts: &[Value], mut schema: &Value) -> Option<String> {
     if parts.is_empty() || parts.len() > 12 {
         return None;

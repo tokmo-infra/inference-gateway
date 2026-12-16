@@ -1,7 +1,7 @@
 //! Bounded incremental framing and protocol-owned response projection.
 use super::{
     Api,
-    errors::{sanitize_event, truthy},
+    errors::{sanitize_api_event, truthy},
 };
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
@@ -511,7 +511,7 @@ impl Projector {
         if self.api == Api::Responses {
             self.project_response_fields(&mut value);
         }
-        sanitize_event(&mut value);
+        sanitize_api_event(&mut value, self.api);
         self.failed = true;
         self.terminal = true;
         encode_event(event, &value)

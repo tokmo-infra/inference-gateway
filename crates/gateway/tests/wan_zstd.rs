@@ -193,7 +193,8 @@ async fn wireguard_ingress_decodes_before_model_policy_and_rejects_invalid_frame
         assert!(r.status().is_client_error());
         assert!(seen.try_recv().is_err());
     }
-    let big = sample(&text.repeat(4));
+    let big = sample(&(0..9000).map(|i| format!("case {i}: test case\n")).collect::<String>());
+    assert!(big.len() <= 64 * compress(&big).len());
     assert!(big.len() > 131072 && compress(&big).len() < 131072);
     let r = send(&hk, &big, compress(&big)).bearer_auth("hk-test").send().await.unwrap();
     assert_eq!(r.status(), 429);

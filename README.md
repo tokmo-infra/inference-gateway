@@ -1,36 +1,58 @@
 # inference-gateway · 推理网关
 
-两台 CPU 节点内网 Shim 的替换项目。Rust 核心处理 HTTP 转发、Chat / Responses / Messages、工具、用量、会话历史和 Router / Dynamo 绑定；独立 Python Worker 处理媒体编解码。生产仍按原发布流程逐台切换。
+Rust 网关接收 HTTP/TLS 请求，处理 Chat、Responses 和 Messages 协议，管理工具调用、用量和会话历史，并按模型绑定转发到 Router 或 Dynamo。图片和视频由独立的 Python Worker 处理。
 
 | 目录 | 内容 |
 |---|---|
 | crates/gateway/src/ | Rust 核心；config、models、backends、protocol、transport、history、media 分别负责配置、模型策略、后端、协议、传输、历史和媒体客户端 |
 | src/shim/ | 仅用于协议测试的 Python 参考实现，不随 wheel 发布 |
-| src/shim_media/ | 独立媒体 Worker，对应拟部署的 /opt/shim-media |
+| src/shim_media/ | 独立媒体 Worker，部署目录示例：`/opt/shim-media` |
 | configs/ | 安全起步配置和参数预设示例 |
 | deploy/systemd/、scripts/ | llm-shim.service、llm-shim-canary.service 和 shim-media.service 的独立启动入口 |
 | tests/ | 网关单测、本地 HTTP/媒体测试、可选后端联调 |
 | docs/ | [部署及回滚](docs/deployment.md)、[构建与离线安装](docs/build.md)、[后端对接](docs/backend-contract.md)、[Responses 会话存储](docs/response-history.md) |
+
+## 构建与测试
 
     cargo build --release --locked --bin tokmo-gateway
     cargo test --workspace --locked
     python -m pip install -e '.[media,test]'
     python -m pytest -q
 
-本仓只维护 Shim：协议转换、模型兼容策略、会话历史和媒体 Worker。Router、Dynamo 源码分别在 `inference-engine` 的 `router/`、`dynamo/`，镜像构建输入在 `images/`；模型运行参数在 `model-runtime-config`。生产目录中的实际参数、节点、启动命令按模型归档到 `model-runtime-config/models/`，A1/A2 共用部署配置在其 `shared/shim/`。完整验收与历史回执留在本机生产目录，不向 `inference-tests` 推送；实际部署基线另经 `prod-config` PR 交 `wynn-approve` 审批。仓库不保存凭据、客户原始请求或编解码二进制。生产 HTTP/TLS 统一入口已部署；当前固定制品及限制见 docs/tencent-shim-production-20261208.md。
+## 代码与部署配置
 
-新后端通过显式 `backend_bindings` 接入实际 HTTP 入口，示例见 [本机联调配置](configs/backend-bindings.loopback.json)。此路径只用于已由入口隔离的固定租户，Dynamo / Router 的 Responses 可显式接入持久化 Shim 历史，跨节点续轮由 ID 指定的 shard 处理；`local` 仍只用于单个固定 owner 的本机联调。配置条件、真实 HTTP 回归命令及待验收范围见 [后端对接](docs/backend-contract.md) 和 [2026-12-04 联调记录](docs/backend-integration-20261204.md)。
+- 本仓维护协议转换、模型兼容、会话历史和媒体 Worker。Router、Dynamo 和镜像构建输入分别在 `inference-engine` 的 `router/`、`dynamo/` 和 `images/`。
+- 生产参数、节点和启动命令按模型归档到 `model-runtime-config/models/`，A1/A2 共用配置在该仓库的 `shared/shim/`。实际部署基线通过 `prod-config` PR 交给 `wynn-approve` 审批。
+- 完整验收记录和历史回执仅留在本机生产目录，不推送到 `inference-tests`。凭据、客户原始请求和编解码二进制保留在仓库外。
 
-Rust 入口要求每个模型路由有明确绑定，使用 `history_store=shared`。迁移时需要显式补齐能力和策略；不会把错误配置静默转发到默认模型。配置无效则启动失败，热加载无效则保留上次验证通过的完整快照。
+## 入口与路由
+
+使用 `scripts/start-shim` 启动 Rust 网关。默认启用[统一入口](docs/unified-ingress.md)，主备模式使用 `--primary-standby`。启动前移除旧版实现选择变量，回滚时使用上一版 Rust 制品。
+
+为每条 `model_routes` 配置对应的 `backend_bindings`，分别选择模型策略和后端协议。缺少绑定时启动失败；热加载验证失败时，正在运行的进程继续使用上一份完整配置。
+
+- 统一入口使用 Shim 持久历史时，设置 `history_store=shared` 和 `SHIM_HISTORY_PLACEMENT=strict-local`。同机升级时保留同一个[历史写入服务](docs/history/rolling-upgrade.md)。
+- 已隔离的固定租户可用 `--binding-only` 做[本机联调](configs/backend-bindings.loopback.json)。进程内 `history_store=local` 只适合单进程联调。旧分片模式按 ID 续接，见 [Responses 会话存储](docs/response-history.md)。
+- [后端对接](docs/backend-contract.md)列出绑定条件和 HTTP 回归命令；[2026-12-04 联调记录](docs/backend-integration-20261204.md)列出当时实测的场景。
 
 模型后端换址、非 VIP 节点灰度见 [Shim 滚动维护](docs/shim-rolling-maintenance.md)；入口版本的预检、切换、排空和回滚见 [入口切换工具](docs/ingress-rollout-tool.md)。
 
-`scripts/start-shim` 只启动 Rust。统一入口为默认，主备使用 --primary-standby，内部绑定使用 --binding-only。移除旧版实现选择环境变量后启动，回滚使用上一版 Rust。模型参数与 Router / Dynamo 类型独立选择，连接池、资源限额、取消和 TTFT 指标覆盖全部模型。万并发与媒体带宽配置见 [Rust 运行与容量](docs/rust-runtime.md)、[不同带宽双机部署](docs/asymmetric-nodes.md) 和 [验证范围](docs/rust-validation.md)。
+容量规划、连接池、取消和首字延迟（TTFT）见 [Rust 运行与容量](docs/rust-runtime.md)、[不同带宽双机部署](docs/asymmetric-nodes.md) 和[验证范围](docs/rust-validation.md)。
 
-DeepSeek 内联静态图片先经过媒体 Worker，压缩后再验证模型输入限制。原件资源上限为 128 MiB、100,000,000 像素；超出返回 413。每张输出独立满足 4 MiB、最长边 8192 和 `ds_span <= 1024`，追加图片不会按整轮数量重压旧图。此原件预算是网关预处理扩展，不代表原厂上传限制。Worker 按预计解码内存共享 2 GiB 准入预算，排队 30 秒、转换 60 秒；超时或资源不足仍明确失败。
+## DeepSeek 图片处理
 
-部署该策略须同时更新 Rust Shim 和 Python Worker，并保持 `SHIM_REQUEST_MEMORY_MIB` 至少为默认的 4096。HTTP JSON 解析按请求字节的 8 倍预留内存；512 MiB 的备用节点配置会在 48 MiB 图片经 base64 编码后提前返回 429。总 HTTP 请求体仍受独立的 256 MiB 上限和并发内存预算约束。回归入口为 `tests/test_deepseek_large_images.py`；设置 `RUST_SHIM_BINARY` 才会执行真实 Rust HTTP 与全新 Worker 的历史重放检查。
+| 阶段 | 检查内容 |
+|---|---|
+| HTTP 接入 | JSON 请求体最高 256 MiB，调用方、监听器或媒体规则可以设置更低的上限。内联图片按 Base64 编码后的请求体计入。 |
+| 原图检查 | Worker 接受的单张静态原图最多 128 MiB、100,000,000 像素，超限返回 413。 |
+| 模型输入 | 每张图单独处理，输出最多 4 MiB、最长边 8192 像素，且 `ds_span <= 1024`。追加图片时，已有图片仍按各自内容处理。 |
 
-Rust Shim 的 Chat、Responses 和 Messages 支持从 HTTPS URL 读取图片。此能力默认关闭；启用条件、安全限制和隔离部署要求见 [远程图片 URL](docs/remote-image-urls.md)。
+图片 Worker 的 16 槽和 64 槽配置分别共享 2 GiB 和 16 GiB 解码预算。DeepSeek 图片排队上限 30 秒，处理上限 60 秒。HTTPS 图片默认关闭，开启方法见[远程图片 URL](docs/remote-image-urls.md)。
 
-内网与 GitHub 主线保留各自历史。2026-12-09 A1 备用和 A2 生产新连接已更新为固定制品 `720f605`，沿用 `6d6764d` 媒体 Worker；生产 K31 为匹配协议修复的 3P3D。A1 专测入口已撤除，腾讯测试复用 A2 生产链路。已验证范围及旧连接保留状态见 [本轮生产记录](docs/tencent-k31-production-20261209.md)；主线提交不等于重新构建或重新部署制品。
+部署时同步更新网关和媒体 Worker，建议保留 `SHIM_REQUEST_MEMORY_MIB=4096` 或更高预算。网关按请求体字节数的 8 倍加 64 KiB 预留解析内存。例如 48 MiB 原图转为 Base64 后已有 64 MiB，加上 JSON 等开销，512 MiB 预算会触发 `503 gateway_capacity_exceeded`。设置 `RUST_SHIM_BINARY` 后运行 `tests/test_deepseek_large_images.py`，可通过真实 Rust HTTP 入口和新启动的 Worker 检查历史重放。
+
+## 发布记录
+
+内网与 GitHub 主线各自保留提交历史。构建和部署单独执行，线上版本以实际运行的制品为准。见 [12 月 8 日 HTTP/TLS 统一入口发布记录](docs/tencent-shim-production-20261208.md)。
+
+2026-12-09 A1 备用和 A2 生产新连接已更新为固定制品 `720f605`，沿用 `6d6764d` 媒体 Worker；生产 K31 为匹配协议修复的 3P3D。A1 专测入口已撤除，腾讯测试复用 A2 生产链路。已验证范围及旧连接保留状态见 [本轮生产记录](docs/tencent-k31-production-20261209.md)。

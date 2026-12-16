@@ -1,4 +1,4 @@
-//! Bounded structural diagnostics: fixed field names and types, never values.
+//! Record bounded field names and types only. Request values stay out of diagnostics.
 use super::Api;
 use serde_json::{Value, json};
 

@@ -10,7 +10,7 @@ pub struct CacheWrites {
 
 impl CacheWrites {
     /// Only a complete, unambiguous pair from the upstream Router is evidence.
-    /// Missing measurements must never become synthetic zero counters.
+    /// Preserve missing measurements so callers can distinguish them from measured zeros.
     pub fn from_headers(headers: &HeaderMap) -> Option<Self> {
         fn count(headers: &HeaderMap, name: &str) -> Option<u64> {
             let values = headers.get_all(name);

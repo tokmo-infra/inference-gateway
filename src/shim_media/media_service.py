@@ -140,8 +140,8 @@ class Service:
         return error('media_queue_full', status)
 
     def release(self, path, amount):
-        # Failed jobs have no directory. Never reclaim a charge for files we
-        # failed to remove (including a transient filesystem error).
+        # Failed jobs may have no directory. Keep charging any files left on
+        # disk after a cleanup error so the next admission sees their size.
         try:
             shutil.rmtree(path)
         except FileNotFoundError:
@@ -447,8 +447,8 @@ class Service:
             if proc and proc.returncode is None:
                 with suppress(ProcessLookupError):
                     os.killpg(proc.pid, signal.SIGKILL)
-                # Shutdown may cancel the worker during timeout cleanup. A live
-                # child must not outlast its files, memory charge or result.
+                # Even if shutdown cancels timeout cleanup, reap the child before
+                # releasing its files and memory or publishing the result.
                 reaped = asyncio.create_task(proc.wait())
                 try:
                     await asyncio.shield(reaped)
@@ -513,7 +513,7 @@ class Service:
             return error('unsupported_media_type', 400)
         if mime not in MIMES[self.args.kind] or remote_image and mime not in HTTP_IMAGE_TYPES or profile == REMOTE_ANIM and mime not in ANIM_TYPES:
             return error('unsupported_media_type', 400)
-        # Stable opaque scope, never a raw URL, message or authentication token.
+        # Accept only an opaque 64-character hex digest as the cache scope.
         if not re.fullmatch(r'[a-f0-9]{64}', scope):
             return error('invalid_media_scope', 400)
         if request.headers.get('Content-Encoding', 'identity') != 'identity':
@@ -689,10 +689,9 @@ class Service:
                         return self.busy('spool', busy_status)
                 self.reserved += delta
                 reservation = needed
-                # Do not turn disk savings into extra concurrent decoders. The
-                # old pool allowed at most four Kimi image codecs. Share the
-                # existing decode gate with DeepSeek; large or non-native images
-                # run alone in that budget. No full decode in the submit handler.
+                # Disk and decode budgets are independent. Kimi shares the image
+                # decode pool with DeepSeek: charge 512 MiB for a small native image
+                # and 2 GiB otherwise. Full decoding runs in the worker process.
                 decode_bytes = (DEEPSEEK_DECODE_MEMORY // 4 if native and size <= self.max_input
                                 else DEEPSEEK_DECODE_MEMORY)
             now = time.monotonic()
@@ -780,8 +779,8 @@ class Service:
                     if not data:
                         raise OSError('truncated image cache result')
                 except OSError:
-                    # Headers were already sent. Do not return a partial image
-                    # as valid; a subsequent lookup falls back to POST.
+                    # Headers are already on the wire. Invalidate the truncated file
+                    # and close the stream so a subsequent lookup can fall back to POST.
                     self.media_cache.invalidate(key, lease.created)
                     if request.transport:
                         request.transport.close()
@@ -976,7 +975,7 @@ def main():
             cache_root.is_relative_to(spool_root / kind) for kind in DEFAULT)):
         arg.error('image cache directory must be separate from the transient image and video spool')
     a.spool.mkdir(mode=0o700, parents=True, exist_ok=True)
-    # The directory belongs to this instance; state must not share a directory with another worker service.
+    # One worker instance owns each spool directory for the lifetime of this lock.
     import fcntl
     with (a.spool/'.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

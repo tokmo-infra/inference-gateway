@@ -1,4 +1,4 @@
-//! Opt-in fresh history generation. Never initialize a marker in any existing directory.
+//! Initialize a fresh history generation only in a newly created directory.
 use fs2::FileExt;
 use std::{
     fs::{self, File, OpenOptions},

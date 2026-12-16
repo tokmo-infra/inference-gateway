@@ -243,8 +243,8 @@ class MediaCache:
         if lease is None:
             return None
         try:
-            # Keep the pin even on timeout. A stalled receipt read must not
-            # block converted image or video reads.
+            # A timed-out read still owns the pin. The separate receipt lane
+            # keeps converted images and videos available while that read finishes.
             pool = self.readers[RECEIPT_KIND if lease.receipt else kind]
             read = asyncio.get_running_loop().run_in_executor(pool, self._read_first, lease)
             try:
@@ -447,7 +447,7 @@ class MediaCache:
 
     def _remove_batch(self, order, counter, target, limit, *, now=None):
         # Both sort keys have order indexes. Read at most one batch plus the
-        # number of pinned keys; an I/O failure never makes a charge disappear.
+        # number of pinned keys. Keep charges for entries whose removal failed.
         where, args = ('WHERE expires<=?', (now,)) if now is not None else ('', ())
         rows = self.db.execute(f'SELECT key, charge FROM entries {where} ORDER BY {order}, key LIMIT ?',
                                (*args, limit)).fetchall()
@@ -567,7 +567,7 @@ class MediaCache:
 
     async def save(self, source, key, scope, profile, source_mime, mime, created, *, kind='image', changed=True):
         if kind == 'image' and not changed:
-            return  # Native originals must never be linked into the cache.
+            return  # Unchanged images use validation receipts instead of cached originals.
         await self._save(source, key, scope, profile, source_mime, mime, created, kind, changed, None)
 
     async def save_receipt(self, key, scope, profile, mime, created, digest, size):
@@ -590,7 +590,7 @@ class MediaCache:
                                 else (len(receipt), 2 * BLOCK))
                 low = self.capacity - (self.capacity + 9) // 10
                 if charge <= low:
-                    # A large video fsync must not occupy the SQLite/lookup lane.
+                    # Run video fsync separately to keep SQLite lookups responsive.
                     # The writer lock still limits source sync to one at a time.
                     if receipt is None:
                         await asyncio.to_thread(self._sync_source, source)

@@ -1,4 +1,4 @@
-//! Optional, narrow legacy scrape surface. Never mount the internal management router here.
+//! Expose only the legacy scrape endpoints. Management routes use a separate listener.
 use axum::{
     Json, Router,
     extract::{ConnectInfo, Request, State},

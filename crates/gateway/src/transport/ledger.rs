@@ -1,4 +1,4 @@
-//! V1 usage ledger; the inference path never waits for disk.
+//! V1 usage ledger. A dedicated writer handles disk I/O off the request path.
 use crate::protocol::Api;
 use serde_json::Value;
 use std::{
@@ -74,7 +74,7 @@ impl Usage {
                 n
             }
         });
-        // Each usage event is a cumulative snapshot, never an increment.
+        // Usage events carry cumulative totals. Keep the highest value seen per field.
         self.prompt = self.prompt.max(prompt);
         self.cached = self.cached.max(
             u[details]["cached_tokens"]

@@ -1,8 +1,8 @@
 # 2026-12-04：DeepSeek Dynamo + Shim、Kimi Router + Shim 联调
 
-> 本页保留首次联调的版本与结果。后续仔细复查发现的参数丢失、默认值和媒体兼容遗漏，以及新增验证，见 [同日二次复核](backend-parity-audit-20261204.md)。不能仅凭本页的 194 项回归判定完整对齐。
+> 本页保留首次联调的版本与结果。后续仔细复查发现的参数丢失、默认值和媒体兼容遗漏，以及新增验证，见 [同日二次复核](backend-parity-audit-20261204.md)。本页的 194 项回归覆盖组件联调，完整对齐还需后续验收。
 
-本轮在 macOS arm64 本机运行真实 Shim HTTP 服务、真实 Dynamo frontend / Router，以及合成推理引擎 / loopback P/D。没有向 92/93 发请求、登录、部署、重启或清理缓存。线上对比使用已有归档；官方对比使用文档，没有调用付费厂商 API。**本记录是协议与组件联调结果，不能作为真实模型、P/D 缓存或生产发布的完整验收结论。**
+本轮在 macOS arm64 本机运行真实 Shim HTTP 服务、真实 Dynamo frontend / Router，以及合成推理引擎 / loopback P/D。没有向 92/93 发请求、登录、部署、重启或清理缓存。线上对比使用已有归档；官方对比使用文档，没有调用付费厂商 API。**本记录覆盖协议与组件联调。真实模型、P/D 缓存和生产发布需分别验收。**
 
 ## 版本和测试结果
 
@@ -31,7 +31,7 @@ Python **3.10.22 与 3.14.10** 的完整回归均为 **194 passed、2 skipped、
 1. 原仓库的 `prepare_backend_request` 等接入模块没有接到实际 HTTP 入口。新增按模型显式 binding 的转发路径，直接复用这些模块，不重复经过旧 Shim 规则。客户凭证/内部控制头不透传；命名空间由受信上下文产生。
 2. Dynamo 的内部流与公开语义不同：补齐 DeepSeek Chat 末 choice usage 和 cache hit/miss 字段、Messages 延迟首帧、Responses 终态/时间字段与未知可选计数处理。计数缺失和异常 EOF 返回错误；没有用零掩盖缺失。
 3. DeepSeek Responses 默认请求丢失已生成的思考。Dynamo 需要显式选择思考返回，Shim 在此模型 binding 中补上选择；JSON `reasoning_text` 与 SSE 增量均验证通过。仅传 instructions 时补出等价的空 input 集合，以满足后端类型要求。没有在共享 Dynamo 中加入 DeepSeek 默认策略。
-4. Responses 需要明确的历史 owner。增加显式本地有界 store，验证先保存再完成、分支、store=false、隔离和公开回显。两台 Shim 共享历史、持久化、旧 ID 迁移仍未实现，不能用 local 模式替代。
+4. Responses 需要明确的历史 owner。增加显式本地有界 store，验证先保存再完成、分支、store=false、隔离和公开回显。本轮只验证了 local 模式，双机共享历史、持久化和旧 ID 迁移仍待实现。
 5. 在使用新 binding 的配置中，未知模型返回 404，避免 highspeed 拼写/别名漏配后落到其他模型。测试通过显式别名映射验证实际 P/D 收到正确模型名。
 6. 媒体解码预算超限仍返回 413；提示改为聚合解码内存预算，并在原错误有可靠数字时返回限制值和拒绝时已计入字节。删除误导性的“换多模态模型”建议。没有更改引擎内存限额、图片尺寸或历史内容。
 
@@ -41,9 +41,9 @@ Python **3.10.22 与 3.14.10** 的完整回归均为 **194 passed、2 skipped、
 
 | 已有证据 | 本轮复核 | 边界 |
 |---|---|---|
-| `outputs/ds41-sampling-audit-20261204/REPORT.md` | 复用现役默认/显式/null/关闭思考的兼容口径；新增真实 frontend 参数断言 | 不能据此证明新引擎采样输出已逐题等价 |
+| `outputs/ds41-sampling-audit-20261204/REPORT.md` | 复用现役默认/显式/null/关闭思考的兼容口径；新增真实 frontend 参数断言 | 新引擎的采样输出仍需逐题比较 |
 | `notes/vllm-pd/dsv41-flash/production-b300-4p2-2d8-20261109/DELIVERY.md` 的 R11.5/R11.6 | 关闭思考空字段、三协议 stop 透传；复验 Dynamo 既有正文 stop 门控测试 | 模板实际渲染、真实 token 停止位置、256 条线上旧版记录不是新版上线结果 |
-| `outputs/k31-shim-param-fix-20261204/README.md` | temp=1、top_p=.95、Chat n=1/penalties=0，仅归一化显式字段；named→required；工具 schema 内同名字段不改 | 这是现役兼容策略，不能写成官方对非法显式值的处理 |
+| `outputs/k31-shim-param-fix-20261204/README.md` | temp=1、top_p=.95、Chat n=1/penalties=0，仅归一化显式字段；named→required；工具 schema 内同名字段不改 | 对非法显式值的处理沿用本服务的兼容策略 |
 | `outputs/k31-stop-400-investigation-20261204/findings.json` | highspeed 别名明确选中 Kimi；未知模型 404；上下文错误保持 400 并可恢复 | 不冒称已回放客户原始请求；模拟错误不测实际分词边界 |
 | `outputs/k31-tool-id-400-investigation-20261204-1654/findings.json` | Kimi 工具调用/回填 ID 与 Unicode 透传；错误消息去内部信息；DeepSeek Messages 使用实际返回的 toolu ID 回填 | Kimi 严格配对校验仍属于引擎；本轮没有重新执行运行容器源码或模型工具链 |
 | `outputs/k31-media-413-investigation-20261204/findings.json` | 三协议注入已归档解码预算错误，验证 413、两项数字、正确文案、后续恢复 | 只模拟错误报文，没有分配 716 MB 媒体或修改生产预算 |
@@ -57,12 +57,12 @@ Python **3.10.22 与 3.14.10** 的完整回归均为 **194 passed、2 skipped、
 | DeepSeek Chat usage | 末个 choice 块携带累计量，hit/miss 与 cached/总输入相符；不额外加 usage-only 帧，符合当前 [Chat 文档](https://api-docs.deepseek.com/api/create-chat-completion/) 的字段/位置。计数为合成引擎事实，真实 token 准确性未测。 |
 | DeepSeek 思考 | 非空 Chat reasoning_content、Responses reasoning_text 分开返回；原生 Responses 默认缺口已补齐。实际开关/强度和模型行为待 GPU 验收。依据 [思考文档](https://api-docs.deepseek.com/guides/thinking_mode/) 与 [Responses 指南](https://api-docs.deepseek.com/guides/responses_api/)。 |
 | DeepSeek 采样 | 保留现役 compat-v1，Chat 缺省 top_p=.95；官方当前 Flash 缺省/非思考 top_p 及档位别名规则存在差异。没有在本次联调中悄悄替换兼容口径。依据 [思考文档](https://api-docs.deepseek.com/guides/thinking_mode/)。 |
-| DeepSeek Messages 参数 | 官方 budget_tokens 忽略、max_tokens 可省略及 temperature 范围与通用 Anthropic 后端规则并不完全相同。当前保留有效采样兼容和原生校验；这些边界未完成逐项实测，不能宣称全量官方一致。依据 [Anthropic 兼容文档](https://api-docs.deepseek.com/guides/anthropic_api/)。 |
+| DeepSeek Messages 参数 | 官方 budget_tokens 忽略、max_tokens 可省略及 temperature 范围与通用 Anthropic 后端规则并不完全相同。当前保留有效采样兼容和原生校验；这些边界仍待逐项与官方行为比对。依据 [Anthropic 兼容文档](https://api-docs.deepseek.com/guides/anthropic_api/)。 |
 | DeepSeek Responses 历史 | 官方是无状态服务；本服务为现役客户兼容保留可选有状态续接，是扩展。多实例共享历史待接入。依据 [Responses API](https://api-docs.deepseek.com/api/create-response/)。 |
-| Kimi 固定参数与工具 | 官方固定参数的非法显式取值会拒绝；现役 Shim 归一化后接受。指定名称转 required 也不保证只调用指定函数。这两项是明确兼容例外，不能写成同义等价。依据 [模型参数](https://platform.kimi.com/docs/api/models-overview.md)。 |
+| Kimi 固定参数与工具 | 官方固定参数的非法显式取值会拒绝；现役 Shim 归一化后接受。指定名称转为 required 后，模型仍可选择其他函数。这两项兼容处理会改变原始语义。依据 [模型参数](https://platform.kimi.com/docs/api/models-overview.md)。 |
 | Kimi Chat 流式 usage | 新 binding 默认不开启；显式 include_usage=true 时只有一份末尾 choices=[] 用量块；省略/false 不公开该块，已联调。依据 [Chat 文档](https://platform.kimi.com/docs/api/chat.md)。 |
 | 图片/视频与 URL | 内联图片与 Worker 转换已联调。当前 Worker 拒绝 URL；Dynamo Responses/Messages 视频未发布；与支持相应输入的官方托管 API 存在范围差异。Kimi 视频 HTTP 全链路、识图及原始张量等价未验收。依据 [Kimi 视觉文档](https://platform.kimi.com/docs/guide/use-kimi-vision-model.md)。 |
-| 缓存 TTL 与写入计量 | 本地计数只验证实际值的转发/拒绝未知值；容量淘汰不等于官方显式 TTL，不能宣称 5m/1h 已实现。依据 [Kimi 缓存文档](https://platform.kimi.com/docs/guide/context-caching.md)。 |
+| 缓存 TTL 与写入计量 | 本地计数只验证实际值的转发/拒绝未知值；本地缓存按容量淘汰，官方 5m/1h 显式 TTL 仍待实现。依据 [Kimi 缓存文档](https://platform.kimi.com/docs/guide/context-caching.md)。 |
 
 Kimi Responses / Messages 的已有 2026-12-03 官方快照位于 `outputs/k31-shim-formats-20261203/official/`。本轮文档工具未能重新抓取两页正文，故不将旧快照说成 12-04 新抓取结果；当前官方 [文档索引](https://platform.kimi.com/docs/llms.txt) 仍列出这两个入口。
 

@@ -18,7 +18,7 @@ HTTP_IMAGE_INPUT = 128 * 2**20
 HTTP_IMAGE_PIXELS = 24_000_000
 
 
-# Source admission is a preprocessing resource budget, not a model image limit.
+# Check source size before conversion; the model sees a separate output limit.
 # DeepSeek's model-facing image is checked only after per-image normalization.
 DEEPSEEK_INPUT = 128 * 2**20
 DEEPSEEK_PIXELS = 100_000_000
@@ -30,7 +30,7 @@ DEEPSEEK_MAX_EDGE = 8192
 
 
 def policy_version(profile, kind=None):
-    # Admission changes must not reuse cached failures or older video output.
+    # Version the key with the policy so new rules invalidate old failures and video results.
     if profile == 'deepseek':
         return 'shim-media-ds-v6'
     if profile == REMOTE_IMAGE_PROFILE:

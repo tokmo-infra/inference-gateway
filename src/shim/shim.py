@@ -29,7 +29,7 @@ HOP = {"connection","keep-alive","proxy-authenticate","proxy-authorization","te"
 _rc = {"mtime": 0.0, "rules": {}}
 def log(msg):
     # SHIM_LOGESC_01（10-04 对抗审查）：日志里有客户端原样传来的字符串（rw 里的 reasoning_effort/thinking.type、model、max_tokens、path），
-    # 不转义换行就能往日志里伪造整行（tokmo-shim-exporter 据日志出指标和告警）。只转义 \r \n，其余原样：一条消息永远只占一行。
+    # 导出器按行统计请求。只转义 \r 和 \n，确保每条消息恰好占一行。
     msg = str(msg).replace("\r", "\\r").replace("\n", "\\n")
     print(f"[shim {time.strftime('%F %T')}] {msg}", flush=True)
 
@@ -75,7 +75,7 @@ _PARAM_RES = (re.compile(r"\('body', '([A-Za-z_]{1,40})'"),
               re.compile(r"'([A-Za-z_]{1,40})'"))
 _CTX_RE = re.compile(r"context length|context window|maximum context|too many tokens|prompt is too long|input is too long|"
                      r"maximum allowed length", re.I)
-# 文案都是固定字符串；10-08 逐条对过 New API 默认的自动禁用关键词，一个都不含（测试里有断言）
+# 固定文案由测试对照 New API 的渠道自动禁用关键词检查（10-08）。
 _CTX_MSG = ("prompt is too long: the input plus max_tokens exceeds this model's maximum context length. "
             "Shorten the input or lower max_tokens.")
 
@@ -117,7 +117,7 @@ _MEDIA_BUDGET_RE = re.compile(r"VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES=(\d{1,20})\s
 def _err_class(status, text):
     """→ (类别, 下游状态码, OpenAI 风格 type, code, message, param)"""
     # SHIM_MEDIA_OVER_01: 引擎拒超大media(解码后超VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES),
-    # router常把引擎400包成500; 属客户端入参过大,归413而非5xx(语义正确且不误报告警)
+    # Router 有时将引擎的输入超限错误包装为 500。还原为 413，便于调用方缩小请求。
     if _MEDIA_OVER_RE.search(text):
         budget = _MEDIA_BUDGET_RE.search(text)
         detail = (f" Limit: {budget[1]} bytes; accounted at rejection: {budget[2]} bytes."
@@ -443,7 +443,7 @@ def adapt(body: dict, ua: str):
     for k, v in r.get("sampling_defaults", {}).items():
         if k not in body and k not in _fs:
             body[k] = v; rw.append(f"default:{k}={v}")
-        # force_sampling 列出的 key：客户没传时不补默认值、不记录，保持原样透传（鑫豪口径）
+        # 只改写并记录调用方显式传入的采样参数。
     # 5.5) SHIM_TOOLCHOICE_THINK_01: k31 开思考时"指定函数对象"tool_choice 会 400
     #      (Kimi 官方: tool_choice={"type":"function","function":{"name":..}} 与 thinking 不兼容;
     #       required/auto/none 允许)。k31 不可关思考, 故仅把"指定函数对象"降级为 required
@@ -621,7 +621,7 @@ def adapt_responses(body: dict):
     m = str(body.get("model", "")).lower()
     if m not in [str(x).lower() for x in r.get("responses_adapt_for", [])]:
         return body, rw, None
-    # store 默认 true 时引擎把每条请求/响应存进进程内存、永不淘汰；关掉后 previous_response_id 必然找不到，与其偶尔碰巧成功不如明确拒绝
+    # 此路径关闭引擎的进程内历史存储，因此在转发前拒绝依赖历史的续写。
     if body.get("previous_response_id") and r.get("responses_reject_previous_response_id", True):
         return body, ["reject:previous_response_id"], {"error": {
             "message": "previous_response_id is not supported by this service; please send the full conversation in `input`.",
@@ -666,7 +666,7 @@ def adapt_responses(body: dict):
         if k in ("top_p", "temperature"):
             if k not in _fs and body.get(k) is None:
                 body[k] = v; rw.append(f"default:{k}={v}")
-            # force key 未传时不补默认值、不记录（鑫豪口径：没传不处理）
+            # 只记录显式传入并被改写的参数。
     # SHIM_TOOLCHOICE_THINK_01: responses 路径同样防御(形态兼容 chat 嵌套式与 responses 平铺式)
     _tcr = _mo.get("tool_choice_think_fallback")
     if _tcr and isinstance(body.get("tool_choice"), dict):
@@ -787,7 +787,7 @@ async def handle(request: web.Request):
                     f"xff={request.headers.get('X-Forwarded-For', '') or '-'} stream=- max_tokens=- inbytes={len(raw)}")
                 return web.json_response(e.error, status=400)
             except Exception as e:
-                # 双向工具转换失败必须显式失败，不能把部分改写请求当原请求放行。
+                # 双向工具转换需要完整成功；转换中途出错时直接返回错误。
                 log(f"RESP-TOOLS-ERROR phase=request kind={type(e).__name__}")
                 log(f"{request.method} {request.path} model={model} -> {route_for(model, rules())} ua={(ua.split() or ['-'])[0]} "
                     f"status=502 dur={time.time()-started:.1f}s rw=error:responses_tools src={request.remote or '-'} "
@@ -843,7 +843,7 @@ async def handle(request: web.Request):
 
     def _log_req0(status):
         if request.path.endswith(("/chat/completions", "/responses", "/messages")) or status != 200:
-            # SHIM_SRC_01: 来源/流式/输出上限/输入规模, 纯观测字段（格式不能动：tokmo-shim-exporter 按它解析，inbytes 必须在行尾）
+            # SHIM_SRC_01：导出器按固定顺序解析来源、流式标记、输出上限和输入大小，inbytes 放在行尾。
             _src = request.remote or "-"
             _xff = request.headers.get("X-Forwarded-For", "")
             _st = _mt = _in = "-"
@@ -1013,7 +1013,7 @@ async def handle(request: web.Request):
     except asyncio.CancelledError:
         # SHIM_CANCEL_01：aiohttp 的 handler_cancellation 取消本任务，async with 随之关闭上游会话。
         # 在等上游响应头或下一个块时也能传播断连，无需等到下一次 resp.write 才发现客户已走。
-        # 这里不能吞掉取消，也不能重新返回 502；导出器沿用 TLS 的 CancelledError 分类。
+        # 继续向上传播取消，让导出器按 TLS 入口相同的 CancelledError 分类统计。
         if not response_done:
             tr = request.transport
             if tr is None or tr.is_closing():
@@ -1026,9 +1026,9 @@ async def handle(request: web.Request):
         # SHIM_LOGESC_01：带上来源，导出器才能把金丝雀/测试的失败从客户失败率里剔掉（格式：… -> 上游 src=IP: 异常 消息）
         log(f"UPSTREAM-ERR {request.path} -> {upstream} src={request.remote or '-'}: {type(e).__name__} {e}")
         if resp is not None and resp.prepared:
-            # SHIM_MIDSTREAM_01（10-08）：回答已经开始发了，不能再回一个 502（会拼进已发出的回答里，下游收到格式错乱的数据）。
-            # 关闭连接、不写结束块，下游能看出回答不完整。用 close 不用 abort：close 会先把 shim 已缓冲的数据发完。
-            # 返回已发出的 resp，aiohttp 收尾时发现连接在关闭，不再写（它自己吞掉 ConnectionResetError，不打 Traceback）。
+            # SHIM_MIDSTREAM_01（10-08）：响应头已发出，追加 502 会破坏现有响应格式。
+            # close 会先发送已缓冲的数据，再关闭连接。缺少结束块让下游识别流中断。
+            # 返回原响应，由 aiohttp 完成清理。
             tr = request.transport
             if tr is not None:
                 tr.close()

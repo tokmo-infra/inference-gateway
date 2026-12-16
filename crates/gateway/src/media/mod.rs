@@ -228,7 +228,7 @@ pub(crate) fn has_payload(body: &Value, api: Api, passive_history: bool) -> bool
     !slots(body, api).is_empty() || has_inline_screenshot(body, api, passive_history)
 }
 
-// URLs use a separate download budget; they never widen the inbound body allowance.
+// Count inline images against the request body limit and downloads against a separate budget.
 pub(crate) fn has_large_inline_image(body: &Value, api: Api, passive_history: bool) -> bool {
     slots(body, api).iter().any(|slot| {
         let part = &body.pointer(&slot.pointer).expect("known media slot");
@@ -1138,8 +1138,8 @@ impl Adapter {
         let image_cap = limits.map_or(https::MAX_BYTES, |l| l.image_mib << 20);
         let video_cap = limits.map_or(https::MAX_VIDEO_BYTES, |l| l.video_mib << 20);
         let bounded = deepseek || glm_inline;
-        // Native K31 inline jobs already have the ingress reservation. Do not
-        // charge a 256 MiB conversion result up front for every small JPEG.
+        // Native K31 images use the ingress reservation. Reserving the full 256 MiB
+        // conversion allowance per small JPEG would exhaust the shared budget.
         let scratch = if (bounded && !candidates.is_empty()) || has_remote || (frames && videos != 0) {
             let input_scratch = if has_remote && limits.is_some() {
                 let raw = remaining.min(if remote_video { image_cap.max(video_cap) } else { image_cap });

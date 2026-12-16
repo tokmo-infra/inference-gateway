@@ -8,7 +8,7 @@ CI 在 Python 3.10 安装核心与测试依赖，验证协议、绑定、诊断�
     SHIM_GIT_COMMIT="$(git rev-parse HEAD)" cargo build --release --locked --bin tokmo-gateway
     install -m 0755 target/release/tokmo-gateway /path/to/release/bin/tokmo-gateway
 
-Linux 离线构建可在联网构建机执行 `cargo vendor --locked /path/to/vendor`，按输出配置源替换，再于目标架构的隔离构建容器执行 `cargo build --release --locked --offline`。保存源码和依赖哈希、容器镜像摘要、编译器版本、二进制 SHA256；检查所需 GLIBC 版本不高于部署机器。不要把 vendor、编译缓存或本机二进制提交源码仓库。
+Linux 离线构建可在联网构建机执行 `cargo vendor --locked /path/to/vendor`，按输出配置源替换，再于目标架构的隔离构建容器执行 `cargo build --release --locked --offline`。保存源码和依赖哈希、容器镜像摘要、编译器版本、二进制 SHA256；检查所需 GLIBC 版本不高于部署机器。vendor、编译缓存和本机二进制留在构建环境中。
 
 媒体和回退环境：
 
@@ -29,6 +29,6 @@ Linux 离线构建可在联网构建机执行 `cargo vendor --locked /path/to/ve
     (cd wheelhouse && sha256sum -- *.whl > SHA256SUMS)
     (cd wheelhouse && sha256sum -c SHA256SUMS)
 
-从空的 venv 执行部署指南中的 --no-index 安装，检查 pip check、启动两个入口并跑本地合成媒体探针。归档固定提交、目标 Python/OS、wheel 哈希和测试结果。若需要系统 ffmpeg/ffprobe，用已批准制品分发路径；参考抽帧需要支持 seekable fd: 的工具，不是内网替换的启动依赖。
+从空的 venv 执行部署指南中的 --no-index 安装，检查 pip check、启动两个入口并跑本地合成媒体探针。归档固定提交、目标 Python/OS、wheel 哈希和测试结果。若需要系统 ffmpeg/ffprobe，用已批准制品分发路径；离线参考抽帧另需支持 seekable fd: 的工具，内网服务可独立启动。
 
-跨解释器验证时可设置 `SHIM_TEST_MEDIA_PYTHON=/absolute/path/to/worker/python`，让 Python 3.10 网关测试调用独立的 3.12+ Worker。两台 Worker 必须锁定相同 Python/codec wheel 版本，不能混用编解码环境来承诺媒体字节稳定。
+跨解释器验证时可设置 `SHIM_TEST_MEDIA_PYTHON=/absolute/path/to/worker/python`，让 Python 3.10 网关测试调用独立的 3.12+ Worker。两台 Worker 锁定相同的 Python 和 codec wheel 版本，以保持媒体输出字节一致。

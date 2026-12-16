@@ -3,7 +3,7 @@
 来源是 2026-12-07 的 Kimi 功能报告，原件 SHA-256：
 `2bfff54fe095f0aa21192b75decbdffb8dcbd0ec64c709901a95e76e73f9507a`。
 沿用从 `main b230493` 建立的分支，逐项验证、提交，并同步 GitHub/Gitea。
-功能报告是失败样例集合；局部回归不能替代腾讯完整复测。
+功能报告是失败样例集合；腾讯完整用例仍需复测。
 
 ## 第 13 类：Responses usage 空数组
 
@@ -29,7 +29,7 @@
 实时转发，后续重叠块的 start/delta/stop 暂存到前一块结束；不拼接或重写
 工具参数，不伪造 stop。保留各事件的 SSE id/retry，缓冲纳入 stream 内存
 统计并受既有 max_bytes 约束，每条消息最多追踪 4096 个块。错误事件
-立即结束缓冲；未闭合块不能得到成功的 message_stop。
+立即结束缓冲；仅在所有内容块闭合后发送成功的 message_stop。
 
 回归覆盖两/三个并行工具、顺序/逆序结束、UTF-8/CRLF 分片、工具参数
 完整性、SSE 元数据、缺失 stop 和缓冲上限。入口为 Rust `messages_blocks`
@@ -59,7 +59,7 @@ Router，原报告 14/14 请求全部通过。逐条校验仅续写、JSON 前�
 K31 请求 auto/concise/detailed 时，将后端已公开返回的 reasoning_text
 投影到 summary_text；JSON output、SSE part/delta/done、output_item.done
 和最终 response 使用相同文本。未请求 summary、其他模型或已有摘要
-均保持原行为。不额外生成或压缩摘要，三种模式不承诺不同输出长度。
+均保持原行为。三种模式都使用原始摘要内容，输出长度由模型决定。
 
 每个输入事件仍对应一个输出事件，保留 sequence_number、SSE id/retry；
 历史存储保存投影后的结果，续传使用同一 reasoning item。未完成响应

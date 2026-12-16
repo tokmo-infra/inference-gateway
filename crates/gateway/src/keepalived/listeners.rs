@@ -1,4 +1,4 @@
-//! Read only Linux's listener tables. Never bind a business port to test eligibility.
+//! Check port availability from Linux listener tables, leaving business ports free.
 use std::{
     io::{self, BufRead},
     net::{IpAddr, SocketAddr},

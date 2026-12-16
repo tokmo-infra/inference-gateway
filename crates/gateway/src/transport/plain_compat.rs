@@ -139,7 +139,7 @@ pub(super) fn normalize_chat_store(body: &mut Value, model: &str, binding: &Bind
     reviewed
 }
 
-/// Prefix sharing never opts in to resuming a backend session or importing someone else's KV.
+/// Shared prefixes affect cache lookup only. Session and KV import checks still apply.
 /// Drop backend-only control envelopes before any worker or model sees the request.
 pub(super) fn cache_only_input(body: &mut Value, api: Api) -> Result<(), ApiError> {
     let obj = body.as_object_mut().expect("validated request object");

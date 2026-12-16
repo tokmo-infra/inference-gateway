@@ -14,7 +14,7 @@
 }
 ```
 
-- 字典的键就是名单。model_alias 按解析后的规范名匹配；model_forwarding 新发布的名字必须单独列入。缺省或空字典不开放。上例只开放 DS；客户端可传审核模型名或配置的别名。别名只映射到本地 Shieldstral，不代表调用第三方服务。
+- 字典的键就是名单。model_alias 按解析后的规范名匹配；model_forwarding 新发布的名字必须单独列入。缺省或空字典不开放。上例只开放 DS；客户端可传审核模型名或配置的别名。别名统一映射到本地 Shieldstral。
 - origin 只接受内网 IPv4 和端口，路径固定为 /v1/chat/completions。执行器需兼容 Shieldstral 对固定安全策略的单 token yes/no 分类。客户端的认证头、路由和采样参数不会转交审核器。
 - 生产部署先准备仅允许 Shim 访问的审核监听器。主备模式使用已批准地址，或按对应业务 binding 把审核地址加入现有 hot_backend_origins.models 并递增 generation，保留已有 Router 地址。若审批在独立 forwarding 文件中，先增加审批、再切路由、最后移除旧审批。不要把审核地址加入业务 model_routes。
 - 在每个副本同目录写临时文件、保持原权限和所有者、原子 rename。约每 2 秒检查一次；无效更新保留旧快照。请求两次审核用同一快照。删除键即可关闭该业务模型的审核能力。合法但不可达的地址会令显式审核请求返回 503，切换前先验证服务。

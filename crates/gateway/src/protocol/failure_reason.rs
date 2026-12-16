@@ -1,4 +1,4 @@
-//! Bounded internal error summaries, never a request or response body archive.
+//! Bounded error summaries for diagnostics. Body capture has a separate storage policy.
 use super::{Api, diagnostics};
 use crate::error::ApiError;
 use regex::Regex;

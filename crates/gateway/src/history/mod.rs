@@ -1,4 +1,4 @@
-//! Persistent, tenant-authorized Responses history. Disk work never runs on an IO thread.
+//! Tenant-scoped Responses history. Blocking workers handle disk access.
 use crate::error::ApiError;
 use fs2::FileExt;
 use hmac::{Hmac, Mac};
@@ -20,7 +20,7 @@ pub mod unix;
 pub const MAX_HISTORY: usize = 128 * 1024 * 1024;
 
 // Keep the transport ceiling identical on both ends of the authority socket.
-// Per-process settings are snapshotted once, never read on the hot path.
+// Each process reads its settings once, on first use.
 pub struct HistoryLimits {
     pub bytes: usize,
     pub turns: usize,
@@ -237,7 +237,7 @@ impl LocalHistory {
             return Err(unavailable());
         }
         if exclusive && !create {
-            // A restart must not silently repair a missing schema into an empty history.
+            // Check the existing schema before serving IDs issued by an earlier process.
             db.prepare("SELECT root,scope,model,expires,bytes FROM sessions WHERE 0")
                 .map_err(db_error)?;
             db.prepare("SELECT id,root,parent,input,output FROM turns WHERE 0")
@@ -448,8 +448,7 @@ impl Cluster {
         binding_scope: &str,
         headers: &http::HeaderMap,
     ) -> Result<String> {
-        // Do not silently fall back to unverified client credentials when a
-        // deployment explicitly requires the edge's signed identity.
+        // In signed-edge mode only the verified edge identity can select history.
         if self.identity_key.is_none() {
             return Err(unavailable());
         }

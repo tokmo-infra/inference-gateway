@@ -1,4 +1,4 @@
-//! Node-local failure capture. Never perform disk I/O on a request task.
+//! Node-local failure capture. Request tasks enqueue records for the disk writer.
 use super::budget::{Budget, Reservation};
 use axum::body::Bytes;
 use base64::{Engine, engine::general_purpose::STANDARD};

@@ -12,7 +12,7 @@ Rust 统一入口默认开启，设 SHIM_FAILURE_LOG_ENABLE=0 可关闭原始留
 JSONL 档案使用 schema_version 2：
 
 - request_uri、method、request_http_version，以及 request_headers_b64、response_headers_b64、upstream_headers_b64。头值按字节以 Base64 存储，同名多值分别保留。字段名、顺序和内容是 Rust HTTP 库解析后的视图；不保留 TLS 密文、HTTP 分帧、原始头名的大小写、框架后加的头或 trailers。
-- request_body_b64、response_body_b64、upstream_body_b64 解码后是 Rust 已读取或生成的正文原始字节。不脱敏，不重排 JSON；畸形 JSON、非 UTF-8 和二进制同样可以保留。上游错误体沿用现有最多读取 64 KiB 的限制。调用方响应存 Rust 返回的错误体或 SSE 已产生的字节；连接断开后不保证这些字节已到客户端。不为留档继续读取本来会在路由、认证、大小限制或断开处拒绝的请求。
+- request_body_b64、response_body_b64、upstream_body_b64 解码后是 Rust 已读取或生成的正文原始字节。不脱敏，不重排 JSON；畸形 JSON、非 UTF-8 和二进制同样可以保留。上游错误体沿用现有最多读取 64 KiB 的限制。调用方响应存 Rust 返回的错误体或 SSE 已产生的字节；连接断开时，客户端实际收到的字节数可能更少。不为留档继续读取本来会在路由、认证、大小限制或断开处拒绝的请求。
 - 关注相应的 *_body_capture。captured 表示保存了进程已读或产生的正文；not_read 表示没读到；partial_read、read_limit、over_limit、memory_limit 或 record_over_limit 表示部分保留或省略。采集共用独立有界内存预算，队列满或写盘失败会计数并跳过，不等待磁盘。默认统一入口每个正文最多 192 MiB；老绑定模式默认 32 MiB，可单独配置。
 - http_status 是 Shim 的 HTTP 响应状态；status 是最终结果；upstream_status 是上游状态。HTTP 200 后失败的 SSE 仍可见，499 表示取消。New API 的渠道、请求 ID、重试链路、令牌名称、分组、原生格式和计费来源只有在上层传头时才可用。request_headers 提供常用查询头；完整值在 request_headers_b64。
 

@@ -96,7 +96,7 @@ fn load_rules(path: &Path, candidate: Option<&Candidate>) -> Result<Rules, Error
     }
     rules.install_media_limits()?;
     rules.validate()?;
-    // Unported legacy routes must fail at startup, never silently select another model.
+    // Validate every route before accepting traffic so each model has an explicit binding.
     if rules.backend_bindings.is_empty()
         || rules
             .model_routes
@@ -246,7 +246,7 @@ fn primary_standby_test_server() {
 
 fn gateway(arg: Option<&str>, extra_args: bool) -> Result<(), Error> {
     let started = std::time::SystemTime::now();
-    // Pin one TLS provider so dependency feature unification cannot change it.
+    // Pin the TLS provider independently of features enabled by other crates.
     #[allow(deprecated)]
     rustls::crypto::ring::default_provider()
         .install_default()
@@ -502,8 +502,8 @@ async fn run(
     {
         return Err("history authority requires an absolute socket and enabled history".into());
     }
-    // External storage owns the generation lock. A missing socket must never
-    // cause a gateway to open its own SQLite writer.
+    // When an authority socket is configured, the history service owns the
+    // write lock even while the socket is unavailable.
     let inline_history = authority.is_none();
     let _wg_writer = if inline_history {
         wg_history_domain.map(|d| d.lock()).transpose()?

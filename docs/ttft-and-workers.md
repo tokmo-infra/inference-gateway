@@ -1,8 +1,10 @@
 # 多 worker 与首 token 延迟
 
+本文记录 Python 多进程入口的配置。Rust 统一入口使用单进程、多线程，线程数、连接额度和阶段耗时见 [Rust 运行与容量](rust-runtime.md)。
+
 高并发、长上下文和大量 SSE 帧会占满单个 Python 事件循环。即使容器允许使用多核，单 worker 也可能来不及读取请求、建立上游连接和转发首个内容事件。引擎侧排队很短时，客户端 TTFT 仍可能持续上升。
 
-通用入口 `llm-shim` 支持 `SHIM_WORKERS`，对所有模型、Router/Dynamo 绑定及旧转发路径生效。默认值 1 保留原进程数；高并发部署应按实际 CPU 预算显式设置，例如 8 核容器设置 `SHIM_WORKERS=8`。不要把容器 CPU 配额误当作 worker 数。较大的专用 CPU 节点可以设置 24 或 32 个 worker，并匹配 CPU 配额；核对物理核、超线程和媒体进程预算，避免只增加 worker 而仍被较小的 cgroup 配额限制。
+通用入口 `llm-shim` 支持 `SHIM_WORKERS`，对所有模型、Router/Dynamo 绑定及旧转发路径生效。默认值 1 保留原进程数；高并发部署应按实际 CPU 预算显式设置，例如 8 核容器设置 `SHIM_WORKERS=8`。容器 CPU 配额限制可用算力，worker 数需要单独配置。较大的专用 CPU 节点可以设置 24 或 32 个 worker，并匹配 CPU 配额；核对物理核、超线程和媒体进程预算，避免只增加 worker 而仍被较小的 cgroup 配额限制。
 
 每个 worker 独立创建事件循环、媒体客户端、上游连接池和 SQLite 连接，Linux 多进程部署为每个 worker 创建独立 `SO_REUSEPORT` 监听 socket，由内核分散新连接，避免共享 accept 队列把请求集中到少数进程；其他平台保留共享监听。`SHIM_BACKLOG` 默认 4096。任一 worker 意外退出时，父进程停止剩余 worker 并返回非零，由容器或 systemd 重启完整服务组。正常 SIGTERM/SIGINT 先停止接纳并按 `SHIM_SHUTDOWN_SECONDS` 排空，超时后才结束剩余 worker。
 
@@ -31,4 +33,4 @@ SHIM_PEER_TLS_KEY=/etc/shim/node.key
 
 `/shim_health` 的 `worker_pid` 用于内部检查进程分布。使用多条独立连接，避免一个 keep-alive 连接始终命中同一 worker。进程数之外，还要检查首内容延迟、入口 TCP 接收队列、健康接口响应、上游连接复用和 504。
 
-`tests/test_transport.py` 用真实 HTTP 验证连接复用、Cookie/认证隔离，以及 144 条并发长流在终态被阻塞时仍全部收到首内容，覆盖三个协议、DeepSeek、K31和旧路径。`tests/test_workers.py` 启动真实子进程，验证跨 worker 历史续接、稳定会话 ID 和子进程失败后的整组退出。模型输出、GPU 性能及最终 TTFT 改善还必须用相同有效请求、并发和缓存起点进行部署验证，不能用 CPU 测试代替。
+`tests/test_transport.py` 用真实 HTTP 验证连接复用、Cookie/认证隔离，以及 144 条并发长流在终态被阻塞时仍全部收到首内容，覆盖三个协议、DeepSeek、K31和旧路径。`tests/test_workers.py` 启动真实子进程，验证跨 worker 历史续接、稳定会话 ID 和子进程失败后的整组退出。验证模型输出、GPU 性能和端到端 TTFT 时，保持有效请求、并发和缓存起点一致。

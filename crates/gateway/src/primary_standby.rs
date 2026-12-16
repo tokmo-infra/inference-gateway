@@ -1,4 +1,4 @@
-//! Candidate topology. Local checks never elect an owner or move an address.
+//! Validate local topology and listener readiness. The external HA service manages VIP ownership.
 use serde::Deserialize;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
@@ -738,8 +738,8 @@ impl Candidate {
         self.mode != Mode::Stage
     }
 
-    /// The only missing address a standby may tolerate is the unassigned VIP.
-    /// A down or duplicate VIP is not the same as an absent VIP.
+    /// Standby readiness permits an unassigned VIP. A duplicate assignment or
+    /// an assignment on a down interface fails the check.
     pub fn standby_readiness(&self, plan: &BindPlan) -> Result<bool, String> {
         if !self.is_serving() || self.canary().is_some() {
             return Err(

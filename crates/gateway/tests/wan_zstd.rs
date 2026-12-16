@@ -301,7 +301,7 @@ async fn wireguard_ingress_decodes_before_model_policy_and_rejects_invalid_frame
             .await
             .unwrap()
             .status(),
-        429
+        503
     );
     let oversized = vec![0u8; (8 << 20) + 1];
     assert_eq!(

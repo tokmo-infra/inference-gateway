@@ -67,7 +67,7 @@ Dynamo 三协议内联图片已做实际 HTTP 联调。当前 Worker 不下载 U
 
 K31 使用 `official-first-v1`：显式固定采样值须合法，effort 为 low/high/max、默认 max；不支持关闭思考和指定工具降级。工具选择按三协议分别校验。请求体 100 MB，原生图片保持原字节，非原生图片转 PNG 时不按本轮图片总量缩放。公开规范未规定的媒体内部资源限制沿用线上值。完整来源、变更和各层职责见 [K31 对齐规则](k31-alignment-20261204.md)。旧入口的自动修正属于旧 compat 策略。
 
-按 [Chat](https://platform.kimi.com/docs/api/chat) 与 [Messages](https://platform.kimi.com/docs/api/messages) 官方规范，`stop` / `stop_sequences` 最多 5 个字符串，每个最多 32 个 UTF-8 字节；非法值在 Shim 转发前拒绝。Router 不再统一按 4 个限制停止词。动图 GIF / WebP 按[官方视觉格式](https://platform.kimi.com/docs/guide/use-kimi-vision-model)转换为视频；Worker 未显式配置 FFmpeg 时使用随包程序，部署条件见[构建说明](build.md)。
+K31 的 stop / stop_sequences 在 Shim 协议层最多 5 个字符串，每个最多 1024 个 UTF-8 字节。生产 Router 实测接受 4 个、拒绝 5 个，使用更严格的 binding 上限。动图 GIF / WebP 按[官方视觉格式](https://platform.kimi.com/docs/guide/use-kimi-vision-model)转换为视频；Worker 未显式配置 FFmpeg 时使用随包程序，部署条件见[构建说明](build.md)。
 
 Binding 可用 `max_stop_sequences` 声明更小的后端能力上限，Shim 在调度前校验。2026-12-05 的 K31 生产迁移按用户决定保留引擎 4 个停止词限制，binding 显式设为 4；这是已知的官方能力差异，不为第 5 个停止词重启模型或改写客户停止词。
 

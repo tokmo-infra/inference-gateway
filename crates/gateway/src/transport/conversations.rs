@@ -24,8 +24,6 @@ pub(super) const COLLECTION_PATH: &str = "/v1/conversations";
 pub(super) const ITEM_PATH: &str = "/v1/conversations/{id}";
 pub(super) const ID_PREFIX: &str = "/v1/conversations/";
 const MAX_BODY: usize = 32 * 1024;
-pub(super) const MAX_TURN_BODY: usize = 4 * 1024 * 1024;
-
 
 
 
@@ -278,7 +276,7 @@ fn validate(raw: &[u8]) -> Result<Value> {
 }
 
 pub(super) fn validate_turn(body: &mut Value, len: usize) -> Result<()> {
-    if len > MAX_TURN_BODY { return Err(body_too_large()); }
+    if len > crate::history::limits().bytes { return Err(crate::history::too_large()); }
     let obj = body.as_object_mut().ok_or_else(|| ApiError::invalid("", "Expected a JSON object."))?;
     if let Some(key) = obj.keys().find(|k| !matches!(k.as_str(),
         "model" | "input" | "conversation" | "instructions" | "stream" | "max_output_tokens"

@@ -1,7 +1,7 @@
 use super::*;
 use std::collections::VecDeque;
 const MAX_EVENT: usize = 32 * 1024 * 1024;
-const MAX_TOTAL_ARGUMENTS: usize = 16 * 1024 * 1024;
+const MAX_TOTAL_ARGUMENTS: usize = 64 * 1024 * 1024;
 
 struct Call {
     spec: Spec,

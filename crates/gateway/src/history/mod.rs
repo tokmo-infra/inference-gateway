@@ -17,7 +17,33 @@ pub(crate) mod conversation_retry;
 mod conversations;
 pub mod events;
 pub mod unix;
-pub const MAX_HISTORY: usize = 64 * 1024 * 1024;
+pub const MAX_HISTORY: usize = 128 * 1024 * 1024;
+
+// Keep the transport ceiling identical on both ends of the authority socket.
+// Per-process settings are snapshotted once, never read on the hot path.
+pub struct HistoryLimits {
+    pub bytes: usize,
+    pub turns: usize,
+    pub prepare: u64,
+    pub nonstream: u64,
+    pub stream: u64,
+}
+pub fn limits() -> &'static HistoryLimits {
+    static LIMITS: std::sync::OnceLock<HistoryLimits> = std::sync::OnceLock::new();
+    LIMITS.get_or_init(|| {
+        fn get(key: &str, default: usize, max: usize) -> usize {
+            std::env::var(key).ok().and_then(|s| s.parse().ok())
+                .filter(|n| (1..=max).contains(n)).unwrap_or(default)
+        }
+        HistoryLimits {
+            bytes: get("SHIM_HISTORY_SESSION_MIB", 128, 128) << 20,
+            turns: get("SHIM_HISTORY_SESSION_TURNS", 8192, 65536),
+            prepare: get("SHIM_CONVERSATION_PREPARE_SECONDS", 180, 1800) as u64,
+            nonstream: get("SHIM_CONVERSATION_NONSTREAM_SECONDS", 600, 1800) as u64,
+            stream: get("SHIM_CONVERSATION_STREAM_SECONDS", 1800, 1800) as u64,
+        }
+    })
+}
 pub const PEER_PATH: &str = "/_shim/internal/response-history/v1";
 type Result<T> = std::result::Result<T, ApiError>;
 pub fn unavailable() -> ApiError {
@@ -262,7 +288,7 @@ impl LocalHistory {
                 let free = (query("max_page_count")? - query("page_count")?
                     + query("freelist_count")?)
                     * query("page_size")?;
-                Ok(json!(free >= (MAX_HISTORY + 1024 * 1024) as i64))
+                Ok(json!(free >= (limits().bytes.min(64 << 20) + 1024 * 1024) as i64))
             }
             "read" => {
                 let found = self
@@ -298,7 +324,7 @@ impl LocalHistory {
                         .map_err(db_error)?
                         .ok_or_else(missing)?;
                     size += row.1.len() + row.2.len();
-                    if size > MAX_HISTORY || suffix.len() >= 2048 {
+                    if size > limits().bytes || suffix.len() >= limits().turns {
                         return Err(too_large());
                     }
                     current = row.0;
@@ -328,7 +354,7 @@ impl LocalHistory {
                 let input = encode(&args[4]);
                 let output = encode(&args[5]);
                 let size = input.len() + output.len();
-                if size > MAX_HISTORY {
+                if size > limits().bytes {
                     return Err(too_large());
                 }
                 self.db.execute("DELETE FROM sessions WHERE root IN (SELECT root FROM sessions WHERE expires<=? LIMIT 8)",[now()]).map_err(db_error)?;
@@ -336,7 +362,7 @@ impl LocalHistory {
                 let wall = now();
                 if let Some(parent) = parent {
                     let bytes=tx.query_row("SELECT bytes FROM sessions JOIN turns USING(root) WHERE root=? AND scope=? AND model=? AND expires>? AND id=?",params![root,scope,model,wall,parent],|r|r.get::<_,i64>(0)).optional().map_err(db_error)?.ok_or_else(missing)?;
-                    if bytes + size as i64 > MAX_HISTORY as i64 {
+                    if bytes + size as i64 > limits().bytes as i64 {
                         return Err(too_large());
                     }
                     tx.execute(
@@ -832,7 +858,7 @@ impl Turn {
         past.as_array_mut()
             .ok_or_else(unavailable)?
             .extend(items.iter().cloned());
-        if encode(&past).len() > MAX_HISTORY {
+        if encode(&past).len() > limits().bytes {
             return Err(too_large());
         }
         body["input"] = past;

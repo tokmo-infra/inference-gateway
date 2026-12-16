@@ -965,10 +965,11 @@ async fn process_inflight_limit_and_sse_lifetime_across_listeners() {
             wait_for_inflight(&client, &management, 2).await;
             Some(second)
         } else {
-            assert_eq!(second.status(), 429);
+            assert_eq!(second.status(), 503);
+            assert_eq!(second.headers()["retry-after"], "1");
             assert_eq!(
                 second.json::<Value>().await.unwrap()["error"]["type"],
-                "rate_limit_error"
+                "api_error"
             );
             assert!(matches!(
                 finishes.try_recv(),

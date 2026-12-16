@@ -24,6 +24,10 @@ impl ApiError {
         }
     }
 
+    pub fn size_limit(param: &str, code: &str, message: &str) -> Self {
+        Self { status: 413, code: code.into(), message: message.into(), param: Some(param.into()) }
+    }
+
     pub fn backend() -> Self {
         Self {
             status: 502,

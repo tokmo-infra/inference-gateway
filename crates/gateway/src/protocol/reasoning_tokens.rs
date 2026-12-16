@@ -22,9 +22,8 @@ type Result<T> = std::result::Result<T, ApiError>;
 const INCLUDE: &str = "reasoning.encrypted_content";
 const PREFIX: &str = "shim-r1.";
 const TTL: u64 = 24 * 60 * 60;
-const MAX_ITEM: usize = 128 * 1024;
-const MAX_TOTAL: usize = 1024 * 1024;
-const MAX_ITEMS: usize = 32;
+const MAX_ITEM: usize = 4 * 1024 * 1024;
+const MAX_ISSUED_BYTES: usize = 32 * 1024 * 1024;
 const NONCE: usize = 12;
 
 #[derive(Deserialize)]
@@ -246,7 +245,7 @@ impl Session {
         ds41_renderer: bool,
     ) -> Result<()> {
         let mut count = 0;
-        let mut total: usize = 0;
+
         for k in ["input", "previous_input_messages"] {
             let Some(xs) = body.get_mut(k).and_then(Value::as_array_mut) else {
                 continue;
@@ -259,15 +258,11 @@ impl Session {
                 let token = item["encrypted_content"]
                     .as_str()
                     .ok_or_else(|| reject(&self.counters.malformed))?;
-                total = total.saturating_add(token.len());
-                if count > MAX_ITEMS || total > 2 * MAX_TOTAL {
-                    return Err(reject(&self.counters.malformed));
-                }
                 let id = item["id"]
                     .as_str()
                     .filter(|id| valid_id(id, 128))
                     .ok_or_else(|| reject(&self.counters.malformed))?;
-                reservation.grow(token.len())?;
+                reservation.grow(token.len().saturating_mul(2).saturating_add(256))?;
                 let content = self.open(id, token, seconds()?)?;
                 let map = item.as_object_mut().ok_or_else(|| reject(&self.counters.malformed))?;
                 map.remove("encrypted_content");
@@ -297,7 +292,7 @@ impl Session {
 
     fn open(&self, id: &str, token: &str, now: u64) -> Result<Value> {
         if token.len() > 2 * MAX_ITEM {
-            return Err(reject(&self.counters.malformed));
+            return Err(ApiError::size_limit("input.encrypted_content", "reasoning_item_too_large", "Encrypted reasoning item exceeds the per-item size limit."));
         }
         let (key_id, encoded) = token
             .strip_prefix(PREFIX)
@@ -381,7 +376,7 @@ impl Session {
             wire.extend(bytes);
             let token = format!("{PREFIX}{key_id}.{}", B64.encode(wire));
             self.bytes += id.len() + token.len() + 128;
-            if self.bytes > MAX_TOTAL || self.issued.len() >= MAX_ITEMS {
+            if self.bytes > MAX_ISSUED_BYTES {
                 return Err(ApiError::backend());
             }
             self.counters.issued.fetch_add(1, Relaxed);
@@ -449,6 +444,28 @@ pub fn stored_output(output: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_long_encrypted_history_across_old_item_and_byte_limits() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let cfg = json!({"active":"a","keys":{"a":B64.encode([7;32])}});
+        std::fs::write(file.path(), cfg.to_string()).unwrap();
+        let keys = Arc::new(Keys::load(file.path()).unwrap());
+        let mut session = keys.session("a", "m1", "a", true, Arc::default()).unwrap();
+        let mut inputs = Vec::new();
+        for i in 0..65 {
+            let text = "a".repeat(if i == 0 { 200_000 } else { 32_768 });
+            let mut item = json!({"id":format!("r{i}"),"type":"reasoning","content":[{"type":"reasoning_text","text":text}]});
+            session.item(&mut item, true).unwrap();
+            item.as_object_mut().unwrap().remove("content");
+            inputs.push(item);
+        }
+        let budget = crate::transport::budget::Budget::new(16 << 20);
+        let mut body = json!({"input":inputs});
+        session.restore(&mut body, &mut budget.reservation(), true).unwrap();
+        assert_eq!(body["input"][64]["content"][0]["text"].as_str().unwrap().len(), 32768);
+        assert_eq!(budget.used(), 0);
+    }
 
     #[test]
     fn model_scoped_tokens_cross_channels_but_not_models_or_policy_modes() {

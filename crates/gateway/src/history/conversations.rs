@@ -7,7 +7,7 @@ use super::*;
 use std::io::{self, Write};
 
 const TTL: f64 = 86_400.;
-const MAX_TURNS: i64 = 2_048;
+
 const ID_PREFIX: &str = "conv_shim_";
 const EMPTY: &[u8] = b"[]";
 
@@ -89,7 +89,7 @@ fn serialize(value: &impl serde::Serialize, limit: usize) -> Result<Vec<u8>> {
 
 fn remaining(bytes: i64) -> Result<usize> {
     let bytes = usize::try_from(bytes).map_err(|_| unavailable())?;
-    MAX_HISTORY.checked_sub(bytes).ok_or_else(too_large)
+    super::limits().bytes.checked_sub(bytes).ok_or_else(too_large)
 }
 
 fn validate_inline_items(items: &[Value], field: &str) -> Result<()> {
@@ -462,8 +462,8 @@ impl LocalHistory {
     }
 
     pub(super) fn insert_keyed(&mut self, owner: &str, metadata: Value, items: Vec<Value>, fingerprint: Option<&str>) -> Result<Value> {
-        let meta = serialize(&metadata, MAX_HISTORY - 2 * EMPTY.len())?;
-        let input = serialize(&items, MAX_HISTORY - meta.len() - EMPTY.len())?;
+        let meta = serialize(&metadata, super::limits().bytes - 2 * EMPTY.len())?;
+        let input = serialize(&items, super::limits().bytes - meta.len() - EMPTY.len())?;
         self.cleanup_conversations(now())?;
         let id = format!("{ID_PREFIX}{}", uuid::Uuid::new_v4().simple());
         let tx = self.db.transaction().map_err(db_error)?;
@@ -531,7 +531,7 @@ impl LocalHistory {
         let (revision, bytes) = access.revision(&tx)?;
         conversation_retry::check(&tx, id, retry.as_deref())?;
         let lease = open_lease(&self.directory, id, true)?.ok_or_else(unavailable)?;
-        if revision >= MAX_TURNS {
+        if revision >= super::limits().turns as i64 {
             return Err(too_large());
         }
         let mut input_limit = remaining(bytes)?

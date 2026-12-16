@@ -12,6 +12,17 @@ fn frames(value: &Value) -> Value {
 }
 
 #[test]
+fn tools_charge_expansion_not_a_fixed_count() {
+    let tools = (0..700).map(|i| json!({"type":"function","name":format!("func{i}")})).collect::<Vec<_>>();
+    let mut request = json!({"tools": tools});
+    prepare(&mut request).unwrap();
+    assert_eq!(request["tools"].as_array().unwrap().len(), 700);
+    let mut huge = json!({"tools":[{"type":"namespace","name":"wide","description":"x".repeat(50000),"tools":tools}]});
+    let err = prepare(&mut huge).err().unwrap();
+    assert_eq!((err.status,err.code.as_str()), (413,"tools_too_large"));
+}
+
+#[test]
 fn responses_tools_match_python_reference() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/conformance/tools.jsonl.gz");

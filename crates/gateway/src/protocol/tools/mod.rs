@@ -8,8 +8,12 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 pub use streaming::ToolStream;
 
-const MAX_ARGUMENT: usize = 4 * 1024 * 1024;
-const MAX_TOOLS: usize = 512;
+const MAX_ARGUMENT: usize = 16 * 1024 * 1024;
+// Bound retained tool metadata and namespace expansion, not the number of turns.
+const TOOL_BUDGET: usize = 32 << 20;
+fn tool_capacity() -> ApiError {
+    ApiError::size_limit("tools", "tools_too_large", "Tool metadata and expanded definitions exceed the request budget.")
+}
 type Result<T> = std::result::Result<T, ApiError>;
 fn error(message: &str, param: &str, code: &str) -> ApiError {
     let mut e = ApiError::invalid(param, message);
@@ -142,6 +146,7 @@ impl Spec {
 pub struct ToolAdapter {
     original_tools: Option<Value>,
     original_choice: Option<Value>,
+    remaining: usize,
     specs: HashMap<String, Spec>,
     active: HashSet<String>,
     plain: HashSet<String>,
@@ -152,11 +157,16 @@ impl ToolAdapter {
         Self {
             original_tools: body.get("tools").cloned(),
             original_choice: body.get("tool_choice").cloned(),
+            remaining: TOOL_BUDGET,
             specs: HashMap::new(),
             active: HashSet::new(),
             plain: HashSet::new(),
             validators: HashMap::new(),
         }
+    }
+    fn charge(&mut self, bytes: usize) -> Result<()> {
+        self.remaining = self.remaining.checked_sub(bytes).ok_or_else(tool_capacity)?;
+        Ok(())
     }
     fn register(&mut self, spec: Spec, active: bool) -> Result<String> {
         name(&json!(spec.name))?;
@@ -171,17 +181,13 @@ impl ToolAdapter {
                 "invalid_value",
             ));
         }
+        if !self.specs.contains_key(&alias) {
+            self.charge(1024 + alias.len())?;
+        }
         self.specs.insert(alias.clone(), spec);
         if active && !self.active.insert(alias.clone()) {
             return Err(error(
                 "Duplicate tool definitions are not supported.",
-                "tools",
-                "invalid_value",
-            ));
-        }
-        if self.specs.len() > MAX_TOOLS {
-            return Err(error(
-                "Too many tool definitions or historical tool names.",
                 "tools",
                 "invalid_value",
             ));
@@ -322,6 +328,7 @@ impl ToolAdapter {
             }
             return Ok(result);
         }
+        self.charge(1024 + ns_description.map_or(0, str::len))?;
         let mut validator = None;
         let mut result = match kind {
             "function" => {
@@ -588,8 +595,10 @@ pub(crate) fn prepare_with_history(
     if let Some(tools) = body.get("tools").filter(|v| !v.is_null()) {
         let tools = tools
             .as_array()
-            .filter(|v| v.len() <= MAX_TOOLS)
-            .ok_or_else(|| error("tools must be a bounded list.", "tools", "invalid_value"))?;
+            .ok_or_else(|| error("tools must be a list.", "tools", "invalid_value"))?;
+        let mut size = crate::transport::budget::JsonSize(0);
+        serde_json::to_writer(&mut size, tools).map_err(|_| tool_capacity())?;
+        adapter.charge(size.0)?;
         let mut converted = Vec::new();
         for tool in tools {
             converted.extend(adapter.convert_tool(tool, None, None)?);
@@ -599,9 +608,6 @@ pub(crate) fn prepare_with_history(
                     tool["type"].as_str().unwrap()
                 ));
             }
-        }
-        if converted.len() > MAX_TOOLS {
-            return Err(error("Too many flattened tools.", "tools", "invalid_value"));
         }
         changed |= tools != &converted;
         body["tools"] = json!(converted);
@@ -616,13 +622,6 @@ pub(crate) fn prepare_with_history(
         {
             if let Some(tools) = item["tools"].as_array() {
                 client_discovery = true;
-                if tools.len() > MAX_TOOLS {
-                    return Err(error(
-                        "Too many discovered tools.",
-                        "input",
-                        "invalid_value",
-                    ));
-                }
                 for tool in tools {
                     if tool["type"] != "function" {
                         return Err(error(
@@ -639,14 +638,8 @@ pub(crate) fn prepare_with_history(
                             "invalid_value",
                         ));
                     }
+                    adapter.charge(512 + name.len())?;
                     adapter.plain.insert(name);
-                    if adapter.plain.len() + adapter.active.len() > MAX_TOOLS {
-                        return Err(error(
-                            "Too many discovered tools.",
-                            "input",
-                            "invalid_value",
-                        ));
-                    }
                 }
             }
         }
@@ -694,10 +687,10 @@ pub(crate) fn prepare_with_history(
             }
             let choices = choice["tools"]
                 .as_array()
-                .filter(|xs| !xs.is_empty() && xs.len() <= MAX_TOOLS)
+                .filter(|xs| !xs.is_empty())
                 .ok_or_else(|| {
                     error(
-                        "Expected a bounded list of allowed tools.",
+                        "Expected a list of allowed tools.",
                         "tool_choice",
                         "invalid_value",
                     )
@@ -712,6 +705,7 @@ pub(crate) fn prepare_with_history(
                             "invalid_value",
                         ));
                     }
+                    adapter.charge(512)?;
                     adapter.convert_choice(entry)
                 })
                 .collect::<Result<Vec<_>>>()?;

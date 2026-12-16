@@ -499,7 +499,7 @@ mod tests {
                 .apply(&mut body, tenant, &mut Budget::new(9).reservation())
                 .unwrap_err()
                 .status,
-            429
+            503
         );
         registry.apply(&mut body, tenant, &mut reservation).unwrap();
         assert_eq!(budget.used(), 10);

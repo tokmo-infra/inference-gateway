@@ -1,4 +1,4 @@
-//! Aggregate memory admission has no hidden wait queue. A slow client owns only its bounded buffers.
+//! Upload memory admission has a short, bounded wait. A slow client owns only its bounded buffers.
 use crate::error::ApiError;
 use bytes::Bytes;
 use serde_json::Value;
@@ -12,14 +12,17 @@ use std::{
 pub struct Budget {
     limit: usize,
     used: AtomicUsize,
+    waiters: tokio::sync::Semaphore,
+    freed: tokio::sync::Notify,
 }
 pub struct Reservation {
     budget: Arc<Budget>,
     size: usize,
+    waited: std::time::Duration,
 }
 pub fn overloaded() -> ApiError {
     ApiError {
-        status: 429,
+        status: 503,
         code: "gateway_capacity_exceeded".into(),
         message: "The gateway is at capacity; retry later.".into(),
         param: None,
@@ -30,6 +33,8 @@ impl Budget {
         Arc::new(Self {
             limit,
             used: AtomicUsize::new(0),
+            waiters: tokio::sync::Semaphore::new(64),
+            freed: tokio::sync::Notify::new(),
         })
     }
     pub fn used(&self) -> usize {
@@ -39,6 +44,7 @@ impl Budget {
         Reservation {
             budget: self.clone(),
             size: 0,
+            waited: std::time::Duration::ZERO,
         }
     }
 }
@@ -52,10 +58,28 @@ impl Reservation {
         self.size -= size;
         Self {
             budget: self.budget.clone(),
+            waited: self.waited,
             size,
         }
     }
 
+    // One wait budget per upload, not per chunk. Never wait while holding a CPU slot.
+    pub async fn resize_wait(&mut self, size: usize) -> Result<(), ApiError> {
+        let Err(error) = self.resize(size) else { return Ok(()); };
+        let budget = self.budget.clone();
+        let left = std::time::Duration::from_millis(250).saturating_sub(self.waited);
+        if size > budget.limit || left.is_zero() { return Err(error); }
+        let _permit = budget.waiters.try_acquire().map_err(|_| overloaded())?;
+        let start = tokio::time::Instant::now();
+        loop {
+            let signal = budget.freed.notified();
+            if self.resize(size).is_ok() {
+                self.waited += start.elapsed();
+                return Ok(());
+            }
+            if start.elapsed() >= left || tokio::time::timeout_at(start + left, signal).await.is_err() { return Err(error); }
+        }
+    }
     pub fn resize(&mut self, size: usize) -> Result<(), ApiError> {
         if size > self.size {
             let extra = size - self.size;
@@ -65,10 +89,9 @@ impl Reservation {
                     used.checked_add(extra).filter(|v| *v <= self.budget.limit)
                 })
                 .map_err(|_| overloaded())?;
-        } else {
-            self.budget
-                .used
-                .fetch_sub(self.size - size, Ordering::AcqRel);
+        } else if size < self.size {
+            self.budget.used.fetch_sub(self.size - size, Ordering::Release);
+            self.budget.freed.notify_waiters();
         }
         self.size = size;
         Ok(())
@@ -76,7 +99,10 @@ impl Reservation {
 }
 impl Drop for Reservation {
     fn drop(&mut self) {
-        self.budget.used.fetch_sub(self.size, Ordering::AcqRel);
+        if self.size != 0 {
+            self.budget.used.fetch_sub(self.size, Ordering::Release);
+            self.budget.freed.notify_waiters();
+        }
     }
 }
 
@@ -105,7 +131,7 @@ pub(crate) fn serialize_request(body: Value, mut reservation: Reservation) -> Re
     }))
 }
 
-struct JsonSize(usize);
+pub(crate) struct JsonSize(pub(crate) usize);
 impl Write for JsonSize {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.0 = self
@@ -135,6 +161,23 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[tokio::test]
+    async fn short_upload_pressure_recovers_and_wait_is_bounded() {
+        let b = Budget::new(100);
+        let mut held = b.reservation();
+        held.resize(100).unwrap();
+        let mut next = b.reservation();
+        let (r, _) = tokio::join!(next.resize_wait(50), async {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            drop(held);
+        });
+        r.unwrap();
+        assert_eq!(b.used(), 50);
+        assert_eq!(b.reservation().resize_wait(100).await.unwrap_err().status, 503);
+        drop(next);
+        assert_eq!(b.used(), 0);
+    }
+
     #[test]
     fn request_wire_size_is_admitted_before_allocation_and_held_by_the_bytes() {
         let body = json!({"messages":[{"content":"\"\\\n\u{0000}中".repeat(16 * 1024)}]});
@@ -148,7 +191,7 @@ mod tests {
         let err = serialize_request(body.clone(), request).unwrap_err();
         assert_eq!(
             (err.status, err.code.as_str()),
-            (429, "gateway_capacity_exceeded")
+            (503, "gateway_capacity_exceeded")
         );
         assert_eq!(budget.used(), 1);
         drop(busy);

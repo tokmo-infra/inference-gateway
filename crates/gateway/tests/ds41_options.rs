@@ -136,6 +136,15 @@ async fn deployed_binding_handles_chat_options_and_rejects_templates_before_hist
         assert!(baseline_body.contains("\"prompt_cache_hit_tokens\":3"));
         assert_eq!(baseline_body.contains("[DONE]"), stream);
 
+        let mut adaptive = body.clone();
+        adaptive["thinking"] = json!({"type":"adaptive"});
+        let response = client.post(&chat).json(&adaptive).send().await.unwrap()
+            .error_for_status().unwrap().text().await.unwrap();
+        let wire = upstream.try_recv().unwrap();
+        assert_eq!(wire["chat_template_kwargs"]["enable_thinking"], true);
+        assert!(wire.get("thinking").is_none());
+        assert_eq!(response.contains("[DONE]"), stream);
+
         let mut latest = body.clone();
         latest["model"] = json!(LATEST);
         latest["verbosity"] = json!("medium");

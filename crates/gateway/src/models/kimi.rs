@@ -70,10 +70,10 @@ pub fn apply(
                 let stop = value
                     .as_str()
                     .ok_or_else(|| ApiError::invalid(key, "Expected stop strings."))?;
-                if stop.len() > 32 {
+                if stop.len() > 1024 {
                     return Err(ApiError::invalid(
                         key,
-                        "Each stop string must be at most 32 UTF-8 bytes.",
+                        "Each stop string must be at most 1024 UTF-8 bytes.",
                     ));
                 }
             }

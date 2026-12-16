@@ -293,7 +293,7 @@ fn error_response(
     response
         .headers_mut()
         .insert("server", HeaderValue::from_static("tokmo"));
-    if error.status == 429 {
+    if error.status == 429 || (error.status == 503 && matches!(error.code.as_str(), "gateway_capacity_exceeded" | "history_unavailable" | "media_worker_unavailable" | "media_queue_full" | "media_queue_timeout")) {
         response
             .headers_mut()
             .insert("retry-after", HeaderValue::from_static("1"));
@@ -1081,7 +1081,7 @@ async fn read_request(
         if let Some(tx) = tx.as_deref_mut() {
             tx.read_bytes(len)?;
         }
-        reservation.resize(len.saturating_mul(8) + 65536)?;
+        reservation.resize_wait(len.saturating_mul(8) + 65536).await?;
         bytes.extend_from_slice(&part);
     }
     Ok(())
@@ -1442,7 +1442,8 @@ async fn process_inner(
         .timeout_seconds
         .map(|t| obs.start + Duration::from_secs_f64(t));
     if managed_conversation {
-        let seconds = if body["stream"] == true { 880 } else { 90 };
+        let limits = history::limits();
+        let seconds = if body["stream"] == true { limits.stream } else { limits.nonstream };
         let limit = obs.start + Duration::from_secs(seconds);
         deadline = Some(deadline.map_or(limit, |d| d.min(limit)));
     }
@@ -1453,7 +1454,7 @@ async fn process_inner(
         (d, _) => d,
     };
     if managed_conversation {
-        let limit = obs.start + Duration::from_secs(60);
+        let limit = obs.start + Duration::from_secs(history::limits().prepare);
         preparation_deadline = Some(preparation_deadline.map_or(limit, |d| d.min(limit)));
     }
     let mut scope = backends::BindingScope::new(tenant, &app.key);

@@ -687,6 +687,11 @@ impl Adapter {
             .as_str()
             .filter(|s| s.len() <= 80 && s.bytes().all(|c| c.is_ascii_lowercase() || c == b'_'))
             .unwrap_or("media_worker_failed");
+        let status = match (status, code) {
+            (429, "media_queue_full" | "media_queue_timeout") => 503,
+            (400, "media_too_large" | "media_source_pixels_exceeded") => 413,
+            _ => status,
+        };
         Err(error(code, status, path))
     }
     async fn convert(
@@ -732,7 +737,7 @@ impl Adapter {
             tokens
                 .clone()
                 .try_acquire_owned()
-                .map_err(|_| error("media_queue_full", 429, path))?
+                .map_err(|_| error("media_queue_full", 503, path))?
         } else {
             tokio::time::timeout(Duration::from_secs(1), tokens.clone().acquire_owned())
                 .await

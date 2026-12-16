@@ -29,12 +29,12 @@ const MAGIC: [u8; 4] = *b"THA1";
 const TIMEOUT: Duration = Duration::from_secs(12);
 const LIMIT: usize = MAX_HISTORY + 8192;
 const SLOTS: usize = 4;
-const CONVERSATION_INPUT: usize = 4 * 1024 * 1024 + 8192;
-pub(super) const CONVERSATION_TRANSCRIPT: usize = 16 * 1024 * 1024;
+const CONVERSATION_INPUT: usize = MAX_HISTORY + 8192;
+pub(super) const CONVERSATION_TRANSCRIPT: usize = MAX_HISTORY;
 const CONVERSATION_REPLAY: usize = CONVERSATION_TRANSCRIPT + 8192;
 const CONVERSATION_OUTPUT: usize = 16 * 1024 * 1024;
 const CONVERSATION_SLOTS: usize = 8;
-const CONVERSATION_LEASE: Duration = Duration::from_secs(900);
+const CONVERSATION_LEASE: Duration = Duration::from_secs(1830);
 const SEAL: &str = ".history-authority-v1";
 
 /// CreateNew never adopts a directory. Existing never creates a database or seal.
@@ -249,6 +249,19 @@ impl Client {
     }
 
     async fn connect(&self) -> io::Result<UnixStream> {
+        // Only retry before authenticating or writing any request. Never replay a turn.
+        for _ in 0..20 {
+            match self.dial().await {
+                Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                result => return result,
+            }
+        }
+        self.dial().await
+    }
+
+    async fn dial(&self) -> io::Result<UnixStream> {
         // Validate on every connection, including after an authority restart.
         let path = private_path(&self.socket)?;
         socket_metadata(&path)?;

@@ -131,7 +131,7 @@ pub fn apply_profile(body: &mut Value, api: Api, default_off: bool) -> Result<&'
         match thinking.get("type").and_then(Value::as_str) {
             Some("enabled") => Some(true),
             Some("disabled") => Some(false),
-            Some("adaptive") if api == Api::Messages => Some(true),
+            Some("adaptive") if matches!(api, Api::Chat | Api::Messages) => Some(true),
             _ => {
                 return Err(ApiError::invalid(
                     "thinking.type",

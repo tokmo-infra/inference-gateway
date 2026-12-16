@@ -46,12 +46,19 @@ def test_gain_map_only_extracts_primary(tmp_path, profile):
 
 
 @pytest.mark.parametrize('fmt', ['PNG', 'WEBP', 'AVIF', 'GIF'])
-def test_animation_not_flattened(tmp_path, fmt):
+@pytest.mark.parametrize('profile', ['deepseek', 'remote-ds-v2'])
+def test_ds_animation_first_frame_only(tmp_path, fmt, profile):
     src, dst = tmp_path/'src', tmp_path/'dst'
     frames = [Image.new('RGB', (32, 24), c) for c in ('red', 'blue')]
     frames[0].save(src, fmt, save_all=True, append_images=frames[1:], duration=100)
+    out = tmp_path/'first'
+    mime, changed = still('image/'+fmt.lower(), src, out, profile)
+    assert changed and mime in ('image/jpeg', 'image/png')
+    with Image.open(out) as result:
+        assert getattr(result, 'n_frames', 1) == 1
+        assert result.convert('RGB').getpixel((12, 12))[0] > 220
     with pytest.raises(MediaError, match='media_is_animated|unsupported_animation'):
-        still('image/'+fmt.lower(), src, dst, 'remote-ds-v2')
+        still('image/'+fmt.lower(), src, dst, 'remote-glm-v2')
     assert not dst.exists()
 
 

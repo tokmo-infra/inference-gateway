@@ -18,3 +18,11 @@ Inspect the management /metrics or legacy /shim_metrics surface for shim_reasoni
 - encrypt: success per newly sealed item (no double count for the terminal SSE copy), or error.
 - decrypt: success, malformed, unknown_key, authentication (including wrong caller/model/item scope), or expired. Divide the rate of successful decrypts by the rate of all decrypts over the same window, excluding windows without attempts. These count items, not HTTP requests.
 - access: denied or unavailable before cryptographic processing. Public errors remain intentionally generic.
+
+## Resource limits and retries
+
+Encrypted input has no separate item count or aggregate ciphertext quota. The caller body cap and shared request budget apply. Issuance permits 4 MiB of serialized reasoning per item and 32 MiB of buffered envelopes per reply. Restore authenticates every item, including those past the old 32-item boundary. A bad/expired item still returns 400. Oversized envelopes or tool definitions return 413. Do not replay these unchanged. Temporary gateway memory exhaustion before dispatch returns 503 with Retry-After: 1. Uploads can wait up to 250 ms total (64 waiters); caller throttling remains 429. Do not retry an already-started stream.
+
+History gateway and authority use SHIM_HISTORY_SESSION_MIB (default/max 128), SHIM_HISTORY_SESSION_TURNS (default 8192, max 65536); apply matching settings on both processes. Managed conversation preparation, nonstream and streaming deadlines use SHIM_CONVERSATION_PREPARE_SECONDS, SHIM_CONVERSATION_NONSTREAM_SECONDS, SHIM_CONVERSATION_STREAM_SECONDS (defaults 180, 600, 1800; cap 1800). These are startup settings. Caller limits and shorter binding deadlines take precedence. Large inline conversation turns still require enough remaining space for prior turns and the reply. These limits do not grant access to the Conversations API.
+
+Responses tool adaptation budgets 32 MiB for definitions, expanded namespace descriptions and metadata. Individual adapted arguments allow 16 MiB and aggregate streaming arguments 64 MiB. DeepSeek Chat accepts adaptive as an explicit thinking request; omitted controls keep the binding default. DeepSeek animated GIF/WebP/APNG/AVIF image inputs use their first frame, not a video timeline.

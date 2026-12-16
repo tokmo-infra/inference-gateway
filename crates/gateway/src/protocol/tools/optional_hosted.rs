@@ -1,6 +1,6 @@
 //! Accept optional hosted capabilities without advertising or executing them.
 //! The backend receives no external endpoint, credentials, or caller-provided tool description.
-use super::{MAX_TOOLS, fields};
+use super::fields;
 use serde_json::Value;
 use std::collections::BTreeSet;
 
@@ -71,7 +71,6 @@ pub(crate) fn apply(body: &mut Value) -> bool {
         return false;
     };
     if ts.is_empty()
-        || ts.len() > MAX_TOOLS
         || body
             .get("tool_choice")
             .is_some_and(|v| v != "auto" && v != "none")

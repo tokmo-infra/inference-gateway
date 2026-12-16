@@ -817,7 +817,7 @@ async fn ds41_admits_all_image_outputs_before_fetch_or_worker() {
             .unwrap_err();
         assert_eq!(
             (err.status, err.code.as_str()),
-            (429, "gateway_capacity_exceeded")
+            (503, "gateway_capacity_exceeded")
         );
         assert_eq!(body, original);
         assert_eq!(budget.used(), ingress);

@@ -14,7 +14,7 @@ import pillow_heif
 from .media_formats import (ANIM_TYPES, IMAGE_LIMIT, IMAGE_PROFILES, IMAGE_TYPES, NATIVE_IMAGES,
                            VIDEO_PROFILES, VIDEO_TYPES, KIMI_PROFILE, KIMI_PIXELS, KIMI_INPUT,
                            DEEPSEEK_PIXELS, DEEPSEEK_MAX_EDGE, REMOTE_IMAGE_PROFILE,
-                           DEEPSEEK_IMAGE_PROFILES, HTTP_IMAGE_TYPES, REMOTE_STILLS, REMOTE_PIXELS, REMOTE_ANIM,
+                           DEEPSEEK_IMAGE_PROFILES, REMOTE_DS, HTTP_IMAGE_TYPES, REMOTE_STILLS, REMOTE_PIXELS, REMOTE_ANIM,
                            REMOTE_VIDEOS, KIMI_JOBS, VIDEO_FRAME_PROFILES, VIDEO_FRAME_MIME)
 from .video_preprocess import PROFILE as GLM_FRAMES, MIME as GLM_FRAMES_MIME, VideoError, preprocess_video
 
@@ -137,8 +137,12 @@ def still(mime, src, dst, profile='default', reserved_pixels=None):
     with image_open(src, {IMAGE_TYPES[mime]}, source_pixels) as im:
         gain_map = im.format == 'MPO' or (im.format == 'JPEG' and 'mp' in im.info
                                           and b'hdrgm:Version' in im.info.get('xmp', b''))
-        if not gain_map and (getattr(im, 'is_animated', False) or getattr(im, 'n_frames', 1) > 1):
-            raise MediaError('media_is_animated' if mime in ANIM_TYPES else 'unsupported_animation')
+        animated = not gain_map and (getattr(im, 'is_animated', False) or getattr(im, 'n_frames', 1) > 1)
+        if animated:
+            if profile not in ('deepseek', REMOTE_DS) or mime not in (*ANIM_TYPES, 'image/png', 'image/avif'):
+                raise MediaError('media_is_animated' if mime in ANIM_TYPES else 'unsupported_animation')
+            # APNG may have a non-animated poster before the first actual frame.
+            im.seek(1 if getattr(im, 'default_image', False) else 0)
         if not gain_map and profile == KIMI_PROFILE and mime in NATIVE_IMAGES:
             # Match production: structural validation, no full RGB decode or
             # resize in the gateway. The engine owns the model pixel budget.
@@ -155,7 +159,7 @@ def still(mime, src, dst, profile='default', reserved_pixels=None):
         native = NATIVE_IMAGES | {'image/gif'} if profile in DEEPSEEK_IMAGE_PROFILES else NATIVE_IMAGES
         if profile == 'glm-inline-v2':
             native = {'image/jpeg', 'image/png'}
-        if not gain_map and not remote and mime in native and target == (w,h) and src.stat().st_size <= limit:
+        if not animated and not gain_map and not remote and mime in native and target == (w,h) and src.stat().st_size <= limit:
             os.link(src, dst)
             return mime, False
         if orientation != 1:

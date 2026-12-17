@@ -28,6 +28,8 @@ enum Stage {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 enum Cohort {
+    // Production rollout independent of caller identity and session headers.
+    All,
     // Only for a separate listener receiving opt-in traffic.
     Isolated,
     Sessions { percent: u8 },
@@ -86,8 +88,9 @@ impl SamplingCanary {
         {
             return false;
         }
-        let Cohort::Sessions { percent } = self.cohort else {
-            return true;
+        let percent = match self.cohort {
+            Cohort::All | Cohort::Isolated => return true,
+            Cohort::Sessions { percent } => percent,
         };
         let name = binding
             .session_affinity_header
@@ -257,6 +260,55 @@ mod tests {
         for api in [Api::Messages, Api::Chat, Api::CountTokens] {
             assert!(!selected(&b, json!({}), Some("x"), api));
         }
+    }
+    #[test]
+    fn full_rollout_includes_sessionless_and_complex_turns_after_control_checks() {
+        let mut b = binding("all", 1);
+        b.endpoints = vec![
+            "chat/completions".into(),
+            "responses".into(),
+            "messages".into(),
+        ];
+        b.sampling_canary = Some(
+            serde_json::from_value(json!({
+                "endpoints": b.endpoints, "stage":"all", "cohort":{"mode":"all"}
+            }))
+            .unwrap(),
+        );
+        b.validate(MODEL).unwrap();
+        for api in [Api::Chat, Api::Responses, Api::Messages] {
+            for id in [None, Some("stable")] {
+                for v in [
+                    json!({}),
+                    json!({"reasoning_effort":"high","tools":[{}],"seed":7,"top_p":0.9}),
+                    json!({"thinking":{"type":"enabled"},"temperature":0.1}),
+                    json!({"previous_response_id":"id","reasoning":{"effort":"max"}}),
+                    json!({"input":[{"role":"user","content":[{"type":"input_image"}]}]}),
+                ] {
+                    assert!(selected(&b, v, id, api));
+                }
+                for v in [
+                    json!({"temperature":1.0}),
+                    json!({"temperature":null}),
+                    json!({"temperature":0.7}),
+                    json!({"temperature":0}),
+                    json!({"top_p":0}),
+                    json!({"top_p":0,"temperature":0.1}),
+                ] {
+                    assert!(!selected(&b, v, id, api));
+                }
+            }
+        }
+        assert!(!selected(&b, json!({}), None, Api::CountTokens));
+        assert!(b.sampling_canary.as_ref().unwrap().select(
+            &json!({"input":"a".repeat(9000)}),
+            9012,
+            Api::Responses,
+            &HeaderMap::new(),
+            BindingScope::new("t", b"key"),
+            &b,
+            Some("relay"),
+        ));
     }
     #[test]
     fn staged_text_and_stable_sessions() {

@@ -1,41 +1,27 @@
 # K31 and DeepSeek Flash sampling
 
-For production, configure the canonical bindings of Kimi K3.1 Pro and
-DeepSeek V4.1 Flash 1017 and 1214 as follows. Aliases use the same binding.
+Production policy as of 2026-12-17 applies to the canonical bindings and
+their aliases on Chat Completions, Responses and Messages. Omit
+`sampling_canary` on all three bindings. The previous low-temperature
+experiment has ended.
 
-```json
-{
-  "sampling_canary": {
-    "endpoints": ["chat/completions", "messages", "responses"],
-    "stage": "all",
-    "cohort": {"mode": "all"}
-  }
-}
-```
+- Kimi K3.1 Pro uses `official-first-v1` with no `default_temperature`.
+  The engine defaults to 1.0. The existing adapter normalizes explicit
+  temperatures to 1.0 and preserves the Responses zero top_p exception.
+- DeepSeek V4.1 Flash 1017 and 1214 use `performance-default-v1` with
+  `"default_temperature": 1.0` on each binding. Omitting both settings
+  would reactivate the legacy 0.1 preset on requests with no controls.
+  Thinking uses temperature 1.0, including for max effort. Non-thinking
+  honors valid explicit temperatures. Validate JSON and SSE metadata
+  separately from the upstream body. Responses echoes explicit controls.
+- Token counting and other model bindings retain their existing policies.
 
-The stage includes all request shapes, including long context, tools, media,
-history and high or max effort. The cohort includes all callers, even
-without a session header. Neither setting affects authentication, history,
-cache partitioning or validation. Deploy the gateway version supporting this
-cohort before using it. Verify that all K31 prefill and decode workers accept
-both temperatures. Restore the prior policy and drain requests before
-rolling back those workers.
-
-For selected requests the gateway sets the upstream temperature to 0.1
-only for omitted temperature or an explicit 0.1 (float32 tolerance 1e-8).
-Explicit null, other temperatures and top_p zero keep the original profile.
-Validation, reasoning, top_p and cache keys are unchanged. The label
-sampling:low-0.1 records the override. For DS Responses, explicit controls
-remain client echo values. On omitted temperature, only the exact widened
-float32 representation of 0.1 is shortened in the backend metadata. K31
-continues to use native metadata, including the zero top_p greedy path.
-
-Verify forwarded requests separately from Responses metadata. Cover JSON
-and SSE and confirm that zero top_p and unsupported inputs keep their
-protocol-specific behavior.
-
-The legacy sessions cohort requires a stable session ID. The isolated
-cohort is reserved for a dedicated test listener. Production uses all.
+Verify with the Tencent Responses regression cases and synthetic loopback
+captures. Keep the release manifest in sync with the updated rules file.
+A session-independent `all` cohort remains available for opt-in experiments.
+It overrides omitted or explicit 0.1 after model normalization, and is
+mutually exclusive with `default_temperature`. Do not enable it in the
+production bindings above.
 
 ## 按模型热更新缺省温度
 

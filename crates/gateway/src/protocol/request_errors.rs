@@ -55,6 +55,9 @@ static TOOL_ARGUMENTS: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 fn chat_error(text: &str) -> Option<Classified> {
+    if text == "Unknown or duplicate tool result ID (parameter=tool_call_id)" {
+        return Some(at("invalid_tool_call_id", "messages", "Each tool result must have a tool_call_id matching a preceding tool call. Send only one result for each call."));
+    }
     if let Some(c) = TOOL_ARGUMENTS.captures(text) {
         return Some(at("invalid_tool_arguments", &c[1], "Tool call arguments in message history must be a string containing a valid JSON object."));
     }
@@ -154,7 +157,11 @@ pub(super) fn classify(api: Api, body: Option<&Value>, text: &str, fields: &Clie
         return Some(error);
     }
     if let Some(c) = PROMPT_LIMIT.captures(text) {
-        return context_error(api, c[1].parse().ok()?, Some(c[2].parse().ok()?));
+        return context_error(api, c[1].parse().ok()?, Some(c[2].parse().ok()?), true);
+    }
+    if body.is_some_and(|b| b["error"]["code"] == "context_length_exceeded" || b["code"] == "context_length_exceeded") {
+        let field = if api == Api::Responses { "input" } else { "messages" };
+        return Some(at("context_length_exceeded", field, "The request exceeds the model's context limit. Shorten the input or reduce the requested output length."));
     }
     if matches!(api, Api::Messages | Api::CountTokens) {
         if let Some(c) = SERVER_TOOL.captures(text) {
@@ -194,7 +201,7 @@ pub(super) fn classify(api: Api, body: Option<&Value>, text: &str, fields: &Clie
     None
 }
 
-fn context_error(api: Api, limit: u64, actual: Option<u64>) -> Option<Classified> {
+fn context_error(api: Api, limit: u64, actual: Option<u64>, input_only: bool) -> Option<Classified> {
     if limit == 0 || actual.is_some_and(|n| n < limit) {
         return None;
     }
@@ -204,11 +211,15 @@ fn context_error(api: Api, limit: u64, actual: Option<u64>) -> Option<Classified
         "messages"
     };
     let message = match actual {
+        Some(n) if input_only && n > limit => format!(
+            "The input contains {n} tokens, exceeding the model's context limit of {limit} tokens by {}. Shorten the input and leave room for the output.",
+            n - limit
+        ),
         Some(n) => format!(
-            "The request uses or requires {n} tokens and this route has a context limit of {limit} tokens. Leave room for generation by shortening the input or reducing the requested output length."
+            "The request requires {n} tokens. The model's context limit is {limit} tokens. Shorten the input or reduce the requested output length."
         ),
         None => format!(
-            "The request exceeds this route's context budget of {limit} tokens. Shorten the input or reduce the requested output length."
+            "The request exceeds the model's context limit of {limit} tokens. Shorten the input or reduce the requested output length."
         ),
     };
     Some(at("context_length_exceeded", field, message))
@@ -225,13 +236,33 @@ fn structured_error(api: Api, body: &Value, fields: &ClientFields) -> Option<Cla
             None | Some(Value::Null) => None,
             Some(n) => Some(n.as_u64()?),
         };
-        return context_error(api, d["limit"].as_u64()?, actual);
+        // Some backends count the requested output in 'actual'. Only describe
+        // that number as input when the backend explicitly confirms it.
+        let input_only = actual.is_some() && d["input_tokens"].as_u64() == actual;
+        return context_error(api, d["limit"].as_u64()?, actual, input_only);
     }
-    if let Some(error) = body.get("error")
-        && matches!(error["code"].as_str(), Some("unsupported_parameter" | "unknown_parameter"))
+    let error = body.get("error").filter(|e| e.is_object()).unwrap_or(body);
+    let code = error["code"].as_str();
+    if matches!(code, Some("unsupported_parameter" | "unknown_parameter"))
         && let Some(key) = error["param"].as_str().filter(|s| !s.contains(['.', '[']))
     {
         return Some(validation::extra(api, key, fields));
+    }
+    if let Some(path) = error["param"].as_str().and_then(|s| diagnostics::public_path(s, api)) {
+        let reason = match code {
+            Some("missing_required_parameter" | "missing_required_field") =>
+                Some(("missing_required_parameter", "is required. Provide this field.")),
+            Some("unsupported_parameter" | "unknown_parameter") =>
+                Some(("unsupported_parameter", "is not supported. Remove this field.")),
+            Some("invalid_parameter_type" | "invalid_type") =>
+                Some(("invalid_parameter_type", "has an invalid type. Check the expected JSON type.")),
+            Some("parameter_out_of_range") =>
+                Some(("parameter_out_of_range", "is outside the allowed range.")),
+            _ => None,
+        };
+        if let Some((code, message)) = reason {
+            return Some(at(code, &path, format!("{path} {message}")));
+        }
     }
     let detail = body["detail"]
         .as_array()

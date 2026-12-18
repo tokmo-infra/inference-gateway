@@ -102,6 +102,28 @@ pub struct Classified {
     pub error: ApiError,
 }
 
+// Keep the public status and retry semantics. Extract only bounded numbers
+// from recognized diagnostics; the rest may contain request or host data.
+fn limit_message(status: u16, text: &str) -> Option<String> {
+    let text = text.trim();
+    match status {
+        429 if text == "Prefill queue deadline exceeded" => Some(
+            "The request timed out in the model queue before generation started. Retry with backoff.".into(),
+        ),
+        429 => {
+            let seconds = text.strip_prefix("Predicted prefill wait exceeds ")?
+                .strip_suffix(" seconds")?.parse::<u32>().ok()?;
+            (seconds > 0).then(|| format!("The estimated wait in the model queue exceeds {seconds} seconds. Retry with backoff."))
+        }
+        413 => {
+            let mib = text.strip_prefix("Request body exceeds the limit of ")?
+                .strip_suffix(" MB set by DYN_HTTP_BODY_LIMIT_MB")?.parse::<u32>().ok()?;
+            (mib > 0).then(|| format!("The request body exceeds the {mib} MiB limit. Reduce the total size of the JSON body, including encoded media."))
+        }
+        _ => None,
+    }
+}
+
 pub fn classify(status: u16, text: &str) -> Classified {
     let (class, status, code, message, param) = if MEDIA.is_match(text) {
         let detail = MEDIA_BUDGET
@@ -197,7 +219,7 @@ pub fn classify(status: u16, text: &str) -> Classified {
             500..=599 => ("upstream", status, "upstream_error", GENERIC),
             _ => ("upstream", 502, "upstream_error", GENERIC),
         };
-        (class, ret, code, message.into(), None)
+        (class, ret, code, limit_message(status, text).unwrap_or_else(|| message.into()), None)
     };
     Classified {
         class,
@@ -270,11 +292,11 @@ pub(crate) fn from_http_with_fields(status: u16, raw: &[u8], api: Api, clipped: 
     }
     if classified.class == "invalid" {
         classified.error.message = match &classified.error.param {
-            Some(p) => format!("The upstream rejected field '{p}' (HTTP {status}). No more specific validation reason is available. Use the request ID when contacting support."),
-            None => format!("The upstream rejected this request (HTTP {status}). The gateway could not identify a specific field from the error. Use the request ID when contacting support."),
+            Some(p) => format!("Check the value and format of '{p}'. Include the request ID if you contact support."),
+            None => "Request validation failed. Check the parameters and message format. Include the request ID if you contact support.".into(),
         };
     } else if classified.class == "upstream" && (500..=599).contains(&status) {
-        classified.error.message = format!("The upstream returned HTTP {status} while processing this request. Use the request ID to trace the upstream failure.");
+        classified.error.message = format!("The service could not complete the request (HTTP {status}). Include the request ID if you contact support.");
     }
     classified
 }
@@ -287,19 +309,28 @@ fn code(values: &[&Value]) -> Option<u16> {
         })
     })
 }
-fn stream_class(api: Api, status: Option<u16>, kinds: &[&Value], text: &str) -> Classified {
+fn stream_class(api: Api, status: Option<u16>, kinds: &[&Value], text: &str, body: &Value) -> Classified {
     let kinds: Vec<_> = kinds
         .iter()
         .filter_map(|v| v.as_str())
         .map(str::to_lowercase)
         .collect();
     let has = |names: &[&str]| kinds.iter().any(|v| names.contains(&v.as_str()));
-    if has(&["context_length_exceeded"]) || CTX.is_match(text) {
-        return classify(400, CONTEXT);
+    if status.is_none() || matches!(status, Some(400 | 422)) {
+        if let Some(mapped) = super::request_errors::classify(api, Some(body), text, &ClientFields::default()) {
+            return mapped;
+        }
+        if has(&["context_length_exceeded"]) || CTX.is_match(text) {
+            let mut result = classify(400, CONTEXT);
+            if api == Api::Responses {
+                result.error.param = Some("input".into());
+            }
+            return result;
+        }
     }
     let s = if let Some(s @ 400..=599) = status {
         s
-    } else if has(&["rate_limit_error", "rate_limit_exceeded", "rate_limited"]) {
+    } else if has(&["rate_limit_error", "rate_limit_exceeded", "rate_limited", "engine_overloaded_error"]) {
         429
     } else if has(&["overloaded_error", "service_unavailable"]) {
         503
@@ -319,11 +350,6 @@ fn stream_class(api: Api, status: Option<u16>, kinds: &[&Value], text: &str) -> 
     } else {
         500
     };
-    if matches!(s, 400 | 422)
-        && let Some(mapped) = super::request_errors::classify(api, None, text, &ClientFields::default())
-    {
-        return mapped;
-    }
     classify(s, text)
 }
 fn response_code(class: &str) -> &'static str {
@@ -357,7 +383,7 @@ pub(super) fn sanitize_api_event(value: &mut Value, api: Api) {
             let status = code(&[field(e, "code")]).or_else(|| {
                 (field(e, "type") == "timeout_error").then_some(504)
             });
-            let c = stream_class(api, status, &[field(e, "type")], &message);
+            let c = stream_class(api, status, &[field(e, "type"), field(e, "code")], &message, value);
             let (kind, message) = if field(e, "type")
                 .as_str()
                 .is_some_and(|s| s.eq_ignore_ascii_case("overloaded_error"))
@@ -377,6 +403,7 @@ pub(super) fn sanitize_api_event(value: &mut Value, api: Api) {
                 api, code(&[field(e, "code"), field(value, "code")]),
                 &[field(e, "type"), field(e, "code")],
                 &message,
+                value,
             );
             value["error"] = c.error.envelope(false)["error"].take();
             if value.get("object").and_then(Value::as_str) == Some("error") {
@@ -390,6 +417,7 @@ pub(super) fn sanitize_api_event(value: &mut Value, api: Api) {
             api, code(&[field(value, "code")]),
             &[field(value, "type"), field(value, "code")],
             &field(value, "message").as_str().unwrap_or_default(),
+            value,
         );
         *value = c.error.envelope(false);
     } else if field(value, "type") == "error"
@@ -399,10 +427,12 @@ pub(super) fn sanitize_api_event(value: &mut Value, api: Api) {
             api, code(&[field(value, "code")]),
             &[field(value, "code")],
             field(value, "message").as_str().unwrap_or_default(),
+            value,
         );
         value["code"] = json!(response_code(c.class));
         value["message"] = json!(c.error.message);
         value["param"] = json!(c.error.param);
+        value.as_object_mut().unwrap().remove("details");
     } else if value
         .get("response")
         .is_some_and(|r| r.get("error").is_some_and(|e| e.is_object() && truthy(e)))
@@ -414,20 +444,35 @@ pub(super) fn sanitize_api_event(value: &mut Value, api: Api) {
             api, code(&[field(e, "code")]),
             &[field(e, "code")],
             field(e, "message").as_str().unwrap_or_default(),
+            &value["response"],
         );
         value["response"]["error"] =
             json!({"code":response_code(c.class),"message":c.error.message});
     }
 }
 
-pub fn neutral_stream_error(api: Api) -> Value {
+/// A stream may already have delivered tokens. Never suggest a blind retry or
+/// echo parser diagnostics, which may include fragments of the response.
+pub(crate) fn stream_failure(api: Api, code: &str) -> Value {
+    let (code, message) = match code {
+        "upstream_timeout" => ("upstream_timeout", "The response timed out before the stream completed."),
+        "upstream_read_failed" => ("upstream_read_failed", "The connection ended before the response stream completed."),
+        "stream_protocol_error" => ("stream_protocol_error", "The response stream contained an invalid or incomplete event."),
+        "responses_compatibility_error" => ("responses_compatibility_error", "The response could not be converted to the requested streaming format."),
+        "history_unavailable" => ("history_unavailable", "The conversation could not be saved. Check the response status before continuing."),
+        _ => ("upstream_error", "The response stream ended before completion."),
+    };
     match api {
-        Api::Messages => json!({"type":"error","error":{"type":"api_error","message":GENERIC}}),
+        Api::Messages => json!({"type":"error","error":{"type":if code == "upstream_timeout" { "timeout_error" } else { "api_error" },"message":message}}),
         Api::Responses => {
-            json!({"type":"error","code":"server_error","message":GENERIC,"param":null})
+            json!({"type":"error","code":"server_error","message":message,"param":null})
         }
-        _ => classify(502, "").error.envelope(false),
+        _ => json!({"error":{"type":"server_error","code":code,"message":message,"param":null}}),
     }
+}
+
+pub fn neutral_stream_error(api: Api) -> Value {
+    stream_failure(api, "upstream_error")
 }
 
 #[cfg(test)]
@@ -498,6 +543,64 @@ mod tests {
     }
 
     #[test]
+    fn preserves_actionable_rejections_without_returning_internal_text() {
+        for (status, reason, detail, code) in [
+            (429, "Prefill queue deadline exceeded", "timed out in the model queue", "rate_limited"),
+            (429, "Predicted prefill wait exceeds 60 seconds", "exceeds 60 seconds", "rate_limited"),
+            (413, "Request body exceeds the limit of 45 MB set by DYN_HTTP_BODY_LIMIT_MB", "45 MiB", "request_too_large"),
+            (400, "Unknown or duplicate tool result ID (parameter=tool_call_id)", "tool_call_id", "invalid_tool_call_id"),
+        ] {
+            let raw = json!({"error":{"message":reason}}).to_string();
+            let e = from_http_body(status, raw.as_bytes(), Api::Chat, false).error;
+            assert_eq!((e.status, e.code.as_str()), (status, code));
+            assert!(e.message.contains(detail));
+            assert!(!e.message.contains("DYN_"));
+        }
+        let raw = r#"{"error":{"param":"messages","code":"missing_required_parameter","message":"PRIVATE_SENTINEL"}}"#;
+        let e = classify_http(Api::Chat, raw).error;
+        assert_eq!(e.code, "missing_required_parameter");
+        assert_eq!(e.param.as_deref(), Some("messages"));
+        assert!(!e.message.contains("PRIVATE_SENTINEL"));
+        assert_eq!(classify(429, "Predicted prefill wait exceeds 60 seconds PRIVATE_SENTINEL").error.message, classify(429, "").error.message);
+        let mut event = json!({"error":{"code":"engine_overloaded_error", "message":"Predicted prefill wait exceeds 60 seconds"}});
+        sanitize_api_event(&mut event, Api::Chat);
+        assert_eq!(event["error"]["code"], "rate_limited");
+        assert!(event["error"]["message"].as_str().unwrap().contains("60 seconds"));
+        assert!(!stream_failure(Api::Chat, "PRIVATE_SENTINEL").to_string().contains("PRIVATE_SENTINEL"));
+        assert_eq!(stream_failure(Api::Messages, "upstream_timeout")["error"]["type"], "timeout_error");
+        assert!(stream_failure(Api::Responses, "stream_protocol_error")["message"].as_str().unwrap().contains("event"));
+    }
+
+    #[test]
+    fn prompt_overflow_keeps_counts_across_http_and_streams() {
+        let details = json!({"type":"context_length", "limit":1048576, "actual":1178831,
+                             "input_tokens":1178831, "private":"PRIVATE_SENTINEL"});
+        let body = json!({"message":"Invalid request", "type":"invalid_request_error",
+                          "code":400, "details":details});
+        for (api, field) in [(Api::Chat, "messages"), (Api::Messages, "messages"), (Api::Responses, "input")] {
+            let c = classify_http(api, &body.to_string());
+            assert_eq!(c.error.status, 400);
+            assert_eq!(c.error.code, "context_length_exceeded");
+            assert_eq!(c.error.param.as_deref(), Some(field));
+            for detail in ["1178831", "1048576", "130255", "Shorten the input"] {
+                assert!(c.error.message.contains(detail));
+            }
+            assert!(!c.error.message.contains("reduce the requested output"));
+            let mut event = match api {
+                Api::Messages => json!({"type":"error", "error":body}),
+                Api::Responses => json!({"type":"response.failed", "response":{"error":body}}),
+                _ => json!({"error":body}),
+            };
+            sanitize_api_event(&mut event, api);
+            assert!(event.to_string().contains(&c.error.message));
+            assert!(!event.to_string().contains("PRIVATE_SENTINEL"));
+        }
+        let mut server = json!({"error":{"code":503, "details":details}});
+        sanitize_api_event(&mut server, Api::Chat);
+        assert_eq!(server["error"]["code"], "service_unavailable");
+    }
+
+    #[test]
     fn maps_structured_context_and_endpoint_specific_rejections() {
         let context = classify_http(
             Api::Chat,
@@ -506,6 +609,7 @@ mod tests {
         assert_eq!(context.error.code, "context_length_exceeded");
         assert_eq!(context.error.param.as_deref(), Some("messages"));
         assert!(context.error.message.contains("1605601"));
+        assert!(!context.error.message.contains("input contains"));
 
         let server_tool = classify_http(
             Api::Messages,
@@ -561,7 +665,8 @@ mod tests {
         let server = from_http_body(500, br#"{"message":"backend stack trace"}"#, Api::Chat, false);
         assert_eq!(server.error.status, 500);
         assert_eq!(server.error.code, "upstream_error");
-        assert_eq!(server.error.message, "The upstream returned HTTP 500 while processing this request. Use the request ID to trace the upstream failure.");
-        assert!(unknown.error.message.contains("could not identify a specific field"));
+        assert!(server.error.message.contains("HTTP 500"));
+        assert!(!server.error.message.contains("stack trace"));
+        assert!(unknown.error.message.contains("request ID"));
     }
 }

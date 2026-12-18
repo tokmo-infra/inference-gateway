@@ -1100,7 +1100,14 @@ async fn process(app: Arc<App>, request: Request, api: Api, mut obs: Observation
             obs.complete = true;
             response
         }
-        Err(error) => {
+        Err(mut error) => {
+            if error.code == "upstream_timeout" {
+                match obs.diagnostic.stage {
+                    "upstream_send" => error.message = "The request timed out before the model service returned response headers.".into(),
+                    "upstream_read" => error.message = "The request timed out while reading the model response.".into(),
+                    _ => {}
+                }
+            }
             obs.failure_error(&error);
             obs.status = error.status;
             obs.http_status = Some(error.status);
@@ -2263,7 +2270,12 @@ fn stream_response(
         }
         if let Some(error)=failure {
             if obs.diagnostic.reason.is_none(){obs.diagnostic.local(&error);}
-            obs.status=error.status;obs.failure_error(&error);obs.complete=true;let api=state.projector.api;let data=crate::protocol::stream::encode_event(if api==Api::Chat{""}else{"error"},&errors::neutral_stream_error(api));let data=Bytes::from(data);if let Some((_,record))=&mut obs.failure {record.response_body(&data);}yield Ok(data);
+            obs.status=error.status;obs.failure_error(&error);obs.complete=true;
+            let api = state.projector.api;
+            let code = obs.diagnostic.reason.as_ref().and_then(|r| r["code"].as_str()).unwrap_or(&error.code);
+            let event = errors::stream_failure(api, code);
+            let data = Bytes::from(crate::protocol::stream::encode_event(if api==Api::Chat{""}else{"error"}, &event));
+            if let Some((_,record))=&mut obs.failure {record.response_body(&data);}yield Ok(data);
         }else if state.projector.failed {
             obs.diagnostic.reason=state.projector.failure_reason.take();
             obs.status=502;obs.stage("upstream_sse_error");obs.failure_error(&ApiError::backend());

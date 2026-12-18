@@ -18,6 +18,7 @@ pub(super) const VIDEO_SCRATCH: usize = 2 * MAX_VIDEO_BYTES + 4 * MAX_VIDEO_BYTE
 const MAX_REDIRECTS: usize = 2;
 const DEADLINE: Duration = Duration::from_secs(8);
 const PARALLEL_DOWNLOADS: usize = 8;
+const IMAGE_ATTEMPTS: usize = 3;
 pub(super) const MAX_IMAGES: usize = 8;
 // Only one download is processed at a time per request. Cover the raw
 // buffer's growth and the base64 input (also used for the worker upload).
@@ -166,7 +167,8 @@ impl Fetcher {
         let permit = self
             .dns
             .clone()
-            .try_acquire_owned()
+            .acquire_owned()
+            .await
             .map_err(|_| error("media_url_busy", 503, path))?;
         // The absolute DNS name avoids search-domain expansion. getaddrinfo
         // itself cannot be cancelled; keep its slot until it has really exited.
@@ -193,10 +195,6 @@ impl Fetcher {
 
     pub(super) async fn fetch_bounded(&self, url: Url, path: &str, video: bool, cap: usize) -> Result<(String, Vec<u8>)> {
         if cap == 0 { return Err(error("media_too_large", 413, path)); }
-        let _permit = self
-            .downloads
-            .try_acquire()
-            .map_err(|_| error("media_url_busy", 503, path))?;
         let limits = (if video || cap > MAX_BYTES { Duration::from_secs(45) } else { DEADLINE }, cap);
         #[cfg(test)]
         let (deadline, max_bytes) = self
@@ -205,8 +203,21 @@ impl Fetcher {
             .map_or(limits, |f| (f.deadline, f.max_bytes.min(cap)));
         #[cfg(not(test))]
         let (deadline, max_bytes) = limits;
-        let mut phase = "resolving the image host";
-        let result = tokio::time::timeout(deadline, self.download(url, path, max_bytes, video, &mut phase)).await;
+        // Queueing, DNS, redirects, backoff and all attempts share one deadline.
+        let mut phase = "waiting for a download slot";
+        let result = tokio::time::timeout(deadline, async {
+            let _permit = self.downloads.acquire().await.map_err(|_| error("media_url_busy", 503, path))?;
+            let mut retry = Retry::default();
+            loop {
+                retry.transient = false;
+                let result = self.download(url.clone(), path, max_bytes, video, &mut phase, &mut retry).await;
+                if result.is_ok() || video || !retry.transient || retry.attempt + 1 >= IMAGE_ATTEMPTS {
+                    return result;
+                }
+                retry.attempt += 1;
+                tokio::time::sleep(Duration::from_millis(50 * retry.attempt as u64)).await;
+            }
+        }).await;
         result.unwrap_or_else(|_| Err(fetch_timeout(path, phase))).map_err(|mut e| {
             if video { e.message = e.message.replace("image", "video"); }
             e
@@ -220,6 +231,7 @@ impl Fetcher {
         max_bytes: usize,
         video: bool,
         phase: &mut &'static str,
+        retry: &mut Retry,
     ) -> Result<(String, Vec<u8>)> {
         for hop in 0..=MAX_REDIRECTS {
             *phase = "resolving the image host";
@@ -243,12 +255,13 @@ impl Fetcher {
             let client = if let Some(fixture) = &self.fixture {
                 fixture.connect(client, host, path)?
             } else {
-                self.pin(client, host, path).await?
+                self.pin(client, host, path, retry).await?
             };
             #[cfg(not(test))]
-            let client = self.pin(client, host, path).await?;
+            let client = self.pin(client, host, path, retry).await?;
             let failed = || error("media_url_fetch_failed", 502, path);
-            let transport = |e: reqwest::Error, step: &str| {
+            let transport = |e: reqwest::Error, step: &str, retry: &mut Retry| {
+                retry.transient = true;
                 if e.is_timeout() {
                     fetch_timeout(path, step)
                 } else {
@@ -263,7 +276,7 @@ impl Fetcher {
                 .header(header::ACCEPT_ENCODING, "identity")
                 .send()
                 .await
-                .map_err(|e| transport(e, phase))?;
+                .map_err(|e| transport(e, phase, retry))?;
 
             let status = response.status();
             if matches!(
@@ -283,6 +296,8 @@ impl Fetcher {
                 continue;
             }
             if status != StatusCode::OK {
+                retry.transient = matches!(status.as_u16(), 408 | 500 | 502 | 503 | 504)
+                    && !response.headers().contains_key(header::RETRY_AFTER);
                 // A private, expired or missing image is a bad request, not a
                 // failure of the inference service. Never echo the URL or body.
                 let cause = match status.as_u16() {
@@ -326,7 +341,7 @@ impl Fetcher {
             let mut bytes = Vec::new();
             loop {
                 *phase = "reading the image response body";
-                let Some(chunk) = response.chunk().await.map_err(|e| transport(e, phase))? else { break };
+                let Some(chunk) = response.chunk().await.map_err(|e| transport(e, phase, retry))? else { break };
                 // Apply backpressure before retaining this chunk or polling the next.
                 // Charge even a chunk that pushes the response over the size cap.
                 if let Some(bandwidth) = &self.bandwidth {
@@ -367,13 +382,38 @@ impl Fetcher {
         client: reqwest::ClientBuilder,
         host: &str,
         path: &str,
+        retry: &mut Retry,
     ) -> Result<reqwest::ClientBuilder> {
-        let addresses = self.resolve(host, path).await?;
-        validate_addresses(&addresses, path)?;
-        if addresses.iter().any(|a| self.denied.iter().any(|net| net.contains(&a.ip()))) {
-            return Err(blocked(path));
-        }
+        let addresses = if let Some(previous) = retry.pinned.get(host) {
+            previous.clone()
+        } else {
+            let addresses = self.resolve(host, path).await.inspect_err(|e| retry.transient = e.status == 502)?;
+            if addresses.is_empty() { retry.transient = true; }
+            validate_addresses(&addresses, path)?;
+            if addresses.iter().any(|a| self.denied.iter().any(|net| net.contains(&a.ip()))) {
+                return Err(blocked(path));
+            }
+            retry.pinned.insert(host.to_owned(), addresses.clone());
+            addresses
+        };
+        let addresses = retry.rotate(addresses);
         Ok(client.dns_resolver(Arc::new(PinnedDns(host.to_owned(), addresses))))
+    }
+}
+
+#[derive(Default)]
+struct Retry {
+    attempt: usize,
+    transient: bool,
+    // Only validated addresses, scoped to this fetch and hostname.
+    pinned: std::collections::HashMap<String, Vec<SocketAddr>>,
+}
+
+impl Retry {
+    fn rotate(&self, mut addresses: Vec<SocketAddr>) -> Vec<SocketAddr> {
+        let offset = self.attempt % addresses.len();
+        addresses.rotate_left(offset);
+        addresses
     }
 }
 

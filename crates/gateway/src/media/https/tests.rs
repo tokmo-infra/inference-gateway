@@ -73,6 +73,10 @@ fn reply(status: u16, headers: &[(&str, &str)], body: Body) -> Response {
     result.body(body).unwrap()
 }
 
+static FLAKY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static FAILURES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static MISSING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 async fn origin(req: Request) -> Response {
     assert!(
         ![
@@ -90,6 +94,16 @@ async fn origin(req: Request) -> Response {
     let redirect = |location: &str| reply(302, &[("location", location)], Body::empty());
     let png = || Body::from(STANDARD.decode(PNG).unwrap());
     match req.uri().path() {
+        "/flaky" if FLAKY.fetch_add(1, Ordering::Relaxed) < 2 => reply(502, &[], Body::empty()),
+        "/flaky" => reply(200, &[("content-type", "image/png")], png()),
+        "/persistent" => {
+            FAILURES.fetch_add(1, Ordering::Relaxed);
+            reply(503, &[], Body::empty())
+        }
+        "/missing" => {
+            MISSING.fetch_add(1, Ordering::Relaxed);
+            reply(404, &[], Body::empty())
+        }
         "/test-image" => reply(200, &[("content-type", "image/png")],
             Body::from(std::fs::read(std::env::var("SHIM_TEST_PNG").unwrap()).unwrap())),
         "/test-video" => reply(200, &[("content-type", "video/mp4")],
@@ -256,6 +270,29 @@ fn validates_url_targets_and_the_entire_dns_answer_before_connecting() {
             "{addr}"
         );
     }
+}
+
+#[tokio::test]
+async fn queued_download_retries_only_transient_errors_and_releases_slots() {
+    let (fixture, _server) = fixture_origin(Duration::from_secs(2), 512).await;
+    let fetcher = Fetcher { fixture: Some(fixture), ..Fetcher::new() };
+    let url = |route| target(&format!("https://{HOST}/{route}"), None, "fixture").unwrap();
+    let slots = fetcher.downloads.acquire_many(PARALLEL_DOWNLOADS as u32).await.unwrap();
+    let work = fetcher.fetch(url("flaky"), "fixture");
+    tokio::pin!(work);
+    assert!(tokio::time::timeout(Duration::from_millis(30), &mut work).await.is_err());
+    assert_eq!(FLAKY.load(Ordering::Relaxed), 0);
+    drop(slots);
+    assert_eq!(STANDARD.encode(work.await.unwrap().1), PNG);
+    assert_eq!(FLAKY.load(Ordering::Relaxed), 3);
+    assert_eq!(fetcher.fetch(url("persistent"), "fixture").await.unwrap_err().status, 502);
+    assert_eq!(FAILURES.load(Ordering::Relaxed), 3);
+    assert_eq!(fetcher.fetch(url("missing"), "fixture").await.unwrap_err().status, 400);
+    assert_eq!(MISSING.load(Ordering::Relaxed), 1);
+    assert_eq!(fetcher.downloads.available_permits(), PARALLEL_DOWNLOADS);
+    let ips = vec![SocketAddr::from(([1,1,1,1],443)), SocketAddr::from(([8,8,8,8],443))];
+    let retry = Retry { attempt: 1, ..Retry::default() };
+    assert_eq!(retry.rotate(ips.clone()), vec![ips[1], ips[0]]);
 }
 
 #[tokio::test]

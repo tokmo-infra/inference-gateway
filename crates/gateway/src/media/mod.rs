@@ -1,5 +1,6 @@
 //! Media field traversal and Unix-socket adapter. Codec policy remains in shim_media.
 mod https;
+mod pipeline;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -168,10 +169,7 @@ pub fn slots(body: &Value, api: Api) -> Vec<Slot> {
         // Preserve the existing inline history scope. External references must
         // still go through URL admission even on other worker bindings.
         let external_only = root == "previous_input_messages"
-            && !matches!(
-                body["model"].as_str(),
-                Some("deepseek-v4.1-flash" | "deepseek-v4.1-flash-1017" | "deepseek-v4.1-flash-1214" | "deepseek-4.1-flash")
-            );
+            && body["model"].as_str().and_then(WorkerModel::resolve) != Some(WorkerModel::DeepSeek);
         if let Some(nodes) = body[root].as_array() {
             for (i, msg) in nodes.iter().enumerate() {
                 if api == Api::Responses
@@ -291,15 +289,45 @@ fn native(mime: &str, kind: &str, profile: &str) -> bool {
             || profile == "deepseek" && mime == "image/gif"
     }
 }
+// Resolve the canonical binding once. Protocol/format choices are separate
+// from scheduling and never change the model-specific worker cache namespace.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkerModel {
+    DeepSeek,
+    Kimi,
+    Glm,
+}
+impl WorkerModel {
+    fn resolve(name: &str) -> Option<Self> {
+        match name {
+            "deepseek-v4.1-flash" | "deepseek-4.1-flash"
+            | "deepseek-v4.1-flash-1017" | "deepseek-v4.1-flash-1214" => Some(Self::DeepSeek),
+            "kimi-k3.1-pro" => Some(Self::Kimi),
+            "glm-5.3-flash" => Some(Self::Glm),
+            _ => None,
+        }
+    }
+
+    fn profile(self, kind: &str, remote: bool, frames: bool, unified: bool) -> &'static str {
+        match (kind, remote, self) {
+            ("video", true, _) if frames => REMOTE_FRAMES,
+            ("video", false, _) if frames => FRAMES,
+            ("video", true, _) => REMOTE_VIDEO,
+            ("video", false, Self::Glm) => "glm-video-v1",
+            ("video", false, Self::DeepSeek) => "default",
+            (_, true, Self::Kimi) => REMOTE_KIMI,
+            (_, true, Self::Glm) => REMOTE_GLM,
+            (_, true, Self::DeepSeek) => REMOTE_IMAGE_PROFILE,
+            (_, false, Self::Kimi) => "kimi-live-v1",
+            (_, false, Self::Glm) if unified => GLM_INLINE,
+            (_, false, Self::Glm) => "glm-image-v1",
+            (_, false, Self::DeepSeek) => "deepseek",
+        }
+    }
+}
+
 pub(crate) fn worker_model(model: &str) -> bool {
-    matches!(model,
-            "kimi-k3.1-pro"
-                | "deepseek-v4.1-flash"
-                | "deepseek-v4.1-flash-1017"
-                | "deepseek-v4.1-flash-1214"
-                | "deepseek-4.1-flash"
-                | "glm-5.3-flash"
-    )
+    WorkerModel::resolve(model).is_some()
 }
 fn kimi_video_type(mime: &str) -> bool {
     matches!(mime, "video/mp4" | "video/mpeg" | "video/mpg" | "video/mov" | "video/avi"
@@ -454,9 +482,6 @@ pub fn inline_key(
     Ok(hex::encode(digest.finalize()))
 }
 
-// One speculative image per process, or four with the expanded image profile.
-static EXTRA_IMAGE_LANE: Semaphore = Semaphore::const_new(1);
-static EXPANDED_IMAGE_LANES: Semaphore = Semaphore::const_new(4);
 struct Candidate {
     slot: Slot,
     mode: String,
@@ -492,6 +517,8 @@ pub struct Adapter {
     tokens: Arc<Semaphore>,
     video_tokens: Arc<Semaphore>,
     image_backlog: usize,
+    image_window: usize,
+    shared_image_window: usize,
     expanded: bool,
     https: Option<https::Fetcher>,
 }
@@ -535,7 +562,21 @@ impl Adapter {
             Ok("3") if expanded => 96,
             _ => return Err(error("invalid_media_capacity", 500, "SHIM_MEDIA_QUEUE_MULTIPLIER")),
         };
-        let tokens = Arc::new(Semaphore::new(if expanded { 64 + image_backlog } else { 30 }));
+        let window = |name: &'static str, default: usize| match std::env::var(name) {
+            Err(std::env::VarError::NotPresent) => Ok(default),
+            Ok(value) => value
+                .parse::<usize>()
+                .ok()
+                .filter(|n| (1..=16).contains(n))
+                .ok_or_else(|| error("invalid_media_capacity", 500, name)),
+            Err(_) => Err(error("invalid_media_capacity", 500, name)),
+        };
+        let image_window = window("SHIM_MEDIA_IMAGE_WINDOW", if expanded { 8 } else { 4 })?;
+        let shared_image_window = window("SHIM_MEDIA_SHARED_IMAGE_WINDOW", 4)?;
+        // The 16-codec installation admits 30 jobs including its queue.
+        let image_backlog = if expanded { image_backlog } else { 14 };
+        let capacity = if expanded { 64 } else { 16 };
+        let tokens = Arc::new(Semaphore::new(capacity + image_backlog));
         let video_tokens = if expanded {
             Arc::new(Semaphore::new(30))
         } else {
@@ -547,6 +588,8 @@ impl Adapter {
             tokens,
             video_tokens,
             image_backlog,
+            image_window,
+            shared_image_window,
             expanded,
             https,
         })
@@ -954,8 +997,7 @@ impl Adapter {
         if owner != "worker" && !remote_only {
             return Ok(vec![]);
         }
-        let model = body["model"].as_str().unwrap_or("").to_owned();
-        let inline_supported = worker_model(&model);
+        let model = body["model"].as_str().and_then(WorkerModel::resolve);
         let mut slots = slots(body, api);
         let limits = policy.and_then(|inputs| inputs.limits);
         let mut remaining = limits.map_or(usize::MAX, |l| l.total_mib << 20);
@@ -989,7 +1031,8 @@ impl Adapter {
                 }
             }
         }
-        let glm_inline = model == "glm-5.3-flash" && limits.is_some();
+        let glm = model == Some(WorkerModel::Glm);
+        let glm_inline = glm && limits.is_some();
         if remote_only && !glm_inline {
             // Keep native inline images, video and their limits on this binding.
             slots.retain(|slot| {
@@ -999,11 +1042,10 @@ impl Adapter {
                     || (kind(mode) == Some("video") && policy.is_some())
             });
         }
-        let kimi = model == "kimi-k3.1-pro";
-        let glm = model == "glm-5.3-flash";
-        let deepseek = inline_supported && !kimi && !glm;
+        let kimi = model == Some(WorkerModel::Kimi);
+        let deepseek = model == Some(WorkerModel::DeepSeek);
         // Remote images use exactly the same worker input capability as inline images.
-        let fetcher = (inline_supported && api != Api::CountTokens)
+        let fetcher = (model.is_some() && api != Api::CountTokens)
             .then_some(self.https.as_ref())
             .flatten();
         let mut remote = std::collections::BTreeMap::new();
@@ -1030,9 +1072,9 @@ impl Adapter {
             remote_video |= video;
             remote.insert(index, (https::target(url, None, &path)?, path));
         }
-        if slots.is_empty() || !inline_supported {
+        let Some(model) = model.filter(|_| !slots.is_empty()) else {
             return Ok(vec![]);
-        }
+        };
         let scope = scope
             .filter(|s| crate::history::is_hex(s, 64))
             .filter(|_| self.client.is_some())
@@ -1195,49 +1237,23 @@ impl Adapter {
         }
         let mut frame_replacement = None;
         let mut rewrites = std::collections::BTreeMap::<(String, String), usize>::new();
-        let mut candidates = candidates.into_iter().peekable();
-        let mut prefetched = None;
+        let multiple = self.image_window > 1 && candidates.windows(2).any(|pair| {
+            pair.iter().all(|c| c.kind == "image" && c.download.is_none())
+        });
+        let mut window = pipeline::Window::new(
+            self, scope, multiple, limits.is_some(), scratch.is_some(),
+        );
+        let mut downloaded = None;
+        let mut candidates = candidates.into_iter();
         while let Some(mut current) = candidates.next() {
-            // A second inline conversion gets its own scratch charge on the
-            // reserved path. If the extra charge cannot fit, proceed serially.
-            let lane = if prefetched.is_none()
-                && self.tokens.available_permits() >= 16 + self.image_backlog
-                && current.kind == "image"
-                && current.download.is_none()
-                && let Some(next) = candidates.peek()
-                && next.kind == "image"
-                && next.download.is_none()
-            {
-                (if self.expanded {
-                    &EXPANDED_IMAGE_LANES
-                } else {
-                    &EXTRA_IMAGE_LANE
-                })
-                .try_acquire()
-                .ok()
-                .and_then(|permit| {
-                    let extra = if scratch.is_some() {
-                        let result = if next.bounded_image_result(bounded) {
-                            DEEPSEEK_RESULT_SCRATCH
-                        } else {
-                            OTHER_RESULT_SCRATCH
-                        };
-                        let charge = (next.url(body).len() - next.offset).checked_add(result)?;
-                        reservation.grow(charge).ok()?;
-                        Some(Arc::new(reservation.split_off(charge)))
-                    } else {
-                        None
-                    };
-                    Some((permit, extra))
-                })
-            } else {
-                None
-            };
             let url = if let Some((target, path)) = &current.download {
                 let fetcher = fetcher.unwrap();
                 let video = current.kind == "video";
                 let cap = remaining.min(if video { video_cap } else { image_cap });
-                let (mime, bytes) = fetcher.fetch_bounded(target.clone(), path, video, cap).await?;
+                let (mime, bytes) = match downloaded.take() {
+                    Some((result, _lease)) => result?,
+                    None => fetcher.fetch_bounded(target.clone(), path, video, cap).await?,
+                };
                 remaining -= bytes.len();
                 let prefix = if current.bare {
                     String::new()
@@ -1268,25 +1284,7 @@ impl Adapter {
             let path = download
                 .as_ref()
                 .map_or(slot.location.as_str(), |(_, path)| path.as_str());
-            let profile = if kind == "video" && frames {
-                if download.is_some() { REMOTE_FRAMES } else { FRAMES }
-            } else if kind == "video" && download.is_some() {
-                REMOTE_VIDEO
-            } else if download.is_some() {
-                if kimi { REMOTE_KIMI } else if glm { REMOTE_GLM } else { REMOTE_IMAGE_PROFILE }
-            } else if kimi {
-                "kimi-live-v1"
-            } else if glm {
-                if kind == "image" {
-                    if glm_inline { GLM_INLINE } else { "glm-image-v1" }
-                } else {
-                    "glm-video-v1"
-                }
-            } else if kind == "image" {
-                "deepseek"
-            } else {
-                "default"
-            };
+            let profile = model.profile(kind, download.is_some(), frames, limits.is_some());
             let result = {
                 let primary = self.convert(
                     kind,
@@ -1299,35 +1297,29 @@ impl Adapter {
                     bare,
                     scratch.as_ref(),
                 );
-                if let Some(saved) = prefetched.take() {
-                    // A refused optional upload gets its original, serial turn. Other errors
-                    // are reported at the original slot and are never retried.
-                    match saved {
-                        Err(ApiError {
-                            ref code,
-                            status: 429 | 503,
-                            ..
-                        }) if code == "media_queue_full" => primary.await,
-                        result => result,
-                    }
-                } else if let Some((_lane, extra)) = lane {
-                    let next = candidates.peek().unwrap();
-                    let secondary = self.convert(
-                        next.kind,
-                        &next.mime,
-                        next.url(body),
-                        next.offset,
-                        scope,
-                        &next.slot.location,
-                        profile,
-                        next.bare,
-                        extra.as_ref(),
+                if kind == "image" && download.is_none() {
+                    window.next(primary, candidates.as_slice(), body, profile, bounded, reservation).await
+                } else if kind == "image" && self.image_window > 1 && limits.is_some() && remaining > 0
+                    && let Some(next) = candidates.as_slice().first()
+                    && next.kind == "image"
+                    && let Some((target, next_path)) = &next.download
+                    && let Some(lease) = reservation.try_speculative(2 * remaining.min(image_cap))
+                {
+                    // One GET per request at a time. Overlap it with the current
+                    // conversion only. A later URL error must not mask this image.
+                    let fetch = fetcher.unwrap().fetch_bounded(
+                        target.clone(), next_path, false, remaining.min(image_cap),
                     );
-                    // Only the first error may short-circuit. Dropping the parent drops both futures.
-                    match tokio::try_join!(biased; primary, async { Ok(secondary.await) }) {
+                    let convert = async {
+                        match primary.await {
+                            Err(e) if e.code != "media_is_animated" => Err(e),
+                            result => Ok(result),
+                        }
+                    };
+                    match tokio::try_join!(biased; convert, async { Ok(fetch.await) }) {
                         Ok((first, second)) => {
-                            prefetched = Some(second);
-                            Ok(first)
+                            downloaded = Some((second, lease));
+                            first
                         }
                         Err(e) => Err(e),
                     }

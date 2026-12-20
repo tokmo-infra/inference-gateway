@@ -53,6 +53,16 @@ impl Reservation {
         self.resize(self.size.checked_add(extra).ok_or_else(overloaded)?)
     }
 
+    // Keep a quarter of the shared request budget out of speculative work.
+    pub(crate) fn try_speculative(&self, bytes: usize) -> Option<Arc<Self>> {
+        let budget = &self.budget;
+        let cap = budget.limit - budget.limit / 4;
+        budget.used.fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            used.checked_add(bytes).filter(|&v| v <= cap)
+        }).ok()?;
+        Some(Arc::new(Self { budget: budget.clone(), size: bytes, waited: std::time::Duration::ZERO }))
+    }
+
     // Move part of an existing charge to work that can outlive this request.
     pub(crate) fn split_off(&mut self, size: usize) -> Self {
         self.size -= size;

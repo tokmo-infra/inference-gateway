@@ -73,6 +73,7 @@ fn reply(status: u16, headers: &[(&str, &str)], body: Body) -> Response {
     result.body(body).unwrap()
 }
 
+static SECOND_URL: tokio::sync::Notify = tokio::sync::Notify::const_new();
 static FLAKY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static FAILURES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static MISSING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -94,6 +95,10 @@ async fn origin(req: Request) -> Response {
     let redirect = |location: &str| reply(302, &[("location", location)], Body::empty());
     let png = || Body::from(STANDARD.decode(PNG).unwrap());
     match req.uri().path() {
+        "/second" => {
+            SECOND_URL.notify_one();
+            reply(200, &[("content-type", "image/png")], png())
+        }
         "/flaky" if FLAKY.fetch_add(1, Ordering::Relaxed) < 2 => reply(502, &[], Body::empty()),
         "/flaky" => reply(200, &[("content-type", "image/png")], png()),
         "/persistent" => {
@@ -739,6 +744,9 @@ async fn deepseek_inline_pair_uses_extra_scratch_or_falls_back_to_serial() {
     let mut adapter = Adapter::new(true, false, socket.to_str().unwrap(), false).unwrap();
     // Use the separate expanded lane pool so concurrent fixture tests don't steal this lane.
     adapter.expanded = true;
+    adapter.image_backlog = 0;
+    adapter.tokens = Arc::new(Semaphore::new(64));
+    adapter.image_window = 2;
     let one_scratch = PNG.len() + DEEPSEEK_RESULT_SCRATCH;
     let output = 4 * DEEPSEEK_IMAGE_WIRE;
     let scope = "a".repeat(64);
@@ -892,6 +900,100 @@ async fn ds41_admits_all_image_outputs_before_fetch_or_worker() {
         );
         drop(wire);
         assert_eq!(budget.used(), 0);
+    }
+}
+
+#[tokio::test]
+async fn remote_pipeline_overlaps_one_get_and_releases_leases_on_cancel() {
+    use crate::config::{MediaInputs, MediaLimits};
+    let (origin, _origin) = fixture_origin(Duration::from_millis(800), MAX_BYTES).await;
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let path = temp.path().join("media.sock");
+    let started = Arc::new(Semaphore::new(0));
+    let release = Arc::new(Semaphore::new(0));
+    let worker = Router::new()
+        .route("/image/health", get(remote_worker_health))
+        .route("/image/v1/jobs", post(worker_submit))
+        .route("/image/v1/jobs/fixture", get({
+            let (started, release) = (started.clone(), release.clone());
+            move || {
+                let (started, release) = (started.clone(), release.clone());
+                async move {
+                    started.add_permits(1);
+                    release.acquire().await.unwrap().forget();
+                    reply(200, &[("content-type", "image/png"), ("x-media-changed", "1")],
+                        Body::from(STANDARD.decode(PNG).unwrap()))
+                }
+            }
+        }));
+    let listener = UnixListener::bind(&path).unwrap();
+    let _worker = Task(tokio::spawn(async move { axum::serve(listener, worker).await.unwrap() }));
+    let mut adapter = Adapter::new(true, false, path.to_str().unwrap(), true).unwrap();
+    adapter.image_window = 4;
+    adapter.https.as_mut().unwrap().fixture = Some(origin);
+    let slots = adapter.tokens.available_permits();
+    let budget = Budget::new(1024 << 20);
+    let scope = "a".repeat(64);
+    let policy = Some(MediaInputs {
+        image_inline: true, image_url: true,
+        limits: Some(MediaLimits {
+            max_images: 600, max_videos: 1, image_mib: 128, video_mib: 150,
+            total_mib: 150, body_mib: 256,
+        }),
+        ..Default::default()
+    });
+    let build = |second: &str| {
+        let mut body = payload(Api::Chat, Some(&format!("https://{HOST}/png")), false);
+        body["model"] = json!("deepseek-v4.1-flash-1214");
+        let items = body["messages"][0]["content"].as_array_mut().unwrap();
+        items.push(json!({"type":"image_url","image_url":{"url":format!("https://{HOST}/{second}")}}));
+        body
+    };
+    let check_released = || {
+        assert_eq!(budget.used(), 0);
+        assert_eq!(adapter.tokens.available_permits(), slots);
+        assert_eq!(adapter.https.as_ref().unwrap().downloads.available_permits(), PARALLEL_DOWNLOADS);
+    };
+    // The second GET must arrive while the first codec is blocked. Cancel
+    // the client once both are in flight, without waiting for the codec.
+    {
+        let mut body = build("second");
+        let mut lease = budget.reservation();
+        let request = adapter.transform_with_policy(
+            &mut body, Api::Chat, "worker", policy, Some(&scope), &mut lease);
+        tokio::select! {
+            result = request => panic!("early result {result:?}"),
+            _ = async {
+                started.acquire().await.unwrap().forget();
+                SECOND_URL.notified().await;
+            } => (),
+            _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("no overlap"),
+        }
+    }
+    check_released();
+    release.add_permits(16);
+    // When the first upload is invalid the second URL cannot change
+    // either its public position or its status.
+    let mut bad = build("text");
+    bad["messages"][0]["content"][0]["image_url"]["url"] = json!(format!("https://{HOST}/bad-image"));
+    let err = adapter.transform_with_policy(&mut bad, Api::Chat, "worker", policy,
+        Some(&scope), &mut budget.reservation()).await.unwrap_err();
+    assert_eq!(err.param.as_deref(), Some("messages[0].content[0].image_url.url"));
+    check_released();
+    for second in ["png", "text", "slow"] {
+        let mut body = build(second);
+        let result = adapter.transform_with_policy(&mut body, Api::Chat, "worker", policy,
+            Some(&scope), &mut budget.reservation()).await;
+        if second == "png" {
+            result.unwrap();
+            for item in body["messages"][0]["content"].as_array().unwrap() {
+                assert_eq!(item["image_url"]["url"], format!("data:image/png;base64,{PNG}"));
+            }
+        } else {
+            let err = result.unwrap_err();
+            assert_eq!(err.param.as_deref(), Some("messages[0].content[1].image_url.url"));
+        }
+        check_released();
     }
 }
 

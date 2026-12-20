@@ -1227,14 +1227,17 @@ async fn image_capacity_failure_keeps_client_stream_mode_in_ledger() {
         .build()
         .unwrap();
     let mut expected = std::collections::HashMap::new();
-    for stream in [Some(true), Some(false), None] {
-        let mut body = payload(
-            Api::Chat,
-            Some(&format!("https://{HOST}/png")),
-            stream.unwrap_or(false),
-        );
+    for (stream, input) in [
+        (Some(json!(true)), "true"),
+        (Some(json!(false)), "false"),
+        (None, "missing"),
+        (Some(Value::Null), "null"),
+    ] {
+        let mut body = payload(Api::Chat, Some(&format!("https://{HOST}/png")), false);
         body["model"] = json!(MODEL);
-        if stream.is_none() {
+        if let Some(value) = stream {
+            body["stream"] = value;
+        } else {
             body.as_object_mut().unwrap().remove("stream");
         }
         let response = client
@@ -1249,7 +1252,7 @@ async fn image_capacity_failure_keeps_client_stream_mode_in_ledger() {
             .to_str()
             .unwrap()
             .to_owned();
-        expected.insert(id, stream.unwrap_or(false));
+        expected.insert(id, input);
         let result = response.json::<Value>().await.unwrap();
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{result}");
         assert_eq!(result["error"]["code"], "gateway_capacity_exceeded");
@@ -1257,21 +1260,22 @@ async fn image_capacity_failure_keeps_client_stream_mode_in_ledger() {
     tokio::time::timeout(Duration::from_secs(3), async {
         while !ledger
             .metrics()
-            .contains("tokmo_shim_ledger_records_total 3\n")
+            .contains("tokmo_shim_ledger_records_total 4\n")
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .unwrap();
-    assert_eq!(expected.len(), 3);
+    assert_eq!(expected.len(), 4);
     for file in fs::read_dir(&dir).unwrap() {
         for line in fs::read_to_string(file.unwrap().path()).unwrap().lines() {
             let r: Value = serde_json::from_str(line).unwrap();
             assert_eq!(r["status"], 503);
             assert_eq!(r["err"], "gateway_capacity_exceeded");
-            let stream = expected.remove(r["rid"].as_str().unwrap()).unwrap();
-            assert_eq!(r["stream"], stream);
+            let input = expected.remove(r["rid"].as_str().unwrap()).unwrap();
+            assert_eq!(r["stream_input"], input);
+            assert_eq!(r["stream"], input == "true");
         }
     }
     assert!(expected.is_empty());

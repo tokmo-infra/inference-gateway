@@ -81,3 +81,20 @@ Rust 统一入口只对 `dynamo-contract` 的出站 `X-Tenant-ID` 应用此策�
 - 上述数值也是可配置的最高值；max_videos 可设为 0，其他项须为正整数。使用该策略时，三款模型的每个业务 endpoint 均需显式配置 media_inputs，count_tokens 除外。DS 4.1 Flash、GLM 5.3 Flash 只开放图片，K31 另开放视频（模式见上）。GLM 保持 remote-images-worker，开启统一策略后内嵌静态图片也先交 Worker，必要时压缩为不超过 4 MiB 的 JPEG/PNG，保留合规 JPEG/PNG 字节。支持静态 JPEG、PNG、WebP、BMP、GIF、HEIC/HEIF 和 AVIF；动图另按模型策略处理。
 - 单图 128 MiB、单视频 150 MiB，每请求合计 150 MiB；按解码后文件与下载实际字节累计，重复图片逐次计数，含展开的历史。HTTP JSON 最多 256 MiB，仍取调用方和监听器限额中较小值；New API、模型上下文和后端各有独立限制。大于 100 MiB 的 K31 原视频先转码，不放宽原生直通门槛。
 - 原子替换 rules.json，既有监视器每 2 秒检查元数据，变更后异步验证并整份替换。非法变更保留旧快照，已接收的请求不切换预算。先升级 Worker 和网关，再启用规则。未配置 media_limits 保持旧入口限额。线上按发布控制器同步更新持久化规则及校验记录。
+
+### Stream mode in request logs and the usage ledger
+
+The access line and authenticated usage ledger record `stream_input` from the
+top-level JSON object at Shim ingress, before any compatibility rewrite. Its
+string values are `true`, `false`, `null`, `missing`, `invalid` (other types),
+or `unavailable` (no parsed object). The field contains no user-supplied text.
+Older records lack this field. Treat them as unknown. A relay before Shim may
+have rewritten the request.
+
+The existing `stream` flag continues to describe the selected response mode.
+On preparation failures it reflects the parsed boolean when available. Use
+the status and mode together when investigating successful streams.
+
+DeepSeek Flash 1017 and 1214 Messages with protocol compatibility enabled
+treat a top-level `"stream": null` as omitted when preparing the Dynamo request.
+Both default to a complete JSON response. Only the boolean `true` enables SSE.

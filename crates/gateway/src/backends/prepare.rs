@@ -207,6 +207,16 @@ pub async fn request_scoped(
         if binding.deepseek_stateless_compat && matches!(api, Api::Messages | Api::CountTokens) {
             models::deepseek_stateless::messages(body)?;
         }
+        // Flash Messages accepts null as the default, but Dynamo requires a bool
+        // when the key is present. Preserve all other values for normal validation.
+        if api == Api::Messages
+            && ds41_dynamo_options(model, binding)
+            && let Some(obj) = body.as_object_mut()
+            && obj.get("stream").is_some_and(Value::is_null)
+        {
+            obj.shift_remove("stream");
+            labels.push("stream:null-as-omitted".into());
+        }
         super::protocol_options::normalize(body, api, binding.deepseek_stateless_compat)?;
         if api == Api::Messages
             && model == "deepseek-v4.1-flash-1214"

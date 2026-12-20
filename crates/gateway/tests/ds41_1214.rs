@@ -115,3 +115,59 @@ async fn only_1214_messages_normalizes_nullable_assistant_thinking_signatures() 
         }
     }
 }
+
+#[tokio::test]
+async fn flash_messages_only_omits_explicit_top_level_stream_null() {
+    use tokmo_gateway::{
+        backends::prepare, config::Binding, media::Adapter, protocol::Api,
+        transport::budget::Budget,
+    };
+    let media = Adapter::new(false, false, "", false).unwrap();
+    for (model, version) in [
+        (OLD, "20261205"),
+        (OLD, "20261205-t01"),
+        (NEW, "20261214-t01"),
+    ] {
+        let binding: Binding = serde_json::from_value(json!({
+            "target":"dynamo-contract", "profile":"performance-default-v1", "version":version,
+            "namespace":"test", "endpoints":["messages","chat/completions"],
+            "deepseek_stateless_compat":true, "measured_usage":true
+        }))
+        .unwrap();
+        for (api, input, expected) in [
+            (Api::Messages, None, None),
+            (Api::Messages, Some(json!(null)), None),
+            (Api::Messages, Some(json!(false)), Some(json!(false))),
+            (Api::Messages, Some(json!(true)), Some(json!(true))),
+            (Api::Messages, Some(json!("false")), Some(json!("false"))),
+            (Api::Chat, Some(json!(null)), Some(json!(null))),
+        ] {
+            let mut body = json!({"model":model, "max_tokens":16, "messages":[
+                {"role":"user","content":"question"},
+                {"role":"assistant","content":[{"type":"tool_use","name":"f","id":"t","input":{"stream":null}}]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"ok"}]}
+            ]});
+            if let Some(value) = input {
+                body["stream"] = value;
+            }
+            prepare::request(
+                &mut body,
+                model,
+                api,
+                &binding,
+                "test",
+                &[7; 32],
+                &media,
+                false,
+                &mut Budget::new(1 << 20).reservation(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(body.get("stream"), expected.as_ref(), "{model} {api:?}");
+            assert_eq!(
+                body["messages"][1]["content"][0]["input"],
+                json!({"stream":null})
+            );
+        }
+    }
+}

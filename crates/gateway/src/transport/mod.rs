@@ -334,6 +334,7 @@ struct Observation {
     source: String,
     xff: String,
     stream: bool,
+    stream_input: &'static str,
     max_tokens: String,
     inbytes: usize,
     status: u16,
@@ -418,7 +419,7 @@ impl Drop for Observation {
             };
             ledger.submit(json!({"v": 1, "ts":self.wall_start, "end":ledger::timestamp(), "node":self.node,
                 "rid": self.id,"caller":caller.name(),"auth":caller.auth,"listener":caller.listener.label(),"api":api,
-                "model":self.model,"upstream":failure_log::safe_route(&self.upstream),"stream":self.stream,"status":status,"err":err,
+                "model":self.model,"upstream":failure_log::safe_route(&self.upstream),"stream":self.stream,"stream_input":self.stream_input,"status":status,"err":err,
                 "prompt":self.usage.prompt.unwrap_or(0),"cached":self.usage.cached.unwrap_or(0),"cached_measured":self.usage.cached,"completion":self.usage.completion.unwrap_or(0),
                 "reasoning":self.usage.reasoning.unwrap_or(0),"usage_src":src,"up_id":self.usage.up_id,"inbytes":self.inbytes,"outbytes":self.outbytes}));
         }
@@ -447,7 +448,7 @@ impl Drop for Observation {
         }
         self.stats.observe(6, self.start.elapsed());
         eprintln!(
-            "[shim {}] POST {} model={} -> {} ua={} status={} dur={:.1}s rw=rust-core src={} xff={} stream={} max_tokens={} request_id={} inbytes={}",
+            "[shim {}] POST {} model={} -> {} ua={} status={} dur={:.1}s rw=rust-core src={} xff={} stream={} max_tokens={} request_id={} inbytes={} stream_input={}",
             chrono::Utc::now().format("%F %T"),
             clean(&self.path),
             clean(&self.model),
@@ -460,7 +461,8 @@ impl Drop for Observation {
             u8::from(self.stream),
             clean(&self.max_tokens),
             self.id,
-            self.inbytes
+            self.inbytes,
+            self.stream_input
         );
     }
 }
@@ -1004,6 +1006,7 @@ async fn handle(
             .unwrap_or("-")
             .into(),
         stream: false,
+        stream_input: "unavailable",
         max_tokens: "-".into(),
         inbytes: 0,
         status: 502,
@@ -1223,6 +1226,14 @@ async fn process_inner(
     }
     // Validation or media admission can finish the request before a wire body exists.
     // Retain the client flag on those paths. Successful preparation still pins the wire mode.
+    // Capture before any compatibility rewrite. Never log arbitrary field values.
+    obs.stream_input = match body.get("stream") {
+        None => "missing",
+        Some(Value::Null) => "null",
+        Some(Value::Bool(true)) => "true",
+        Some(Value::Bool(false)) => "false",
+        Some(_) => "invalid",
+    };
     obs.stream = body["stream"] == true;
     let client_fields = errors::ClientFields::capture(&body);
     if let Some(canary) = canary {

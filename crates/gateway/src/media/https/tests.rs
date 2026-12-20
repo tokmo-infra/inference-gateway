@@ -1143,6 +1143,140 @@ async fn remote_images_follow_the_inline_worker_capability() {
     }
 }
 
+fn image_gateway(rules: Rules, media: Adapter, bandwidth: &Arc<Bandwidth>) -> App {
+    App {
+        moonshot_messages_path: false,
+        reasoning_keys: None,
+        prompt_edge_identity: None,
+        tls_callers: None,
+        ledger: None,
+        node: "test".into(),
+        callers: None,
+        failure_log: None,
+        failure_log_unavailable: false,
+        legacy_cache: None,
+        rules: arc_swap::ArcSwap::from_pointee(rules),
+        selected_origin_check: None,
+        client: reqwest::Client::builder().no_proxy().build().unwrap(),
+        media,
+        history: None,
+        history_models: Default::default(),
+        tenant: "fixture".into(),
+        key: vec![0; 32],
+        body_budget: Budget::new(320 * 1024 * 1024),
+        stream_budget: Budget::new(16 * 1024 * 1024),
+        inflight: transport::Inflight::new(4),
+        cpu: Arc::new(Semaphore::new(4)),
+        metrics: Default::default(),
+        workers: 1,
+        rules_path: Default::default(),
+        bandwidth: Some(bandwidth.clone()),
+    }
+}
+
+#[tokio::test]
+async fn image_capacity_failure_keeps_client_stream_mode_in_ledger() {
+    use sha2::Digest;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = tmp.path().join("ledger");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let cfg = tmp.path().join("callers.json");
+    fs::write(
+        &cfg,
+        json!({"callers":{"fixture":{
+            "key_sha256":[hex::encode(sha2::Sha256::digest(b"fixture-key"))],
+            "src_cidrs":["127.0.0.1/32"],"models":[MODEL]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let rules: Rules = serde_json::from_str(include_str!(
+        "../../../../../configs/backend-bindings.loopback.json"
+    ))
+    .unwrap();
+    rules.validate().unwrap();
+    let media = Adapter::new(
+        true,
+        false,
+        tmp.path().join("unused.sock").to_str().unwrap(),
+        true,
+    )
+    .unwrap();
+    let mut app = image_gateway(rules, media, &Bandwidth::new(1_000_000_000));
+    // A single scratch reservation exceeds this pool. No worker or remote I/O is possible.
+    app.body_budget = Budget::new(16 << 20);
+    app.callers = Some(arc_swap::ArcSwap::from_pointee(
+        transport::ingress::Registry::load(&cfg, None, false).unwrap(),
+    ));
+    let ledger = Arc::new(transport::ledger::Ledger::start(dir.clone()).unwrap());
+    app.ledger = Some(ledger.clone());
+    let shim = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = shim.local_addr().unwrap();
+    let router = transport::router(Arc::new(app)).into_make_service_with_connect_info::<Peer>();
+    let _gateway = Task(tokio::spawn(async move {
+        axum::serve(LimitedListener::new(shim, 16), router)
+            .await
+            .unwrap()
+    }));
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap();
+    let mut expected = std::collections::HashMap::new();
+    for stream in [Some(true), Some(false), None] {
+        let mut body = payload(
+            Api::Chat,
+            Some(&format!("https://{HOST}/png")),
+            stream.unwrap_or(false),
+        );
+        body["model"] = json!(MODEL);
+        if stream.is_none() {
+            body.as_object_mut().unwrap().remove("stream");
+        }
+        let response = client
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .bearer_auth("fixture-key")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let id = response.headers()["x-tokmo-request-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        expected.insert(id, stream.unwrap_or(false));
+        let result = response.json::<Value>().await.unwrap();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{result}");
+        assert_eq!(result["error"]["code"], "gateway_capacity_exceeded");
+    }
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !ledger
+            .metrics()
+            .contains("tokmo_shim_ledger_records_total 3\n")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(expected.len(), 3);
+    for file in fs::read_dir(&dir).unwrap() {
+        for line in fs::read_to_string(file.unwrap().path()).unwrap().lines() {
+            let r: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(r["status"], 503);
+            assert_eq!(r["err"], "gateway_capacity_exceeded");
+            let stream = expected.remove(r["rid"].as_str().unwrap()).unwrap();
+            assert_eq!(r["stream"], stream);
+        }
+    }
+    assert!(expected.is_empty());
+}
+
 #[tokio::test]
 async fn ds41_urls_and_inline_images_have_equal_wire_payloads_on_all_three_protocols() {
     let (origin, _origin) = fixture_origin(Duration::from_secs(3), MAX_BYTES).await;
@@ -1191,34 +1325,7 @@ async fn ds41_urls_and_inline_images_have_equal_wire_payloads_on_all_three_proto
         .model_routes
         .insert(MODEL.into(), json!(format!("http://{backend_addr}")));
     rules.validate().unwrap();
-    let app = App {
-        moonshot_messages_path: false,
-        reasoning_keys: None,
-        prompt_edge_identity: None,
-        tls_callers: None,
-        ledger: None,
-        node: "test".into(),
-        callers: None,
-        failure_log: None,
-        failure_log_unavailable: false,
-        legacy_cache: None,
-        rules: arc_swap::ArcSwap::from_pointee(rules),
-        selected_origin_check: None,
-        client: reqwest::Client::builder().no_proxy().build().unwrap(),
-        media,
-        history: None,
-        history_models: Default::default(),
-        tenant: "fixture".into(),
-        key: vec![0; 32],
-        body_budget: Budget::new(320 * 1024 * 1024),
-        stream_budget: Budget::new(16 * 1024 * 1024),
-        inflight: transport::Inflight::new(4),
-        cpu: Arc::new(Semaphore::new(4)),
-        metrics: Default::default(),
-        workers: 1,
-        rules_path: Default::default(),
-        bandwidth: Some(bandwidth.clone()),
-    };
+    let app = image_gateway(rules, media, &bandwidth);
     let shim = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let shim_addr = shim.local_addr().unwrap();
     let router = transport::router(Arc::new(app)).into_make_service_with_connect_info::<Peer>();
@@ -1523,7 +1630,7 @@ async fn flash_1017_remote_image_burst_fits_reviewed_request_budget() {
     // A tiny URL still reserves the conversion scratch space before the first I/O.
     // Poll all requests on the same runtime thread so they overlap at admission.
     let budget = Budget::new(16384 << 20);
-    let jobs = (0..32).map(|_| async {
+    let jobs = (0..40).map(|_| async {
         let mut body = payload(Api::Chat, Some(&format!("https://{HOST}/png")), false);
         body["model"] = json!(MODEL);
         let mut req = budget.reservation();

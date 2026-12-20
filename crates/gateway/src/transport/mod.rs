@@ -1221,6 +1221,9 @@ async fn process_inner(
     if !body.is_object() {
         return Err(ApiError::invalid("", "Request body must be an object."));
     }
+    // Validation or media admission can finish the request before a wire body exists.
+    // Retain the client flag on those paths. Successful preparation still pins the wire mode.
+    obs.stream = body["stream"] == true;
     let client_fields = errors::ClientFields::capture(&body);
     if let Some(canary) = canary {
         canary.check(&mut body, &parts.uri)?;

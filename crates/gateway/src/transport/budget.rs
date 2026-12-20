@@ -13,7 +13,12 @@ pub struct Budget {
     limit: usize,
     used: AtomicUsize,
     waiters: tokio::sync::Semaphore,
+    image_waiters: tokio::sync::Semaphore,
     freed: tokio::sync::Notify,
+}
+enum Admission {
+    Upload,
+    RemoteImage,
 }
 pub struct Reservation {
     budget: Arc<Budget>,
@@ -34,6 +39,7 @@ impl Budget {
             limit,
             used: AtomicUsize::new(0),
             waiters: tokio::sync::Semaphore::new(64),
+            image_waiters: tokio::sync::Semaphore::new(16),
             freed: tokio::sync::Notify::new(),
         })
     }
@@ -75,11 +81,26 @@ impl Reservation {
 
     // One wait budget per upload, not per chunk. Never wait while holding a CPU slot.
     pub async fn resize_wait(&mut self, size: usize) -> Result<(), ApiError> {
+        self.resize_bounded(size, Admission::Upload).await
+    }
+
+    // Called once, before the first download or worker permit. Keep image waiters
+    // separate so a burst cannot consume all of the upload admission slots.
+    pub(crate) async fn grow_remote_image(&mut self, extra: usize) -> Result<(), ApiError> {
+        let size = self.size.checked_add(extra).ok_or_else(overloaded)?;
+        self.resize_bounded(size, Admission::RemoteImage).await
+    }
+
+    async fn resize_bounded(&mut self, size: usize, kind: Admission) -> Result<(), ApiError> {
         let Err(error) = self.resize(size) else { return Ok(()); };
         let budget = self.budget.clone();
-        let left = std::time::Duration::from_millis(250).saturating_sub(self.waited);
+        let (limit, waiters) = match kind {
+            Admission::Upload => (std::time::Duration::from_millis(250), &budget.waiters),
+            Admission::RemoteImage => (std::time::Duration::from_secs(1), &budget.image_waiters),
+        };
+        let left = limit.saturating_sub(self.waited);
         if size > budget.limit || left.is_zero() { return Err(error); }
-        let _permit = budget.waiters.try_acquire().map_err(|_| overloaded())?;
+        let _permit = waiters.try_acquire().map_err(|_| overloaded())?;
         let start = tokio::time::Instant::now();
         loop {
             let signal = budget.freed.notified();
@@ -184,6 +205,38 @@ mod tests {
         r.unwrap();
         assert_eq!(b.used(), 50);
         assert_eq!(b.reservation().resize_wait(100).await.unwrap_err().status, 503);
+        drop(next);
+        assert_eq!(b.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn remote_image_wait_is_bounded_and_cancellation_releases_permits() {
+        let b = Budget::new(100);
+        let mut held = b.reservation();
+        held.resize(90).unwrap();
+        let mut next = b.reservation();
+        next.resize(10).unwrap();
+        let mut waiting = Box::pin(next.grow_remote_image(10));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        assert_eq!(b.image_waiters.available_permits(), 15);
+        assert_eq!(b.waiters.available_permits(), 64);
+        drop(waiting);
+        assert_eq!(b.image_waiters.available_permits(), 16);
+        assert_eq!(b.used(), 100);
+        let all = b.image_waiters.try_acquire_many(16).unwrap();
+        assert_eq!(next.grow_remote_image(1).await.unwrap_err().status, 503);
+        drop(all);
+        // Time spent waiting during upload counts against the same deadline.
+        next.waited = std::time::Duration::from_millis(980);
+        let err = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            next.grow_remote_image(10),
+        ).await.unwrap().unwrap_err();
+        assert_eq!((err.status, err.code.as_str()), (503, "gateway_capacity_exceeded"));
+        assert_eq!(b.image_waiters.available_permits(), 16);
+        drop(held);
+        next.grow_remote_image(90).await.unwrap();
+        assert_eq!(b.used(), 100);
         drop(next);
         assert_eq!(b.used(), 0);
     }

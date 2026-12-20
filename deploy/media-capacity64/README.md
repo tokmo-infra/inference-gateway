@@ -67,3 +67,16 @@ both hosts along with the cgroup limits, then check the per-model
 `gateway_capacity_exceeded` count, pending ledger writes, cgroup memory
 events and real remote image responses. The Worker decode pool, per-image
 limits, URL policy and streaming budget are independent of this setting.
+
+For a single DeepSeek HTTPS image under the unified media limits, a failed
+scratch reservation can now wait briefly before any network or Worker I/O.
+The gateway allows up to 16 such waiters per request pool, with a one-second
+wait budget including time already spent on upload admission. No request is
+replayed. Requests too large for the pool fail immediately. Sustained pressure,
+a full wait queue or a timeout still produces `gateway_capacity_exceeded`.
+The separate upload queue retains its existing limit. Multi-image requests,
+video, inline images and other model families retain their existing behavior.
+
+When a parsed request fails in preparation, the usage ledger records its
+boolean `stream` field even when the HTTP error itself is an ordinary JSON
+response. A failure before parsing the body cannot establish the client flag.

@@ -1224,7 +1224,12 @@ impl Adapter {
             // Unified requests charge actual retained results, not 600 worst-case
             // buffers. Scratch still covers the active codec result and encoding.
             if limits.is_some() { outputs = 0; }
-            reservation.grow(outputs.checked_add(scratch).ok_or_else(overloaded)?)?;
+            let charge = outputs.checked_add(scratch).ok_or_else(overloaded)?;
+            if deepseek && limits.is_some() && has_remote && !remote_video && candidates.len() == 1 {
+                reservation.grow_remote_image(charge).await?;
+            } else {
+                reservation.grow(charge)?;
+            }
             Some(Arc::new(reservation.split_off(scratch)))
         } else {
             None

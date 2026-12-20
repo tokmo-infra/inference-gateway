@@ -277,6 +277,9 @@ fn error_response(
     let status = StatusCode::from_u16(error.status).unwrap_or(StatusCode::BAD_GATEWAY);
     let messages = matches!(api, Api::Messages | Api::CountTokens);
     let mut envelope = error.envelope(messages);
+    if api == Api::Messages && matches!(error.status, 400 | 422) {
+        envelope["error"]["request_id"] = json!(id);
+    }
     if messages && status == StatusCode::BAD_REQUEST && error.param.is_some() {
         envelope["error"]["param"] = json!(error.param);
     }
@@ -1958,14 +1961,21 @@ async fn process_inner(
         .await?;
         let raw = Bytes::from(raw);
         obs.diagnostic.upstream_body(&raw, api);
-        let error = errors::from_http_with_fields(status.as_u16(), &raw, api, clipped, &client_fields).error;
+        let mut error = errors::from_http_with_fields(status.as_u16(), &raw, api, clipped, &client_fields).error;
+        // Keep the official 422 parameter-error status on the Flash Messages binding.
+        if status == 422 && error.status == 400 && api == Api::Messages
+            && model == "deepseek-v4.1-flash-1214"
+            && backends::prepare::ds41_dynamo_options(&model, binding)
+        {
+            error.status = 422;
+        }
         obs.error_code = Some(error.code.clone());
         if let Some((_, record)) = &mut obs.failure {
             record.stage("upstream_http");
             record.error(&error);
             record.upstream_body(&raw, clipped);
         }
-        if status == 400 || status == 422 && error.status == 400 {
+        if status == 400 || status == 422 && matches!(error.status, 400 | 422) {
             let messages = matches!(api, Api::Messages | Api::CountTokens);
             let mut envelope = error.envelope(messages);
             if messages {
@@ -1983,7 +1993,7 @@ async fn process_inner(
             output
                 .headers_mut()
                 .insert("x-tokmo-request-id", header(&obs.id));
-            if messages && error.status == 400 {
+            if messages && matches!(error.status, 400 | 422) {
                 output
                     .headers_mut()
                     .insert("x-tokmo-error-code", header(&error.code));

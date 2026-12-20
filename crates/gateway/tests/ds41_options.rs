@@ -79,42 +79,7 @@ async fn deployed_binding_handles_chat_options_and_rejects_templates_before_hist
     config["backend_bindings"][LATEST] = config["backend_bindings"][MODEL].clone();
     config["backend_bindings"][LATEST]["namespace"] = json!("ds41-1214-test");
     config["backend_bindings"][LATEST]["version"] = json!("20261214-t01");
-    let rules: Rules = serde_json::from_value(config).unwrap();
-    rules.validate().unwrap();
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap();
-    let (url, shim_task) = serve(transport::router(Arc::new(App {
-        moonshot_messages_path: false,
-        reasoning_keys: None,
-        prompt_edge_identity: None,
-        tls_callers: None,
-        ledger: None,
-        node: "test".into(),
-        callers: None,
-        failure_log: None,
-        failure_log_unavailable: false,
-        legacy_cache: None,
-        rules: arc_swap::ArcSwap::from_pointee(rules),
-        selected_origin_check: None,
-        client: client.clone(),
-        media: media::Adapter::new(false, false, "", false).unwrap(),
-        history: None,
-        history_models: Default::default(),
-        tenant: "test".into(),
-        key: vec![7; 32],
-        body_budget: Budget::new(1 << 20),
-        stream_budget: Budget::new(1 << 20),
-        inflight: Inflight::new(4),
-        cpu: Arc::new(Semaphore::new(2)),
-        metrics: Default::default(),
-        workers: 2,
-        rules_path: Default::default(),
-        bandwidth: None,
-    })))
-    .await;
+    let (client, url, shim_task) = start_test_shim(config).await;
 
     for stream in [false, true] {
         let mut body = json!({"model": "deepseek-v4.1-flash", "stream": stream,
@@ -730,6 +695,130 @@ async fn encrypted_reasoning_round_trips_without_storing_the_turn() {
         "store"
     );
     assert!(upstream.try_recv().is_err());
+    shim_task.abort();
+    origin_task.abort();
+}
+
+async fn start_test_shim(config: Value) -> (reqwest::Client, String, JoinHandle<()>) {
+    let rules: Rules = serde_json::from_value(config).unwrap();
+    rules.validate().unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let (url, shim_task) = serve(transport::router(Arc::new(App {
+        moonshot_messages_path: false,
+        reasoning_keys: None,
+        prompt_edge_identity: None,
+        tls_callers: None,
+        ledger: None,
+        node: "test".into(),
+        callers: None,
+        failure_log: None,
+        failure_log_unavailable: false,
+        legacy_cache: None,
+        rules: arc_swap::ArcSwap::from_pointee(rules),
+        selected_origin_check: None,
+        client: client.clone(),
+        media: media::Adapter::new(false, false, "", false).unwrap(),
+        history: None,
+        history_models: Default::default(),
+        tenant: "test".into(),
+        key: vec![7; 32],
+        body_budget: Budget::new(1 << 20),
+        stream_budget: Budget::new(1 << 20),
+        inflight: Inflight::new(4),
+        cpu: Arc::new(Semaphore::new(2)),
+        metrics: Default::default(),
+        workers: 2,
+        rules_path: Default::default(),
+        bandwidth: None,
+    })))
+    .await;
+
+    (client, url, shim_task)
+}
+
+#[tokio::test]
+async fn flash_messages_keeps_public_reasons_for_http_and_streaming_clients() {
+    use axum::http::StatusCode;
+    const LATEST: &str = "deepseek-v4.1-flash-1214";
+    const REASON: &str = "messages[1].content[0].thinking: expected a string";
+    const SERDE: &str = "Failed to deserialize the JSON body into the target type: data did not match any variant of untagged enum AnthropicMessageContent at line 1 column 141838";
+    let (sent, mut upstream) = mpsc::unbounded_channel();
+    let (origin_url, origin_task) = serve(Router::new().route("/v1/messages",
+        post(move |Json(body):Json<Value>| async move {
+            sent.send(body.clone()).unwrap();
+            let err = |m:&str| json!({"type":"error","error":{"type":"invalid_request_error","message":m, "details":"private-origin"}});
+            match body["max_tokens"].as_u64().unwrap() {
+                11 => (StatusCode::BAD_REQUEST, Json(err(SERDE))).into_response(),
+                12 => (StatusCode::UNPROCESSABLE_ENTITY, Json(err(REASON))).into_response(),
+                13 => (StatusCode::BAD_REQUEST, Json(err("messages: expected a string input_value=private-origin"))).into_response(),
+                _ => ([(header::CONTENT_TYPE, "text/event-stream")],
+                    format!("event: error\ndata: {}\n\n",err(REASON))).into_response(),
+            }
+        })
+    )).await;
+    let config = json!({"model_routes":{LATEST:origin_url}, "backend_bindings":{LATEST:{
+        "target":"dynamo-contract","profile":"performance-default-v1","version":"20261214-t01",
+        "namespace":"ds41-1214-test","endpoints":["messages"],"measured_usage":true,
+        "deepseek_stateless_compat":true
+    }}});
+    let (client, url, shim_task) = start_test_shim(config).await;
+    let request = |max, stream, signature: Value| {
+        client.post(format!("{url}/v1/messages"))
+        .json(&json!({"model":LATEST,"max_tokens":max,"stream":stream,"messages":[
+            {"role":"user","content":"q"},
+            {"role":"assistant","content":[{"type":"thinking","thinking":"x","signature":signature}]},
+            {"role":"user","content":"next"}
+        ]}))
+    };
+    for stream in [true, false] {
+        let local = request(11, stream, json!(5)).send().await.unwrap();
+        assert_eq!(local.status(), 400);
+        let id = local.headers()["x-request-id"].to_str().unwrap().to_owned();
+        let e: Value = local.json().await.unwrap();
+        assert_eq!(e["error"]["request_id"], id);
+        assert_eq!(e["error"]["param"], "messages[1].content[0].signature");
+        assert!(
+            e["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("signature")
+        );
+        assert!(upstream.try_recv().is_err());
+        for (max, status) in [(11, 400), (12, 422), (13, 400)] {
+            let response = request(max, stream, Value::Null).send().await.unwrap();
+            assert_eq!(response.status(), status);
+            let id = response.headers()["x-request-id"]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let e: Value = response.json().await.unwrap();
+            assert_eq!(
+                upstream.try_recv().unwrap()["messages"][1]["content"][0]["signature"],
+                ""
+            );
+            assert_eq!(e["error"]["request_id"], id);
+            assert_eq!(e["error"]["type"], "invalid_request_error");
+            assert!(!e.to_string().contains("private-origin"));
+            if max == 11 {
+                assert_eq!(e["error"]["message"], SERDE);
+            }
+            if max == 12 {
+                assert_eq!(e["error"]["message"], REASON);
+            }
+        }
+    }
+    let response = request(14, true, json!("opaque")).send().await.unwrap();
+    let stream = response.text().await.unwrap();
+    assert_eq!(
+        upstream.try_recv().unwrap()["messages"][1]["content"][0]["signature"],
+        "opaque"
+    );
+    assert!(stream.contains(REASON), "{stream}");
+    assert!(!stream.contains("private-origin"));
     shim_task.abort();
     origin_task.abort();
 }

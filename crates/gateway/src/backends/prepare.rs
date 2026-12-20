@@ -19,6 +19,48 @@ pub(crate) fn ds41_dynamo_options(model: &str, binding: &Binding) -> bool {
         )
 }
 
+// DeepSeek's Messages input schema permits an absent/null signature. Dynamo
+// requires a string but only consumes the thinking text. Keep opaque strings intact.
+fn normalize_1214_thinking(body: &mut Value) -> Result<bool> {
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return Ok(false);
+    };
+    let mut changed = false;
+    for (i, message) in messages.iter_mut().enumerate() {
+        if message["role"] != "assistant" {
+            continue;
+        }
+        let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for (j, block) in blocks.iter_mut().enumerate() {
+            if block["type"] != "thinking" {
+                continue;
+            }
+            let invalid = |field: &str, reason: &str| {
+                let path = format!("messages[{i}].content[{j}].{field}");
+                ApiError::bad_request(
+                    "invalid_request_schema",
+                    Some(path.clone()),
+                    format!("{path}: {reason}"),
+                )
+            };
+            if !block["thinking"].is_string() {
+                return Err(invalid("thinking", "a thinking block requires a string here"));
+            }
+            match &block["signature"] {
+                Value::String(_) => (),
+                Value::Null => {
+                    block["signature"] = json!("");
+                    changed = true;
+                }
+                _ => return Err(invalid("signature", "expected a string or null")),
+            }
+        }
+    }
+    Ok(changed)
+}
+
 fn chat_compat_options(body: &mut Value, reviewed: bool, labels: &mut Vec<String>) -> Result<()> {
     let obj = body.as_object_mut().expect("validated request object");
     // The V4.1 renderer embeds any response_format as a mandatory schema.
@@ -166,6 +208,14 @@ pub async fn request_scoped(
             models::deepseek_stateless::messages(body)?;
         }
         super::protocol_options::normalize(body, api, binding.deepseek_stateless_compat)?;
+        if api == Api::Messages
+            && model == "deepseek-v4.1-flash-1214"
+            && binding.deepseek_stateless_compat
+            && ds41_dynamo_options(model, binding)
+            && normalize_1214_thinking(body)?
+        {
+            labels.push("thinking:empty-signature".into());
+        }
     }
     if api == Api::Chat && dynamo && binding.protocol_compat() {
         chat_compat_options(body, ds41_dynamo_options(model, binding), &mut labels)?;
@@ -368,4 +418,39 @@ pub async fn request_scoped(
         body["cache_salt"] = json!(opaque_id(key, "cache-namespace", &parts));
     }
     Ok(labels)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_thinking_reports_the_original_position_without_request_values() {
+        for (block, field) in [
+            (json!({"type":"thinking","thinking":"private","signature":42}), "signature"),
+            (json!({"type":"thinking","thinking":null}), "thinking"),
+            (json!({"type":"thinking"}), "thinking"),
+        ] {
+            let mut body = json!({"messages":[
+                {"role":"user","content":"private"},
+                {"role":"assistant","content":[{"type":"text","text":"private"},block]}
+            ]});
+            let error = normalize_1214_thinking(&mut body).unwrap_err();
+            let expected = format!("messages[1].content[1].{field}");
+            assert_eq!(error.param.as_ref(), Some(&expected));
+            assert!(error.message.starts_with(&expected));
+            assert!(!error.message.contains("private"));
+        }
+    }
+
+    #[test]
+    fn unrelated_content_is_unchanged() {
+        let mut body = json!({"messages":[
+            {"role":"user","content":[{"type":"thinking","thinking":"x"}]},
+            {"role":"assistant","content":[{"type":"redacted_thinking","data":"x"},42,null]}
+        ]});
+        let original = body.clone();
+        assert!(!normalize_1214_thinking(&mut body).unwrap());
+        assert_eq!(body, original);
+    }
 }

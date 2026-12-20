@@ -139,7 +139,57 @@ fn chat_error(text: &str) -> Option<Classified> {
     Some(at("max_tokens_out_of_range", field, message))
 }
 
+// The same public rejection may arrive before headers or inside an SSE
+// error event. Forward the original reason verbatim only for closed forms:
+// engine diagnostics can otherwise include prompts, credentials or hostnames.
+fn messages_reason(body: Option<&Value>, text: &str) -> Option<Classified> {
+    static ISSUE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^(?:at least one message is required|",
+            r"(?:field )?(?:is required|required|must be (?:a |an )?(?:string(?: or null)?|object|array|integer|boolean)|cannot be empty)|",
+            r"(?:expected|Expected) (?:a |an )?(?:string(?: or null)?|object|array|integer|boolean)|",
+            r"(?:missing|required) field \x60[a-z_]{1,40}\x60|",
+            r"(?:must be|should be) (?:greater than|less than|at least|at most) [0-9]{1,10})[.]?$"
+        )).unwrap()
+    });
+    static CONTENT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^Failed to deserialize the JSON body into the target type: ",
+            r"data did not match any variant of untagged enum AnthropicMessageContent",
+            r"(?: at line [0-9]{1,10} column [0-9]{1,12})?$"
+        )).unwrap()
+    });
+    if CONTENT.is_match(text) {
+        return Some(at("invalid_request_schema", "messages", text));
+    }
+    let source = body?;
+    let error = source.get("error").unwrap_or(source);
+    if error["type"] != "invalid_request_error" {
+        return None;
+    }
+    let param = error.get("param").filter(|p| !p.is_null());
+    let (name, reason) = match text.split_once(": ") {
+        Some((name, reason)) if param.is_none_or(|p| p == name) => (name, reason),
+        None => (param?.as_str()?, text),
+        _ => return None,
+    };
+    let path = diagnostics::public_path(name, Api::Messages)?;
+    if !ISSUE.is_match(reason) {
+        return None;
+    }
+    if let Some((_, tail)) = reason.split_once('\x60') {
+        let field = tail.split_once('\x60')?.0;
+        diagnostics::public_path(&format!("{path}.{field}"), Api::Messages)?;
+    }
+    Some(at("invalid_request_schema", &path, text))
+}
+
 pub(super) fn classify(api: Api, body: Option<&Value>, text: &str, fields: &ClientFields) -> Option<Classified> {
+    if api == Api::Messages && text.len() <= 1024
+        && let Some(reason) = messages_reason(body, text)
+    {
+        return Some(reason);
+    }
     if let Some(error) = body.and_then(|b| structured_error(api, b, fields)) {
         return Some(error);
     }
@@ -161,7 +211,14 @@ pub(super) fn classify(api: Api, body: Option<&Value>, text: &str, fields: &Clie
     }
     if body.is_some_and(|b| b["error"]["code"] == "context_length_exceeded" || b["code"] == "context_length_exceeded") {
         let field = if api == Api::Responses { "input" } else { "messages" };
-        return Some(at("context_length_exceeded", field, "The request exceeds the model's context limit. Shorten the input or reduce the requested output length."));
+        // Match the original fallback for an unqualified Chat error event.
+        // Richer token counts (above) and other protocols keep their own text.
+        let message = if api == Api::Chat {
+            super::errors::CONTEXT
+        } else {
+            "The request exceeds the model's context limit. Shorten the input or reduce the requested output length."
+        };
+        return Some(at("context_length_exceeded", field, message));
     }
     if matches!(api, Api::Messages | Api::CountTokens) {
         if let Some(c) = SERVER_TOOL.captures(text) {

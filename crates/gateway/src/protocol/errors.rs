@@ -5,7 +5,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 use std::sync::LazyLock;
 
-const CONTEXT: &str = "prompt is too long: the input plus max_tokens exceeds this model's maximum context length. Shorten the input or lower max_tokens.";
+pub(super) const CONTEXT: &str = "prompt is too long: the input plus max_tokens exceeds this model's maximum context length. Shorten the input or lower max_tokens.";
 const GENERIC: &str = "The upstream service returned an error. Please retry.";
 static CTX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)context length|context window|maximum context|too many tokens|prompt is too long|input is too long|maximum allowed length").unwrap()

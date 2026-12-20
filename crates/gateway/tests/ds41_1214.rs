@@ -54,3 +54,64 @@ fn isolate_ds41_deployments_without_changing_defaults() {
     rules.backend_bindings.get_mut(NEW).unwrap().version = "20261205-t01".into();
     assert!(rules.validate().is_err());
 }
+
+#[tokio::test]
+async fn only_1214_messages_normalizes_nullable_assistant_thinking_signatures() {
+    use tokmo_gateway::{
+        backends::prepare, config::Binding, media::Adapter, protocol::Api,
+        transport::budget::Budget,
+    };
+    let media = Adapter::new(false, false, "", false).unwrap();
+    for (model, version, api, changed) in [
+        (NEW, "20261214-t01", Api::Messages, true),
+        (OLD, "20261205-t01", Api::Messages, false),
+        (NEW, "20261214-t01", Api::Chat, false),
+    ] {
+        let binding: Binding = serde_json::from_value(json!({
+            "target":"dynamo-contract", "profile":"performance-default-v1", "version":version,
+            "namespace":"test", "endpoints":["messages","chat/completions"],
+            "deepseek_stateless_compat":true, "measured_usage":true
+        }))
+        .unwrap();
+        let messages = json!([
+            {"role":"user","content":"question"},
+            {"role":"assistant","content":[
+                {"type":"thinking","thinking":"one"},
+                {"type":"thinking","thinking":"two","signature":"existing"},
+                {"type":"thinking","thinking":"three","signature":""},
+                {"type":"tool_use","name":"f","id":"t","input":{"type":"thinking","thinking":"nested"}}
+            ]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"ok"}]},
+            {"role":"assistant","content":[{"type":"thinking","thinking":"four","signature":null}]},
+            {"role":"user","content":"continue"}
+        ]);
+        let mut body =
+            json!({"model":model, "messages":messages, "max_tokens":262144, "stream":true});
+        let mut expected = messages;
+        if changed {
+            for index in [1, 3] {
+                expected[index]["content"][0]["signature"] = json!("");
+            }
+        }
+        for run in 0..2 {
+            let labels = prepare::request(
+                &mut body,
+                model,
+                api,
+                &binding,
+                "test",
+                &[7; 32],
+                &media,
+                false,
+                &mut Budget::new(1 << 20).reservation(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(body["messages"], expected);
+            assert_eq!(
+                labels.iter().any(|s| s == "thinking:empty-signature"),
+                changed && run == 0
+            );
+        }
+    }
+}

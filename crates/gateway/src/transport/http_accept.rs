@@ -199,6 +199,10 @@ async fn accept_loop(
 // Linux can surface pending network errors from accept(2); retry them without
 // the resource-exhaustion backoff. Invalid listening FDs fail the listener closed.
 fn error_class(error: &io::Error) -> usize {
+    #[cfg(target_os = "linux")]
+    if error.raw_os_error() == Some(libc::ENONET) {
+        return 0;
+    }
     if matches!(
         error.kind(),
         io::ErrorKind::Interrupted
@@ -212,7 +216,6 @@ fn error_class(error: &io::Error) -> usize {
                 | libc::ENETDOWN
                 | libc::ENOPROTOOPT
                 | libc::EHOSTDOWN
-                | libc::ENONET
                 | libc::EHOSTUNREACH
                 | libc::EOPNOTSUPP
                 | libc::ENETUNREACH

@@ -1,0 +1,8 @@
+# Reviewed profile for a 64-slot image Worker on a high-memory host.
+# Install only on the new gateway generation. EnvironmentFile or an explicit
+# /usr/bin/env assignment in ExecStart may override Environment. In that case
+# update the launch environment instead and verify the running process.
+[Service]
+Environment=SHIM_REQUEST_MEMORY_MIB=16384
+MemoryHigh=28G
+MemoryMax=32G

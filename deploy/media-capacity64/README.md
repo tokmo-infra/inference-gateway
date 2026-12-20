@@ -47,3 +47,23 @@ Totals for 64: 1,003/1,004 images and 65/65 videos; all matched the expected ima
 For gateway builds with the ordered scheduler, SHIM_MEDIA_IMAGE_WINDOW (default 8 on 64 slots, 4 on 16 slots) caps a single request. SHIM_MEDIA_SHARED_IMAGE_WINDOW (default 4) bounds the first fill and further fills with competing multi-image requests. Both accept 1 through 16. The smaller cap applies during contention. A window of 1 disables speculation including URL lookahead. Without unified media limits inline work stays capped at two. The 64-slot scheduler allows at most 48 extra in-flight conversions per process, excludes queued capacity from free slots, and retains request-memory headroom. A rejected speculative queue submission may be retried once at its ordinary position. URLs remain one download per request and may overlap conversion of the preceding URL.
 
 For an isolated 64-slot image Worker, SHIM_MEDIA_IMAGE_DECODE_GIB may be 16 (default), 32, or 64. The image reservation pool is independent of cgroup limits. Before raising it, provision matching memory headroom for codec overhead, cache and video and validate on a separate socket, spool and cache. The variable does not raise individual input limits, queue limits, video budgets or image slot counts. Verify decode_budget_bytes on the selected Worker and preserve the prior Worker for rollback. These options supersede the fixed pairing and aggregate decode values above only for the updated binaries.
+
+### Gateway request memory for concurrent remote images
+
+The [high-memory gateway example](gateway.request-memory.conf.example) pairs a
+16 GiB request reservation pool with a 28 GiB cgroup high watermark and a
+32 GiB hard limit. It assumes a separate 4 GiB stream budget. Allow room for
+both gateway generations during rollout, the media service, caches, logging
+and the rest of the host. Keep the original unit available for rollback.
+
+For a Flash 1017 HTTPS image under the unified 128 MiB image policy, scratch
+and result space can cost about 440 MiB per in-flight conversion, even for a
+short URL. In the isolated fixture 8 GiB admitted 18 out of 32 concurrent
+requests. 16 GiB admitted all 32. Concurrent uploads and other models also
+use the pool. Admission remains bounded and can still return 503 at saturation.
+
+Apply the budget in the effective gateway launch environment. Verify it on
+both hosts along with the cgroup limits, then check the per-model
+`gateway_capacity_exceeded` count, pending ledger writes, cgroup memory
+events and real remote image responses. The Worker decode pool, per-image
+limits, URL policy and streaming budget are independent of this setting.

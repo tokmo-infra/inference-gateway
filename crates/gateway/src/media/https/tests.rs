@@ -1480,3 +1480,72 @@ async fn unified_policy_validates_counts_and_raw_bytes_before_io() {
     rules.media_limits.as_mut().unwrap().max_images = 601;
     assert!(rules.install_media_limits().is_err());
 }
+
+#[tokio::test]
+async fn flash_1017_remote_image_burst_fits_reviewed_request_budget() {
+    use crate::config::{MediaInputs, MediaLimits};
+    let (origin, _server) = fixture_origin(Duration::from_secs(5), MAX_BYTES).await;
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let path = temp.path().join("media.sock");
+    let worker = Router::new()
+        .route("/image/health", get(remote_worker_health))
+        .route("/image/v1/jobs", post(worker_submit))
+        .route(
+            "/image/v1/jobs/fixture",
+            get(|| async {
+                reply(
+                    200,
+                    &[("content-type", "image/png"), ("x-media-changed", "1")],
+                    Body::from(STANDARD.decode(PNG).unwrap()),
+                )
+            }),
+        );
+    let socket = UnixListener::bind(&path).unwrap();
+    let _worker = Task(tokio::spawn(async move {
+        axum::serve(socket, worker).await.unwrap()
+    }));
+    let mut adapter = Adapter::new(true, false, path.to_str().unwrap(), true).unwrap();
+    adapter.https.as_mut().unwrap().fixture = Some(origin);
+    let scope = "a".repeat(64);
+    let policy = Some(MediaInputs {
+        image_inline: true,
+        image_url: true,
+        limits: Some(MediaLimits {
+            max_images: 600,
+            max_videos: 1,
+            image_mib: 128,
+            video_mib: 150,
+            total_mib: 150,
+            body_mib: 256,
+        }),
+        ..Default::default()
+    });
+    // A tiny URL still reserves the conversion scratch space before the first I/O.
+    // Poll all requests on the same runtime thread so they overlap at admission.
+    let budget = Budget::new(16384 << 20);
+    let jobs = (0..32).map(|_| async {
+        let mut body = payload(Api::Chat, Some(&format!("https://{HOST}/png")), false);
+        body["model"] = json!(MODEL);
+        let mut req = budget.reservation();
+        req.resize(65536).unwrap();
+        adapter
+            .transform_with_policy(
+                &mut body,
+                Api::Chat,
+                "worker",
+                policy,
+                Some(&scope),
+                &mut req,
+            )
+            .await
+            .unwrap();
+        assert!(
+            body["messages"][0]["content"][0]["image_url"]["url"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/png;base64,")
+        );
+    });
+    futures_util::future::join_all(jobs).await;
+    assert_eq!(budget.used(), 0);
+}

@@ -116,7 +116,10 @@ class Service:
         scale = image_capacity // 16 if cfg.kind == 'image' else 1
         self.remote_animation = cfg.kind == 'video' and getattr(cfg, 'remote_images', False)
         self.remote_images = cfg.kind == 'image' and getattr(cfg, 'remote_images', False)
-        self.decode_budget = 16 * 1024 * MIB if scale == 4 else DEEPSEEK_DECODE_MEMORY
+        # Only the aggregate image pool may grow. Keep the per-image and
+        # video budgets independent from the number of admitted codecs.
+        self.decode_budget = (getattr(cfg, 'image_decode_gib', 16) * 1024 * MIB
+                              if scale == 4 else DEEPSEEK_DECODE_MEMORY)
         self.max_spool *= scale
         self.queue = deque()
         self.available = asyncio.Event()
@@ -955,6 +958,9 @@ def main():
     if capacity not in ('16', '64'):
         arg.error('SHIM_MEDIA_IMAGE_CAPACITY must be 16 or 64')
     capacity = int(capacity)
+    image_decode_gib = os.getenv('SHIM_MEDIA_IMAGE_DECODE_GIB', '16')
+    if image_decode_gib not in ('16', '32', '64') or (capacity != 64 and image_decode_gib != '16'):
+        arg.error('image decode pool must be 16, 32 or 64 GiB; expansion requires 64 image slots')
     multiplier = os.getenv('SHIM_MEDIA_QUEUE_MULTIPLIER', '1')
     if multiplier not in ('1', '3') or (multiplier == '3' and capacity != 64):
         arg.error('SHIM_MEDIA_QUEUE_MULTIPLIER=3 requires image capacity 64; otherwise use 1')
@@ -995,6 +1001,7 @@ def main():
                 if old.is_dir() and not old.is_symlink():shutil.rmtree(old)
             svc=Service(argparse.Namespace(kind=kind,workers=workers,queue=queue,
                                            reference_video=a.reference_video, image_capacity=capacity,
+                                           image_decode_gib=int(image_decode_gib),
                                            remote_images=a.allow_remote_images),spool)
             services.append(svc)
             app.on_startup.append(svc.start)

@@ -1,16 +1,19 @@
 """Synthetic still-image regressions; never use production photos in fixtures."""
-import asyncio
 from io import BytesIO
-from types import SimpleNamespace
-
+import base64
+import json, os, subprocess
+from pathlib import Path
 import pytest
-from aiohttp import web
-from aiohttp.test_utils import TestClient, TestServer
 from PIL import Image
 
-from shim_media.codec import MediaError, still
-from shim_media.media_service import Service
+class MediaError(ValueError): pass
 
+def still(mime, src, dst, profile):
+    codec = os.environ.get('SHIM_CODEC_BIN') or Path(os.environ.get('RUST_SHIM_BINARY') or 'target/debug/tokmo-gateway').with_name('shim-codec')
+    result = json.loads(subprocess.check_output([codec, 'image', mime, src, dst, str(dst)+'.tmp', '--profile', profile],timeout=65))
+    if 'error' in result:
+        raise MediaError(result['error'])
+    return result['mime'], result['changed']
 
 def mpo(gain_map):
     rgb = Image.new('RGB', (64, 48), 'red')
@@ -46,42 +49,20 @@ def test_gain_map_only_extracts_primary(tmp_path, profile):
 
 
 @pytest.mark.parametrize('fmt', ['PNG', 'WEBP', 'AVIF', 'GIF'])
-@pytest.mark.parametrize('profile', ['deepseek', 'remote-ds-v2'])
-def test_ds_animation_first_frame_only(tmp_path, fmt, profile):
+@pytest.mark.parametrize('n, expected', [(5, [0]), (6, [0, 1, 3, 4, 5]), (9, [0, 2, 4, 6, 8])])
+def test_animation_sample_positions(tmp_path, fmt, n, expected):
     src, dst = tmp_path/'src', tmp_path/'dst'
-    frames = [Image.new('RGB', (32, 24), c) for c in ('red', 'blue')]
-    frames[0].save(src, fmt, save_all=True, append_images=frames[1:], duration=100)
-    out = tmp_path/'first'
-    mime, changed = still('image/'+fmt.lower(), src, out, profile)
-    assert changed and mime in ('image/jpeg', 'image/png')
-    with Image.open(out) as result:
-        assert getattr(result, 'n_frames', 1) == 1
-        assert result.convert('RGB').getpixel((12, 12))[0] > 220
-    with pytest.raises(MediaError, match='media_is_animated|unsupported_animation'):
-        still('image/'+fmt.lower(), src, dst, 'remote-glm-v2')
-    assert not dst.exists()
-
-
-@pytest.mark.parametrize('kind,workers,queue', [('image',64,96), ('video',4,6)])
-def test_burst_boundary(tmp_path, kind, workers, queue):
-    async def run():
-        svc = Service(SimpleNamespace(kind=kind, workers=workers, queue=queue,
-                                     image_capacity=64), tmp_path)
-        app = web.Application()
-        app.add_routes([web.post('/jobs', svc.submit)])
-        headers = {'Content-Type': 'image/jpeg' if kind=='image' else 'video/mp4',
-                   'X-Media-Profile': 'deepseek' if kind=='image' else 'default',
-                   'X-Media-Scope': 'a'*64}
-        # Freeze dispatch so queue admission is deterministic without 64 decoders.
-        buf = BytesIO()
-        Image.new('RGB', (16,16)).save(buf, 'JPEG')
-        async with TestClient(TestServer(app)) as client:
-            for i in range(workers+queue+1):
-                async with client.post('/jobs', headers=headers, data=buf.getvalue()+bytes([i])) as r:
-                    if i < workers+queue:
-                        assert r.status == 202, (i, await r.text())
-                    else:
-                        assert (r.status, await r.json()) == (503, {'error':'media_queue_full'})
-        assert svc.max_queued == queue and svc.counters['busy_admission'] == 1
-        await svc.stop(None)
-    asyncio.run(run())
+    frames = [Image.new('RGB', (64, 64), (i * 27, 30, 110)) for i in range(n)]
+    frames[0].save(src, fmt, save_all=True, append_images=frames[1:], duration=100, lossless=True)
+    mime, changed = still('image/'+fmt.lower(), src, dst, 'remote-glm-v2')
+    assert changed
+    if n <= 5:
+        assert mime in ('image/jpeg', 'image/png')
+        images = [dst.read_bytes()]
+    else:
+        assert mime == 'application/vnd.shim.images+json'
+        images = [base64.b64decode(x.split(',', 1)[1]) for x in json.loads(dst.read_bytes())]
+    for data, index in zip(images, expected, strict=True):
+        with Image.open(BytesIO(data)) as im:
+            assert getattr(im, 'n_frames', 1) == 1
+            assert abs(im.convert('RGB').getpixel((32, 32))[0] - index * 27) < 12

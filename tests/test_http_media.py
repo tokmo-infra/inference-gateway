@@ -1,5 +1,6 @@
 """Media worker -> actual Shim/backend HTTP, with synthetic inference engines."""
 import asyncio
+import os
 import base64
 import copy
 import hashlib
@@ -10,14 +11,15 @@ import tempfile
 import subprocess
 
 import pytest
-from aiohttp.test_utils import TestClient, TestServer
+from aiohttp.test_utils import TestServer
+from aiohttp import web
 from PIL import Image
 from imageio_ffmpeg import get_ffmpeg_exe
 
-from shim import shim as server
-from test_backend_handoff import worker
 from test_dynamo_http import PATHS, configure as ds_configure, payload as ds_payload
 from test_router_http import configure as kimi_configure, payload as kimi_payload
+
+from gateway_testkit import RustClient, worker
 
 
 @pytest.mark.parametrize('fmt,mime', [('GIF', 'image/gif'), ('WEBP', 'image/webp')])
@@ -28,7 +30,11 @@ def test_kimi_animation_uses_bundled_ffmpeg(router_http, tmp_path, monkeypatch, 
     monkeypatch.setenv('SHIM_MEDIA_ENABLE_VIDEO', '1')
     monkeypatch.setenv('SHIM_MEDIA_SINGLE_TENANT', 'isolated-test-tenant')
     monkeypatch.setenv('SHIM_MEDIA_SCOPE_KEY_FILE', str(tmp_path / 'scope.key'))
-    monkeypatch.delenv('SHIM_MEDIA_FFMPEG', raising=False)
+    monkeypatch.setenv('SHIM_MEDIA_FFMPEG', get_ffmpeg_exe())
+    import shutil
+    for tool in ['identify', 'convert', 'ffprobe']:
+        key = 'SHIM_MEDIA_' + tool.upper()
+        monkeypatch.setenv(key, os.environ.get(key) or shutil.which(tool))
     empty_path = tmp_path / 'empty-path'
     empty_path.mkdir()
     monkeypatch.setenv('PATH', str(empty_path))
@@ -41,7 +47,7 @@ def test_kimi_animation_uses_bundled_ffmpeg(router_http, tmp_path, monkeypatch, 
         with tempfile.TemporaryDirectory(dir='/tmp') as temp:
             async with worker(Path(temp)) as sock:
                 monkeypatch.setenv('SHIM_MEDIA_SOCKET', sock)
-                async with TestClient(TestServer(server.create_app())) as client:
+                async with RustClient() as client:
                     body = kimi_payload('chat/completions')
                     body['messages'] = [{'role': 'user', 'content': [
                         {'type': 'image_url', 'image_url': url if shorthand else {'url': url}}]}]
@@ -61,40 +67,43 @@ def test_kimi_animation_uses_bundled_ffmpeg(router_http, tmp_path, monkeypatch, 
 
 
 @pytest.mark.parametrize('backend', ('dynamo', 'router'))
-@pytest.mark.parametrize('owner,status', ((None, 503), ('backend', 502)))
-def test_new_binding_cannot_bypass_shim_media_worker(request, tmp_path, monkeypatch, backend, owner, status):
+@pytest.mark.parametrize('owner', [None, 'backend'])
+def test_new_binding_cannot_bypass_shim_media_worker(tmp_path, monkeypatch, backend, owner):
+    from types import SimpleNamespace
     dynamo = backend == 'dynamo'
-    service = request.getfixturevalue('dynamo_http' if dynamo else 'router_http')
-    configure = ds_configure if dynamo else kimi_configure
-    configure(tmp_path, monkeypatch, service, **({} if owner is None else {'media_owner': owner}))
-    # No worker running: omission must select worker ownership, and an explicit
-    # backend owner must be rejected as a configuration error, never dispatched.
     monkeypatch.setenv('SHIM_MEDIA_ENABLE', '0')
-    if dynamo:
-        (service['root'] / 'case.json').write_text('{}')
-        captured = service['root'] / 'requests.jsonl'
-        before = captured.read_bytes() if captured.exists() else b''
-    else:
-        before = len(service.calls)
 
     async def run():
-        async with TestClient(TestServer(server.create_app())) as client:
-            body = (ds_payload if dynamo else kimi_payload)('chat/completions')
-            body['messages'] = [{'role': 'user', 'content': [
-                {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,eA=='}}]}]
-            reply = await client.post('/v1/chat/completions', json=body)
-            assert reply.status == status, await reply.text()
-            await reply.read()
-            if dynamo:
-                assert (captured.read_bytes() if captured.exists() else b'') == before
+        received = []
+        async def unexpected(request):
+            received.append(request.path)
+            return web.json_response({})
+        app = web.Application()
+        app.router.add_post('/v1/chat/completions', unexpected)
+        async with TestServer(app) as upstream:
+            url = str(upstream.make_url('/')).rstrip('/')
+            configure = ds_configure if dynamo else kimi_configure
+            service = {'url': url} if dynamo else SimpleNamespace(url=url)
+            configure(tmp_path, monkeypatch, service, **({} if owner is None else {'media_owner': owner}))
+            if owner == 'backend':
+                with pytest.raises(AssertionError, match='contract bindings require Shim-owned media'):
+                    async with RustClient():
+                        pytest.fail('invalid media ownership reached readiness')
             else:
-                assert len(service.calls) == before
+                async with RustClient() as client:
+                    body = (ds_payload if dynamo else kimi_payload)('chat/completions')
+                    body['messages'] = [{'role': 'user', 'content': [
+                        {'type': 'image_url', 'image_url': {'url': 'data:image/bmp;base64,eA=='}}]}]
+                    reply = await client.post('/v1/chat/completions', json=body)
+                    assert reply.status == 503, await reply.text()
+                    await reply.read()
+            assert not received
     asyncio.run(run())
 
 
 @pytest.mark.parametrize("backend", ("dynamo", "router"))
 @pytest.mark.parametrize("path,url_shape", [(p, "native") for p in PATHS] + [("responses", "object")])
-@pytest.mark.parametrize("fmt", ("PNG", "BMP"))
+@pytest.mark.parametrize("fmt", ("PNG", "BMP", "opaque-png"))
 def test_inline_images_worker_and_native_wire(request, tmp_path, monkeypatch, backend, path, fmt, url_shape):
     dynamo = backend == "dynamo"
     service = request.getfixturevalue("dynamo_http" if dynamo else "router_http")
@@ -106,8 +115,8 @@ def test_inline_images_worker_and_native_wire(request, tmp_path, monkeypatch, ba
     monkeypatch.setenv("SHIM_MEDIA_SINGLE_TENANT", "isolated-test-tenant")
     monkeypatch.setenv("SHIM_MEDIA_SCOPE_KEY_FILE", str(tmp_path / "scope.key"))
     image = io.BytesIO()
-    Image.new("RGB", (4000, 3001) if not dynamo and fmt == 'PNG' else (32, 32), "blue").save(image, fmt)
-    mime = "image/" + fmt.lower()
+    Image.new("RGB", (4000, 3001) if not dynamo and fmt == 'PNG' else (32, 32), "blue").save(image, "PNG" if fmt == "opaque-png" else fmt)
+    mime = "application/octet-stream" if fmt == "opaque-png" else "image/" + fmt.lower()
     encoded = base64.b64encode(image.getvalue()).decode()
     url = f"data:{mime};base64,{encoded}"
 
@@ -115,7 +124,7 @@ def test_inline_images_worker_and_native_wire(request, tmp_path, monkeypatch, ba
         with tempfile.TemporaryDirectory(dir="/tmp") as temp:
             async with worker(Path(temp)) as sock:
                 monkeypatch.setenv("SHIM_MEDIA_SOCKET", sock)
-                async with TestClient(TestServer(server.create_app())) as client:
+                async with RustClient() as client:
                     body = (ds_payload if dynamo else kimi_payload)(path)
                     if path == "messages":
                         part = {"type": "image", "source": {"type": "base64", "media_type": mime, "data": encoded}}
@@ -137,7 +146,7 @@ def test_inline_images_worker_and_native_wire(request, tmp_path, monkeypatch, ba
                         part = wire['input'][0]['content'][0]
                         assert isinstance(part['image_url'], str)
                         assert part['detail'] == 'auto'
-                    assert "image/bmp" not in text
+                    assert "image/bmp" not in text and "application/octet-stream" not in text
                     if fmt == "BMP":
                         assert encoded not in text
                     elif not dynamo:
@@ -166,7 +175,7 @@ def test_kimi_video_worker_http_and_native_bytes(router_http, tmp_path, monkeypa
         with tempfile.TemporaryDirectory(dir='/tmp') as temp:
             async with worker(Path(temp)) as sock:
                 monkeypatch.setenv('SHIM_MEDIA_SOCKET', sock)
-                async with TestClient(TestServer(server.create_app())) as client:
+                async with RustClient() as client:
                     body = kimi_payload('chat/completions')
                     body['messages'] = [{'role': 'user', 'content': [
                         {'type': 'text', 'text': 'What color?'},
@@ -222,7 +231,7 @@ def test_append_screenshots_keeps_history_identical_after_worker_restart(router_
             with tempfile.TemporaryDirectory(dir='/tmp') as temp:
                 async with worker(Path(temp)) as sock:
                     monkeypatch.setenv('SHIM_MEDIA_SOCKET', sock)
-                    async with TestClient(TestServer(server.create_app())) as client:
+                    async with RustClient() as client:
                         for count in (6, 7, 8):
                             body = kimi_payload(path)
                             key = 'input' if path == 'responses' else 'messages'
@@ -268,7 +277,6 @@ def test_append_screenshots_keeps_history_identical_after_worker_restart(router_
 
 
 def test_kimi_animation_over_96_input_frames_keeps_complete_timeline(router_http, tmp_path, monkeypatch):
-    from shim_media.codec import probe
     kimi_configure(tmp_path, monkeypatch, router_http, media_owner='worker')
     monkeypatch.setenv('SHIM_MEDIA_ENABLE', '1')
     monkeypatch.setenv('SHIM_MEDIA_ENABLE_VIDEO', '1')
@@ -286,7 +294,7 @@ def test_kimi_animation_over_96_input_frames_keeps_complete_timeline(router_http
         with tempfile.TemporaryDirectory(dir='/tmp') as temp:
             async with worker(Path(temp)) as sock:
                 monkeypatch.setenv('SHIM_MEDIA_SOCKET', sock)
-                async with TestClient(TestServer(server.create_app())) as client:
+                async with RustClient() as client:
                     body = kimi_payload('chat/completions')
                     body['messages'] = [{'role': 'user', 'content': [
                         {'type': 'image_url', 'image_url': {'url': url}}]}]
@@ -298,6 +306,33 @@ def test_kimi_animation_over_96_input_frames_keeps_complete_timeline(router_http
                     raw = base64.b64decode(part['video_url']['url'].split(',', 1)[1])
                     normalized = tmp_path / 'animation.mp4'
                     normalized.write_bytes(raw)
-                    metadata = probe(get_ffmpeg_exe(), ['-f', 'mov', '-i', str(normalized)])
-                    assert metadata is not None and abs(metadata[3] - 128 * .12) < .1
+                    seconds = subprocess.check_output([os.environ.get('SHIM_MEDIA_FFPROBE','ffprobe'), '-v','error','-show_entries','format=duration','-of','csv=p=0',normalized])
+                    assert abs(float(seconds) - 128 * .12) < .1
+    asyncio.run(run())
+
+
+def test_kimi_generic_png_stream(router_http, tmp_path, monkeypatch):
+    kimi_configure(tmp_path, monkeypatch, router_http, media_owner='worker')
+    monkeypatch.setenv('SHIM_MEDIA_ENABLE', '1')
+    monkeypatch.setenv('SHIM_MEDIA_SINGLE_TENANT', 'isolated-test-tenant')
+    monkeypatch.setenv('SHIM_MEDIA_SCOPE_KEY_FILE', str(tmp_path / 'scope.key'))
+    pictures = []
+    for i in range(5):
+        buf = io.BytesIO()
+        Image.new('RGB', (128, 128), (20 * i, 50, 80)).save(buf, 'PNG')
+        pictures.append(base64.b64encode(buf.getvalue()).decode())
+
+    async def run():
+        async with worker(tmp_path) as sock, RustClient(media_socket=sock) as client:
+            for n in (5, 2):
+                body = kimi_payload('chat/completions', stream=True)
+                parts = [{'type': 'image_url', 'image_url': {'url': 'data:application/octet-stream;base64,' + p}}
+                         for p in pictures[:n]]
+                body['messages'][0]['content'] = parts + [{'type': 'text', 'text': 'Describe.'}]
+                response = await client.post('/v1/chat/completions', json=body)
+                raw = await response.text()
+                assert response.status == 200 and '[DONE]' in raw, raw
+                sent = router_http.calls[-1][3]['messages'][0]['content']
+                assert [p['image_url']['url'] for p in sent[:-1]] == [
+                    'data:image/png;base64,' + p for p in pictures[:n]]
     asyncio.run(run())

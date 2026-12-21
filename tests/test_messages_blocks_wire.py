@@ -4,22 +4,18 @@ from pathlib import Path
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
-from shim import shim
-from test_rust_http import RustClient
-from test_rust_runtime import binding, rust_environment
 from test_dynamo_http import events
 from types import SimpleNamespace
-from aiohttp.test_utils import TestClient
-from shim.shim_projection import encode_event
 from test_router_http import configure, payload
+
+from gateway_testkit import RustClient, binding, encode_event
 
 
 @pytest.mark.parametrize('case', json.loads(
     (Path(__file__).parent / 'fixtures/anthropic_builtin_tools.json').read_text()),
     ids=lambda case: case['label'])
-@pytest.mark.parametrize('implementation', ['python', 'rust'])
 @pytest.mark.parametrize('stream', [False, True])
-def test_builtin_declarations_and_toolset_calls_are_preserved(tmp_path, monkeypatch, case, implementation, stream):
+def test_builtin_declarations_and_toolset_calls_are_preserved(tmp_path, monkeypatch, case, stream):
     """The gateway must neither reject nor strip native tool declarations/results."""
     calls = []
     toolset = case['tools'][0]['type'].split('_toolset_')[0] if '_toolset_' in case['tools'][0].get('type', '') else None
@@ -58,9 +54,7 @@ def test_builtin_declarations_and_toolset_calls_are_preserved(tmp_path, monkeypa
         app.router.add_post('/v1/messages', backend)
         async with TestServer(app) as upstream:
             configure(tmp_path, monkeypatch, SimpleNamespace(url=str(upstream.make_url('')).rstrip('/')))
-            client = (RustClient({}) if implementation == 'rust' else
-                      TestClient(TestServer(shim.create_app(), handler_cancellation=True)))
-            async with client:
+            async with RustClient() as client:
                 response = await client.post('/v1/messages', json={
                     'model': 'kimi-k3.1-pro', 'messages': [{'role': 'user', 'content': 'Use a tool.'}],
                     'max_tokens': 64, 'stream': stream, 'tools': case['tools'],
@@ -102,8 +96,7 @@ def test_parallel_messages_blocks(rust_environment, monkeypatch, count, stop_rev
         async with TestServer(app) as upstream:
             rules={'model_routes':{'kimi-k3.1-pro':str(upstream.make_url('/')).rstrip('/')},
                    'backend_bindings':{'kimi-k3.1-pro':{**binding(),'profile':'official-first-v1'}}}
-            monkeypatch.setattr(shim,'rules',lambda:rules)
-            async with RustClient({}) as client:
+            async with RustClient(rules) as client:
                 r=await client.post('/v1/messages',json={'model':'kimi-k3.1-pro','messages':[{'role':'user','content':'Get weather'}],
                     'max_tokens':64,'stream':True,'tools':[{'name':'weather','input_schema':{'type':'object'}}]})
                 raw=await r.text();assert r.status==200,raw
@@ -124,7 +117,6 @@ def test_parallel_messages_blocks(rust_environment, monkeypatch, count, stop_rev
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('implementation', ['python', 'rust'])
 @pytest.mark.parametrize('stream', [False, True])
 @pytest.mark.parametrize('disable_thinking', [False, True])
 @pytest.mark.parametrize('reason,matched,stops', [
@@ -134,7 +126,7 @@ def test_parallel_messages_blocks(rust_environment, monkeypatch, count, stop_rev
     ('max_tokens', None, ['STOP']),
     ('tool_use', None, ['STOP']),
 ])
-def test_messages_preserves_engine_stop_pair(tmp_path, monkeypatch, implementation, stream, disable_thinking, reason, matched, stops):
+def test_messages_preserves_engine_stop_pair(tmp_path, monkeypatch, stream, disable_thinking, reason, matched, stops):
     """The gateway must preserve the backend's actual reason and matched string."""
     terminal = {'stop_reason': reason, 'stop_sequence': matched}
     usage = {'input_tokens': 10, 'output_tokens': 3}
@@ -171,9 +163,7 @@ def test_messages_preserves_engine_stop_pair(tmp_path, monkeypatch, implementati
         app.router.add_post('/v1/messages', backend)
         async with TestServer(app) as upstream:
             configure(tmp_path, monkeypatch, SimpleNamespace(url=str(upstream.make_url('')).rstrip('/')))
-            client = (RustClient({}) if implementation == 'rust' else
-                      TestClient(TestServer(shim.create_app(), handler_cancellation=True)))
-            async with client:
+            async with RustClient() as client:
                 body = payload('messages', stream)
                 body['stop_sequences'] = stops
                 if disable_thinking:

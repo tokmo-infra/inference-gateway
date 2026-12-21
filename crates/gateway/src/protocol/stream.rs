@@ -3,6 +3,7 @@ use super::{
     Api,
     errors::{sanitize_api_event, truthy},
 };
+use crate::protocol::sse::{Frames, Framing};
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 
@@ -13,9 +14,7 @@ type Result<T> = std::result::Result<T, ProtocolFailure>;
 fn fail<T>(message: &'static str) -> Result<T> {
     Err(ProtocolFailure(message))
 }
-fn field<'a>(v: &'a Value, name: &str) -> &'a Value {
-    v.get(name).unwrap_or(&Value::Null)
-}
+
 fn count(v: &Value) -> Result<u64> {
     v.as_u64()
         .ok_or(ProtocolFailure("missing or invalid measured usage"))
@@ -24,28 +23,26 @@ fn count(v: &Value) -> Result<u64> {
 /// Some Kimi Chat responses put the measured hit count directly in usage.
 /// OpenAI consumers read prompt_tokens_details; keep the native field too.
 pub fn kimi_chat_cache(value: &mut Value) {
-    let Some(usage) = value.get_mut("usage").and_then(Value::as_object_mut) else {
+    let raw = &value["usage"];
+    let (Some(cached), Some(prompt)) =
+        (raw["cached_tokens"].as_u64(), raw["prompt_tokens"].as_u64())
+    else {
         return;
     };
-    let Some(cached) = usage.get("cached_tokens").and_then(Value::as_u64) else {
-        return;
-    };
-    let Some(prompt) = usage.get("prompt_tokens").and_then(Value::as_u64) else {
-        return;
-    };
+    let aliases = [
+        &raw["prompt_cache_hit_tokens"],
+        &raw["input_tokens_details"]["cached_tokens"],
+    ];
     if cached > prompt
-        || [
-            usage.get("prompt_cache_hit_tokens"),
-            usage
-                .get("input_tokens_details")
-                .and_then(|v| v.get("cached_tokens")),
-        ]
-        .into_iter()
-        .flatten()
-        .any(|v| !v.is_null() && v.as_u64() != Some(cached))
+        || aliases
+            .iter()
+            .any(|v| !v.is_null() && v.as_u64() != Some(cached))
     {
         return;
     }
+    let Some(usage) = value.get_mut("usage").and_then(Value::as_object_mut) else {
+        return;
+    };
     let details = usage
         .entry("prompt_tokens_details")
         .or_insert_with(|| json!({}));
@@ -67,7 +64,7 @@ pub fn measured_usage(value: &Value, api: Api, deepseek: bool) -> Result<Value> 
         .clone();
     if api == Api::Messages {
         for name in ["input_tokens", "cache_read_input_tokens", "output_tokens"] {
-            count(usage.get(name).unwrap_or(&Value::Null))?;
+            count(&value[name])?;
         }
         if usage
             .get("cache_creation_input_tokens")
@@ -88,15 +85,10 @@ pub fn measured_usage(value: &Value, api: Api, deepseek: bool) -> Result<Value> 
         } else {
             ("input_tokens", "output_tokens")
         };
-        let input = count(usage.get(prompt).unwrap_or(&Value::Null))?;
-        let generated = count(usage.get(output).unwrap_or(&Value::Null))?;
-        let cached = count(
-            usage
-                .get(&format!("{prompt}_details"))
-                .and_then(|v| v.get("cached_tokens"))
-                .unwrap_or(&Value::Null),
-        )?;
-        let total = count(usage.get("total_tokens").unwrap_or(&Value::Null))?;
+        let input = count(&value[prompt])?;
+        let generated = count(&value[output])?;
+        let cached = count(&value[format!("{prompt}_details")]["cached_tokens"])?;
+        let total = count(&value["total_tokens"])?;
         if cached > input || input.checked_add(generated) != Some(total) {
             return fail("inconsistent measured usage");
         }
@@ -106,12 +98,12 @@ pub fn measured_usage(value: &Value, api: Api, deepseek: bool) -> Result<Value> 
         }
     }
     for name in ["completion_tokens_details", "output_tokens_details"] {
-        if let Some(details) = usage.get_mut(name).and_then(Value::as_object_mut) {
-            if details.get("reasoning_tokens").is_none_or(Value::is_null) {
-                details.remove("reasoning_tokens");
-                if details.is_empty() {
-                    usage.remove(name);
-                }
+        if let Some(details) = usage.get_mut(name).and_then(Value::as_object_mut)
+            && details.get("reasoning_tokens").is_none_or(Value::is_null)
+        {
+            details.remove("reasoning_tokens");
+            if details.is_empty() {
+                usage.remove(name);
             }
         }
     }
@@ -161,10 +153,11 @@ pub fn fix_created(value: &mut Value) {
         .get("created_at")
         .filter(|v| v.is_f64())
         .and_then(Value::as_f64)
+        && number.is_finite()
+        && number >= i64::MIN as f64
+        && number <= i64::MAX as f64
     {
-        if number.is_finite() && number >= i64::MIN as f64 && number <= i64::MAX as f64 {
-            value["created_at"] = json!(number as i64);
-        }
+        value["created_at"] = json!(number as i64);
     }
 }
 
@@ -198,11 +191,18 @@ pub fn responses_usage(value: &mut Value) {
     }
 }
 
+pub(crate) fn is_error(value: &Value) -> bool {
+    value.get("error").is_some_and(truthy)
+        || value["object"] == "error"
+        || matches!(value["type"].as_str(), Some("error" | "response.failed"))
+        || value["status"] == "failed"
+}
+
 pub fn project_response(value: &mut Value, api: Api, deepseek: bool) -> Result<()> {
     if !value.is_object() || value.get("error").is_some_and(truthy) {
         return fail("invalid backend response");
     }
-    value["usage"] = measured_usage(field(value, "usage"), api, deepseek)?;
+    value["usage"] = measured_usage(&value["usage"], api, deepseek)?;
     match api {
         Api::Chat => {
             if let Some(choices) = value.get_mut("choices").and_then(Value::as_array_mut) {
@@ -238,7 +238,62 @@ pub fn encode_event(event: &str, value: &Value) -> Vec<u8> {
     result
 }
 
+#[derive(Default, Debug, Clone, Copy)]
+pub(crate) struct Signals {
+    pub event: bool,
+    pub reasoning: bool,
+    pub text: bool,
+    pub tool: bool,
+}
+impl Signals {
+    fn observe(&mut self, v: &Value) {
+        if !v.is_object() {
+            return;
+        }
+        self.event |= v["type"] != "ping";
+        let nonempty = |x: &Value| x.as_str().is_some_and(|s| !s.is_empty());
+        for c in v["choices"].as_array().into_iter().flatten() {
+            let d = &c["delta"];
+            self.text |= nonempty(&d["content"]);
+            self.reasoning |= nonempty(&d["reasoning"]) || nonempty(&d["reasoning_content"]);
+            self.tool |= d["tool_calls"].as_array().is_some_and(|a| !a.is_empty())
+                || d["function_call"].is_object();
+        }
+        match v["type"].as_str().unwrap_or_default() {
+            "content_block_start" | "content_block_delta" => {
+                let block = if v["content_block"].is_object() {
+                    &v["content_block"]
+                } else {
+                    &v["delta"]
+                };
+                self.text |= nonempty(&block["text"]);
+                self.reasoning |= nonempty(&block["thinking"]);
+                self.tool |= matches!(
+                    block["type"].as_str(),
+                    Some("tool_use" | "server_tool_use" | "input_json_delta")
+                );
+            }
+            "response.output_text.delta" => self.text |= nonempty(&v["delta"]),
+            "response.reasoning_text.delta" | "response.reasoning_summary_text.delta" => {
+                self.reasoning |= nonempty(&v["delta"])
+            }
+            "response.output_item.added" => {
+                self.tool |= v["item"]["type"]
+                    .as_str()
+                    .is_some_and(|t| t.ends_with("_call"))
+            }
+            "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta" => {
+                self.tool |= nonempty(&v["delta"])
+            }
+            _ => (),
+        }
+    }
+}
+
 pub struct Projector {
+    pub(crate) signals: Signals,
+    pub(crate) history: Option<crate::history::events::Events>,
+    pub(crate) history_error: Option<crate::error::ApiError>,
     pub api: Api,
     pub deepseek: bool,
     pub include_usage: bool,
@@ -253,13 +308,13 @@ pub struct Projector {
     pub reasoning_session: Option<super::reasoning_tokens::Session>,
     pub legacy_chat: Option<super::legacy_chat::LegacyChatStream>,
     pub completed_response: Option<Value>,
+    completed_bytes: usize,
     pub terminal: bool,
     pub failed: bool,
     pub failure_reason: Option<Value>,
     pub has_content: bool,
     pub accounting: crate::transport::ledger::Usage,
-    pending: Vec<u8>,
-    scan: usize,
+    pending: Frames,
     held: Vec<(String, Value)>,
     held_bytes: usize,
     usage: Option<Value>,
@@ -267,6 +322,7 @@ pub struct Projector {
     active_choices: HashSet<u64>,
     finished_choices: HashSet<u64>,
     message_stopped: bool,
+    message_seen: bool,
     message_blocks: super::message_blocks::MessageBlocks,
     forced_tool_intro: Option<super::message_blocks::ToolIntro>,
 }
@@ -288,20 +344,24 @@ impl Projector {
             reasoning_session: None,
             legacy_chat: None,
             completed_response: None,
+            completed_bytes: 0,
             terminal: false,
             failed: false,
             failure_reason: None,
             has_content: false,
             accounting: Default::default(),
-            pending: Vec::new(),
-            scan: 0,
+            pending: Frames::default(),
             held: Vec::new(),
             held_bytes: 0,
             usage: None,
+            signals: Signals::default(),
+            history: None,
+            history_error: None,
             started: false,
             active_choices: HashSet::new(),
             finished_choices: HashSet::new(),
             message_stopped: false,
+            message_seen: false,
             message_blocks: Default::default(),
             forced_tool_intro: None,
         }
@@ -311,6 +371,10 @@ impl Projector {
     }
     pub fn buffered(&self) -> usize {
         self.pending.len()
+            + self
+                .history
+                .as_ref()
+                .map_or(0, crate::history::events::Events::buffered)
             + self.held_bytes
             + self.message_blocks.buffered()
             + self
@@ -324,49 +388,40 @@ impl Projector {
             + self
                 .completed_response
                 .as_ref()
-                .map_or(0, |v| serde_json::to_vec(v).map_or(0, |s| s.len()))
+                .map_or(0, |_| self.completed_bytes)
     }
     fn hold(&mut self, event: &str, value: Value) -> Result<()> {
-        self.held_bytes += encode_event(event, &value).len();
+        self.held_bytes += 8
+            + if event.is_empty() { 0 } else { 8 + event.len() }
+            + if value == "[DONE]" {
+                6
+            } else {
+                super::sse::json_len(&value)
+            };
         if self.held_bytes > self.max_bytes {
             return fail("unmeasured stream exceeded buffer limit");
         }
         self.held.push((event.into(), value));
         Ok(())
     }
+    pub(crate) fn frame_limit(&self) -> usize {
+        self.max_bytes
+    }
     pub fn feed(&mut self, chunk: &[u8], final_chunk: bool) -> Result<Vec<u8>> {
-        // Normalize split CRLF without rescanning/copying the entire pending event.
-        for &byte in chunk {
-            if byte == b'\n' && self.pending.last() == Some(&b'\r') {
-                self.pending.pop();
-                self.scan = self.scan.min(self.pending.len().saturating_sub(1));
-            }
-            self.pending.push(byte);
-        }
-        if self.pending.len() > self.max_bytes {
-            return fail("backend event exceeded buffer limit");
-        }
-        let mut output = Vec::new();
-        let mut consumed = 0;
-        while self.scan + 1 < self.pending.len() {
-            if self.pending[self.scan..self.scan + 2] == *b"\n\n" {
-                let frame = self.pending[consumed..self.scan].to_vec();
-                output.extend(self.frame(&frame)?);
-                self.scan += 2;
-                consumed = self.scan;
-            } else {
-                self.scan += 1;
-            }
-        }
-        if consumed > 0 {
-            self.pending.drain(..consumed);
-            self.scan -= consumed;
-        }
-        if final_chunk && (self.pending.iter().any(|b| !b.is_ascii_whitespace()) || !self.terminal)
-        {
+        let mut pending = std::mem::take(&mut self.pending);
+        let result = pending.feed(
+            chunk,
+            Framing::Normalized,
+            self.max_bytes,
+            || ProtocolFailure("backend event exceeded buffer limit"),
+            |frame| self.frame(frame),
+        );
+        self.pending = pending;
+        let out = result?;
+        if final_chunk && (!self.pending.is_blank() || !self.terminal) {
             return fail("backend stream ended without a valid terminal");
         }
-        Ok(output)
+        Ok(out)
     }
     fn frame(&mut self, raw: &[u8]) -> Result<Vec<u8>> {
         let raw = std::str::from_utf8(raw).map_err(|_| ProtocolFailure("invalid event UTF-8"))?;
@@ -387,39 +442,47 @@ impl Projector {
                 metadata.push(line);
             }
         }
-        let has_data = !data.is_empty();
-        let mut result = if has_data {
+        let value = if data.is_empty() {
+            None
+        } else {
             let text = data.join("\n");
-            let mut value: Value = if text == "[DONE]" {
+            Some(if text == "[DONE]" {
                 json!(text)
             } else {
                 serde_json::from_str(&text).map_err(|_| ProtocolFailure("invalid event JSON"))?
-            };
-            if self.api == Api::Chat {
-                if let Some(writes) = self.cache_writes {
-                    writes.project_chat(&mut value);
-                }
-            }
-            if value
-                .get("choices")
-                .and_then(Value::as_array)
-                .is_some_and(|a| {
-                    a.iter().any(|c| {
-                        let d = &c["delta"];
-                        ["content", "reasoning", "reasoning_content"]
-                            .iter()
-                            .any(|k| d[*k].as_str().is_some_and(|s| !s.is_empty()))
-                            || d["tool_calls"].as_array().is_some_and(|v| !v.is_empty())
-                    })
-                })
-                || value.get("type").and_then(Value::as_str).is_some_and(|t| {
-                    t == "content_block_delta"
-                        || t.ends_with(".delta")
-                            && value["delta"].as_str().is_some_and(|s| !s.is_empty())
-                })
+            })
+        };
+        self.project_value(event, value, metadata)
+    }
+    pub(crate) fn project_value(
+        &mut self,
+        event: &str,
+        value: Option<Value>,
+        metadata: Vec<&str>,
+    ) -> Result<Vec<u8>> {
+        let has_data = value.is_some();
+        let mut result = if let Some(mut value) = value {
+            if self.api == Api::Chat
+                && let Some(writes) = self.cache_writes
             {
+                writes.project_chat(&mut value);
+            }
+            if value["choices"].as_array().is_some_and(|a| {
+                a.iter().any(|c| {
+                    let d = &c["delta"];
+                    ["content", "reasoning", "reasoning_content"]
+                        .iter()
+                        .any(|k| d[*k].as_str().is_some_and(|s| !s.is_empty()))
+                        || d["tool_calls"].as_array().is_some_and(|v| !v.is_empty())
+                })
+            }) || value["type"].as_str().is_some_and(|t| {
+                t == "content_block_delta"
+                    || t.ends_with(".delta")
+                        && value["delta"].as_str().is_some_and(|s| !s.is_empty())
+            }) {
                 self.has_content = true;
             }
+            self.signals.observe(&value);
             self.accounting.observe(&value, self.api);
             if let Some(legacy) = &mut self.legacy_chat {
                 legacy
@@ -437,21 +500,17 @@ impl Projector {
                         .push(event, value, metadata.join("\n"), self.max_bytes)?;
                 let mut output = Vec::new();
                 for (name, mut value, prefix) in frames {
-                    if let Some(intro) = self.forced_tool_intro.as_mut() {
-                        if let Some(before) = intro.project(&mut value)? {
-                            // The opening message may still be waiting for measured usage.
-                            // Insertions must pass through exactly the same queue as upstream events.
-                            for item in before {
-                                let kind = item["type"].as_str().unwrap().to_owned();
-                                output.extend(if self.native { self.native_event(&kind, item)? } else { self.event(&kind, item)? });
-                            }
+                    if let Some(intro) = self.forced_tool_intro.as_mut()
+                        && let Some(before) = intro.project(&mut value)?
+                    {
+                        // The opening message may still be waiting for measured usage.
+                        // Insertions must pass through exactly the same queue as upstream events.
+                        for item in before {
+                            let kind = item["type"].as_str().unwrap().to_owned();
+                            output.extend(self.event(&kind, item)?);
                         }
                     }
-                    let result = if self.native {
-                        self.native_event(&name, value)?
-                    } else {
-                        self.event(&name, value)?
-                    };
+                    let result = self.event(&name, value)?;
                     if self.native && !prefix.is_empty() && !result.is_empty() {
                         output.extend_from_slice(prefix.as_bytes());
                         output.push(b'\n');
@@ -473,11 +532,7 @@ impl Projector {
             } else {
                 event.to_owned()
             };
-            if self.native {
-                self.native_event(&projected_event, value)?
-            } else {
-                self.event(&projected_event, value)?
-            }
+            self.event(&projected_event, value)?
         } else {
             Vec::new()
         };
@@ -491,7 +546,22 @@ impl Projector {
             };
             result = prefix;
         }
+        if let Some(history) = &mut self.history {
+            return history.emit(result).map_err(|err| {
+                self.history_error = Some(err);
+                ProtocolFailure("history buffer exceeded")
+            });
+        }
         Ok(result)
+    }
+    fn history_event(&mut self, value: &mut Value) -> Result<()> {
+        if let Some(history) = &mut self.history {
+            history.project_event(value).map_err(|err| {
+                self.history_error = Some(err);
+                ProtocolFailure("invalid history event")
+            })?;
+        }
+        Ok(())
     }
 
     fn project_response_fields(&self, value: &mut Value) {
@@ -506,7 +576,7 @@ impl Projector {
         }
     }
 
-    fn fail_event(&mut self, event: &str, mut value: Value) -> Vec<u8> {
+    fn fail_event(&mut self, event: &str, mut value: Value) -> Result<Vec<u8>> {
         self.failure_reason = Some(super::failure_reason::upstream(&value, self.api));
         if self.api == Api::Responses {
             self.project_response_fields(&mut value);
@@ -514,7 +584,8 @@ impl Projector {
         sanitize_api_event(&mut value, self.api);
         self.failed = true;
         self.terminal = true;
-        encode_event(event, &value)
+        self.history_event(&mut value)?;
+        Ok(encode_event(event, &value))
     }
 
     fn event(&mut self, event: &str, mut value: Value) -> Result<Vec<u8>> {
@@ -525,6 +596,16 @@ impl Projector {
             return fail("backend emitted events after terminal");
         }
         if value == "[DONE]" {
+            if self.api != Api::Chat
+                || self.finished_choices.is_empty()
+                || !self.active_choices.is_empty()
+            {
+                return fail("chat ended without finished choices");
+            }
+            if self.native {
+                self.terminal = true;
+                return Ok(encode_event(event, &value));
+            }
             if self.api != Api::Chat || self.held.is_empty() || self.usage.is_none() {
                 return fail("chat ended without measured terminal");
             }
@@ -555,16 +636,103 @@ impl Projector {
         if !value.is_object() {
             return fail("invalid backend event");
         }
-        if value.get("error").is_some_and(truthy)
-            || matches!(
-                field(&value, "type").as_str(),
-                Some("error" | "response.failed")
-            )
+        let kind = value["type"].as_str().unwrap_or_default();
+        if self.api == Api::Responses
+            && matches!(kind, "response.completed" | "response.incomplete")
+            && value["response"]["status"] != kind.trim_start_matches("response.")
         {
-            return Ok(self.fail_event(event, value));
+            return fail("invalid response terminal");
+        }
+        if is_error(&value) || value["response"]["status"] == "failed" {
+            return self.fail_event(event, value);
+        }
+        match self.api {
+            Api::Chat => {
+                if !self.native && value.get("choices").is_none() && value["usage"].is_object() {
+                    self.usage = Some(value["usage"].clone());
+                    return Ok(vec![]);
+                }
+                let choices = value["choices"]
+                    .as_array()
+                    .ok_or(ProtocolFailure("invalid chat choices"))?;
+                for choice in choices {
+                    let index = choice["index"]
+                        .as_u64()
+                        .ok_or(ProtocolFailure("invalid chat choice index"))?;
+                    if self.finished_choices.contains(&index) {
+                        return fail("chat choice continued after finish");
+                    }
+                    let reason = &choice["finish_reason"];
+                    if reason.is_null() {
+                        self.active_choices.insert(index);
+                    } else if reason.as_str().is_some_and(|s| !s.is_empty()) {
+                        self.finished_choices.insert(index);
+                        self.active_choices.remove(&index);
+                    } else {
+                        return fail("invalid chat finish reason");
+                    }
+                }
+                if self.kimi_router_chat {
+                    kimi_chat_cache(&mut value);
+                }
+            }
+            Api::Messages => {
+                if kind == "message_start" {
+                    if self.message_seen || !value["message"].is_object() {
+                        return fail("invalid message_start");
+                    }
+                    self.message_seen = true;
+                } else if kind != "ping" && !self.message_seen {
+                    return fail("missing message_start");
+                }
+                if kind == "message_delta" {
+                    let reason = &value["delta"]["stop_reason"];
+                    if !reason.is_null() {
+                        if !reason.as_str().is_some_and(|s| !s.is_empty()) {
+                            return fail("invalid message stop reason");
+                        }
+                        self.message_stopped = true;
+                    }
+                }
+                if kind == "message_stop" && !self.message_stopped {
+                    return fail("message ended without stop reason");
+                }
+                if kind == "message_stop" && self.native {
+                    self.terminal = true;
+                }
+            }
+            Api::Responses => {
+                self.project_response_fields(&mut value);
+                if let Some(response) = value.get_mut("response").filter(|v| v.is_object())
+                    && !self.native
+                    && !response["usage"].is_null()
+                    && self.require_measured_usage
+                {
+                    response["usage"] = measured_usage(&response["usage"], self.api, false)?;
+                }
+                if matches!(
+                    value["type"].as_str(),
+                    Some("response.completed" | "response.incomplete")
+                ) {
+                    if !self.native && self.require_measured_usage {
+                        project_response(&mut value["response"], self.api, false)?;
+                    }
+                    if self.history.is_none() {
+                        self.completed_bytes = super::sse::json_len(&value["response"]);
+                        self.completed_response = Some(value["response"].clone());
+                    }
+                    self.terminal = true;
+                }
+                self.history_event(&mut value)?;
+                return Ok(encode_event(event, &value));
+            }
+            Api::CountTokens => return fail("count_tokens cannot stream"),
+        }
+        if self.native {
+            return Ok(encode_event(event, &value));
         }
         if self.api == Api::Chat {
-            if field(&value, "usage").is_object() {
+            if value["usage"].is_object() {
                 self.usage = Some(value["usage"].clone());
             }
             let Some(choices) = value.get_mut("choices").and_then(Value::as_array_mut) else {
@@ -577,7 +745,7 @@ impl Projector {
             let mut live = Vec::new();
             for mut choice in std::mem::take(choices) {
                 reasoning_fields(choice.get_mut("delta"), self.deepseek);
-                if field(&choice, "finish_reason").is_null() {
+                if choice["finish_reason"].is_null() {
                     live.push(choice)
                 } else {
                     ends.push(choice)
@@ -598,29 +766,7 @@ impl Projector {
             }
             return Ok(encode_event(event, &value));
         }
-        if self.api == Api::Responses {
-            self.project_response_fields(&mut value);
-            if let Some(response) = value.get_mut("response").filter(|v| v.is_object()) {
-                if !field(response, "usage").is_null() && self.require_measured_usage {
-                    response["usage"] = measured_usage(&response["usage"], self.api, false)?;
-                }
-            }
-            if matches!(
-                field(&value, "type").as_str(),
-                Some("response.completed" | "response.incomplete")
-            ) {
-                if self.require_measured_usage {
-                    project_response(&mut value["response"], self.api, false)?;
-                }
-                self.completed_response = Some(value["response"].clone());
-                self.terminal = true;
-            }
-            return Ok(encode_event(event, &value));
-        }
-        let kind = field(&value, "type")
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
+        let kind = value["type"].as_str().unwrap_or_default().to_owned();
         if self.deepseek && matches!(kind.as_str(), "message_start" | "message_delta") {
             stop_fields(
                 &mut value[if kind == "message_start" {
@@ -631,9 +777,9 @@ impl Projector {
             )?;
         }
         let measured = if kind == "message_start" {
-            field(field(&value, "message"), "usage")
+            &value["message"]["usage"]
         } else {
-            field(&value, "usage")
+            &value["usage"]
         };
         if measured.is_object() {
             self.usage = Some(measured_usage(measured, Api::Messages, self.deepseek)?);
@@ -646,7 +792,7 @@ impl Projector {
             if self
                 .held
                 .first()
-                .is_none_or(|(_, v)| field(v, "type") != "message_start")
+                .is_none_or(|(_, v)| v["type"] != "message_start")
             {
                 return fail("missing message_start");
             }
@@ -655,9 +801,9 @@ impl Projector {
             let mut result = Vec::new();
             self.held_bytes = 0;
             for (name, mut item) in std::mem::take(&mut self.held) {
-                if field(&item, "type") == "content_block_delta" {
+                if item["type"] == "content_block_delta" {
                     item.as_object_mut().unwrap().remove("usage");
-                } else if field(&item, "type") == "message_delta" {
+                } else if item["type"] == "message_delta" {
                     item["usage"] = usage.clone();
                 }
                 result.extend(encode_event(&name, &item));
@@ -667,116 +813,16 @@ impl Projector {
         if kind == "content_block_delta" {
             value.as_object_mut().unwrap().remove("usage");
         }
-        if kind == "message_delta" {
-            if let Some(usage) = &self.usage {
-                value["usage"] = usage.clone();
-            }
+        if kind == "message_delta"
+            && let Some(usage) = &self.usage
+        {
+            value["usage"] = usage.clone();
         }
         if kind == "message_stop" {
             if self.usage.is_none() {
                 return fail("message ended without measured usage");
             }
             self.terminal = true;
-        }
-        Ok(encode_event(event, &value))
-    }
-
-    fn native_event(&mut self, event: &str, mut value: Value) -> Result<Vec<u8>> {
-        if self.terminal {
-            if value == "[DONE]" && self.failed {
-                return Ok(vec![]);
-            }
-            return fail("backend emitted events after terminal");
-        }
-        if value == "[DONE]" {
-            if self.api != Api::Chat
-                || self.finished_choices.is_empty()
-                || !self.active_choices.is_empty()
-            {
-                return fail("chat ended without finished choices");
-            }
-            self.terminal = true;
-            return Ok(encode_event(event, &value));
-        }
-        if !value.is_object() {
-            return fail("invalid backend event");
-        }
-        let kind = field(&value, "type")
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
-        if value.get("error").is_some_and(truthy)
-            || field(&value, "object") == "error"
-            || matches!(kind.as_str(), "error" | "response.failed")
-            || field(field(&value, "response"), "status") == "failed"
-        {
-            return Ok(self.fail_event(event, value));
-        }
-        match self.api {
-            Api::Chat => {
-                if self.kimi_router_chat {
-                    kimi_chat_cache(&mut value);
-                }
-                let choices = value
-                    .get("choices")
-                    .and_then(Value::as_array)
-                    .ok_or(ProtocolFailure("invalid chat choices"))?;
-                for choice in choices {
-                    let index = field(choice, "index")
-                        .as_u64()
-                        .ok_or(ProtocolFailure("invalid chat choice index"))?;
-                    if self.finished_choices.contains(&index) {
-                        return fail("chat choice continued after finish");
-                    }
-                    let reason = field(choice, "finish_reason");
-                    if reason.is_null() {
-                        self.active_choices.insert(index);
-                    } else if reason.as_str().is_some_and(|s| !s.is_empty()) {
-                        self.finished_choices.insert(index);
-                        self.active_choices.remove(&index);
-                    } else {
-                        return fail("invalid chat finish reason");
-                    }
-                }
-            }
-            Api::Responses => {
-                self.project_response_fields(&mut value);
-                if matches!(kind.as_str(), "response.completed" | "response.incomplete") {
-                    if field(field(&value, "response"), "status")
-                        != kind.trim_start_matches("response.")
-                    {
-                        return fail("invalid response terminal");
-                    }
-                    self.completed_response = Some(value["response"].clone());
-                    self.terminal = true;
-                }
-            }
-            Api::Messages => {
-                if kind == "message_start" {
-                    if self.started || !field(&value, "message").is_object() {
-                        return fail("invalid message_start");
-                    }
-                    self.started = true;
-                } else if kind != "ping" && !self.started {
-                    return fail("missing message_start");
-                }
-                if kind == "message_delta" {
-                    let reason = field(field(&value, "delta"), "stop_reason");
-                    if !reason.is_null() {
-                        if !reason.as_str().is_some_and(|s| !s.is_empty()) {
-                            return fail("invalid message stop reason");
-                        }
-                        self.message_stopped = true;
-                    }
-                }
-                if kind == "message_stop" {
-                    if !self.message_stopped {
-                        return fail("message ended without stop reason");
-                    }
-                    self.terminal = true;
-                }
-            }
-            Api::CountTokens => return fail("count_tokens cannot stream"),
         }
         Ok(encode_event(event, &value))
     }

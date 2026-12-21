@@ -45,25 +45,17 @@ impl Usage {
         }
         self.saw_usage = true;
         let count = |key: &str| u[key].as_u64();
-        let (input, output, details, fallback_input, fallback_output, fallback_details) =
+        let chat = (
+            "prompt_tokens",
+            "completion_tokens",
+            "prompt_tokens_details",
+        );
+        let responses = ("input_tokens", "output_tokens", "input_tokens_details");
+        let ((input, output, details), (fallback_input, fallback_output, fallback_details)) =
             if api == Api::Responses {
-                (
-                    "input_tokens",
-                    "output_tokens",
-                    "input_tokens_details",
-                    "prompt_tokens",
-                    "completion_tokens",
-                    "prompt_tokens_details",
-                )
+                (responses, chat)
             } else {
-                (
-                    "prompt_tokens",
-                    "completion_tokens",
-                    "prompt_tokens_details",
-                    "input_tokens",
-                    "output_tokens",
-                    "input_tokens_details",
-                )
+                (chat, responses)
             };
         let cache_read = count("cache_read_input_tokens");
         let prompt = count(input).or_else(|| count(fallback_input)).map(|n| {

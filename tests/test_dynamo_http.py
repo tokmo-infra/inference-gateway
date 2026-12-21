@@ -7,9 +7,9 @@ import json
 import time
 
 import pytest
-from aiohttp.test_utils import TestClient, TestServer
 
-from shim import shim as server
+from gateway_testkit import RustClient
+
 
 DS = "deepseek-v4.1-flash-1017"
 PATHS = ("chat/completions", "responses", "messages")
@@ -35,8 +35,7 @@ def configure(tmp_path, monkeypatch, backend, **overrides):
     key.write_bytes(b"synthetic-local-test-key-32-bytes!")
     monkeypatch.setenv("SHIM_BINDING_TENANT", "isolated-test-tenant")
     monkeypatch.setenv("SHIM_BINDING_KEY_FILE", str(key))
-    monkeypatch.setattr(server, "RULES_PATH", str(rules))
-    monkeypatch.setattr(server, "_rc", {"mtime": 0.0, "rules": {}})
+    monkeypatch.setenv('SHIM_RULES_PATH', str(rules))
 
 
 def events(raw):
@@ -51,7 +50,7 @@ def test_public_usage_and_backend_binding(dynamo_http, tmp_path, monkeypatch, pa
     (dynamo_http["root"] / "case.json").write_text("{}")
 
     async def run():
-        async with TestClient(TestServer(server.create_app(), handler_cancellation=True)) as client:
+        async with RustClient() as client:
             reply = await client.post("/v1/" + path, json=payload(path, stream), headers={
                 "X-Tenant-ID": "spoofed", "X-Dynamo-Session-ID": "spoofed"})
             raw = await reply.text()
@@ -97,7 +96,7 @@ def test_messages_reports_engine_matched_stop(dynamo_http, tmp_path, monkeypatch
     body["stop_sequences"] = ["|HALT|", "|UNUSED|"]
 
     async def run():
-        async with TestClient(TestServer(server.create_app(), handler_cancellation=True)) as client:
+        async with RustClient() as client:
             reply = await client.post("/v1/messages", json=body)
             raw = await reply.text()
             assert reply.status == 200, raw
@@ -121,7 +120,7 @@ def test_missing_invalid_usage_and_eof_fail_then_recover(dynamo_http, tmp_path, 
     casefile.write_text(json.dumps(case))
 
     async def run():
-        async with TestClient(TestServer(server.create_app(), handler_cancellation=True)) as client:
+        async with RustClient() as client:
             reply = await client.post("/v1/" + path, json=payload(path, stream))
             raw = await reply.text()
             assert reply.status >= 500 or '"error"' in raw or "response.failed" in raw, raw
@@ -141,7 +140,7 @@ def test_length_is_not_reported_as_normal_stop(dynamo_http, tmp_path, monkeypatc
     (dynamo_http["root"] / "case.json").write_text('{"scenario":"length"}')
 
     async def run():
-        async with TestClient(TestServer(server.create_app(), handler_cancellation=True)) as client:
+        async with RustClient() as client:
             reply = await client.post("/v1/" + path, json=payload(path, stream))
             raw = await reply.text()
             assert reply.status == 200, raw
@@ -165,7 +164,7 @@ def test_tools_schema_and_call_id_survive_http_roundtrip(dynamo_http, tmp_path, 
                     tool_choice="required", parallel_tool_calls=False)
 
     async def run():
-        async with TestClient(TestServer(server.create_app(), handler_cancellation=True)) as client:
+        async with RustClient() as client:
             reply = await client.post("/v1/" + path, json=body)
             raw = await reply.text()
             assert reply.status == 200, raw
@@ -222,7 +221,7 @@ def test_thinking_off_and_stop_are_effective_controls(dynamo_http, tmp_path, mon
         body.update(thinking={"type": "disabled"}, stop=["END"])
 
     async def run():
-        async with TestClient(TestServer(server.create_app(), handler_cancellation=True)) as client:
+        async with RustClient() as client:
             reply = await client.post("/v1/" + path, json=body)
             raw = await reply.text()
             assert reply.status == 200, raw
@@ -242,7 +241,7 @@ def test_ds_explicit_mode_wins_over_conflicting_effort(dynamo_http, tmp_path, mo
     (dynamo_http["root"] / "case.json").write_text("{}")
 
     async def run():
-        async with TestClient(TestServer(server.create_app())) as client:
+        async with RustClient() as client:
             body = payload("chat/completions", stream)
             body.update(thinking={"type": "enabled" if enabled else "disabled"},
                         reasoning_effort="none" if enabled else "high",
@@ -260,12 +259,12 @@ def test_ds_explicit_mode_wins_over_conflicting_effort(dynamo_http, tmp_path, mo
 
 
 @pytest.mark.parametrize("stream", (False, True))
-def test_local_history_continuation_branch_and_store_false(dynamo_http, tmp_path, monkeypatch, stream):
-    configure(tmp_path, monkeypatch, dynamo_http, history_store="local")
+def test_history_continuation_branch_and_store_false(dynamo_http, tmp_path, monkeypatch, stream):
+    configure(tmp_path, monkeypatch, dynamo_http, history_store="shared")
     (dynamo_http["root"] / "case.json").write_text("{}")
 
     async def run():
-        async with TestClient(TestServer(server.create_app(), handler_cancellation=True)) as client:
+        async with RustClient() as client:
             first = payload("responses")
             first.pop("store")
             first["input"] = "remember CEDAR"
@@ -299,7 +298,7 @@ def test_streaming_progress_and_cancellation_reach_dynamo(dynamo_http, tmp_path,
     before = len(cancel.read_text().splitlines()) if cancel.exists() else 0
 
     async def run():
-        async with TestClient(TestServer(server.create_app(), handler_cancellation=True)) as client:
+        async with RustClient() as client:
             reply = await client.post("/v1/" + path, json=payload(path, True))
             assert reply.status == 200
             data = b""
@@ -332,7 +331,7 @@ def test_known_zero_full_cache_and_late_usage(dynamo_http, tmp_path, monkeypatch
     (dynamo_http["root"] / "case.json").write_text(json.dumps({"cached": cached, "late_usage": True}))
 
     async def run():
-        async with TestClient(TestServer(server.create_app())) as client:
+        async with RustClient() as client:
             reply = await client.post("/v1/" + path, json=payload(path, stream))
             raw = await reply.text()
             assert reply.status == 200, raw
@@ -363,7 +362,7 @@ def test_effective_sampling_on_real_frontend(dynamo_http, tmp_path, monkeypatch,
     (dynamo_http["root"] / "case.json").write_text("{}")
 
     async def run():
-        async with TestClient(TestServer(server.create_app())) as client:
+        async with RustClient() as client:
             body = payload(path)
             if variant == "omitted":
                 body.pop("temperature")
@@ -395,7 +394,7 @@ def test_reasoning_and_answer_remain_separate(dynamo_http, tmp_path, monkeypatch
     (dynamo_http["root"] / "case.json").write_text('{"reasoning":true}')
 
     async def run():
-        async with TestClient(TestServer(server.create_app())) as client:
+        async with RustClient() as client:
             reply = await client.post("/v1/" + path, json=payload(path, stream))
             raw = await reply.text()
             assert reply.status == 200 and "synthetic reasoning" in raw and "OK" in raw, raw
@@ -424,7 +423,7 @@ def test_tool_selection_reaches_native_frontend(dynamo_http, tmp_path, monkeypat
     (dynamo_http["root"] / "case.json").write_text("{}")
 
     async def run():
-        async with TestClient(TestServer(server.create_app())) as client:
+        async with RustClient() as client:
             body = payload(path)
             schema = {"type": "object", "properties": {"value": {"type": "integer"}}}
             if path == "messages":

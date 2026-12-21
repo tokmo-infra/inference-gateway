@@ -14,12 +14,12 @@ const MAX_TEXT: usize = 30_000;
 const REFUSAL: &str = "抱歉，该内容触发了安全审核，我无法提供相关帮助。";
 
 fn unavailable() -> ApiError {
-    ApiError {
-        status: 503,
-        code: "moderation_unavailable".into(),
-        param: Some("moderation".into()),
-        message: "The content safety check could not be completed.".into(),
-    }
+    ApiError::new(
+        503,
+        "moderation_unavailable",
+        "The content safety check could not be completed.",
+    )
+    .at("moderation")
 }
 fn invalid() -> ApiError {
     ApiError::invalid(

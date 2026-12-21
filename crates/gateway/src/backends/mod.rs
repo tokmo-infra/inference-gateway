@@ -1,6 +1,7 @@
 //! Backend metadata is derived only from validated configuration and identity.
-mod protocol_options;
+use crate::error::invalid;
 pub mod prepare;
+mod protocol_options;
 pub mod sampling;
 use crate::{
     config::{Binding, Target},
@@ -57,7 +58,7 @@ pub fn logical_session_key(
         return Ok(None);
     }
     if values.len() != 1 || values[0].0.as_str() != name {
-        return Err(ApiError::invalid("", "Ambiguous session affinity header."));
+        return invalid("", "Ambiguous session affinity header.");
     }
     let value = std::str::from_utf8(values[0].1.as_bytes())
         .map_err(|_| ApiError::invalid("", "Invalid session affinity header."))?;
@@ -66,7 +67,7 @@ pub fn logical_session_key(
         || value.len() > 1024
         || value.chars().any(|c| c < ' ' || c == '\u{7f}')
     {
-        return Err(ApiError::invalid("", "Invalid session affinity header."));
+        return invalid("", "Invalid session affinity header.");
     }
     Ok(Some(serde_json::to_string(&json!([name, value])).unwrap()))
 }
@@ -84,12 +85,7 @@ impl LegacyBindingCache {
         Ok(Self { tenant, key })
     }
     pub fn supports(model: &str, target: Target) -> bool {
-        matches!(
-            (model, target),
-            ("deepseek-v4.1-flash-1017" | "deepseek-v4.1-flash-1214", Target::Dynamo)
-                | ("kimi-k3.1-pro", Target::Router)
-                | ("glm-5.3" | "glm-5.3-flash", Target::Legacy)
-        )
+        crate::models::Model::lookup(model).prefix_cache(target)
     }
 }
 #[derive(Clone, Copy)]
@@ -147,49 +143,34 @@ pub fn bind_scoped(
     if scope.tenant.trim().is_empty() || !(32..=4096).contains(&scope.key.len()) {
         return Err(ApiError::backend());
     }
-    let nominated: Vec<_> = client
-        .get_all("connection")
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .map(|v| v.trim().to_ascii_lowercase())
-        .collect();
+    let nominated = crate::protocol::headers::nominated(client);
     let mut headers = HeaderMap::new();
     for (name, value) in client {
         let reserved = normalized(name.as_str());
-        if matches!(
-            reserved.as_str(),
-            "host"
-                | "connection"
-                | "keep-alive"
-                | "proxy-authenticate"
-                | "proxy-authorization"
-                | "te"
-                | "trailer"
-                | "trailers"
-                | "transfer-encoding"
-                | "upgrade"
-                | "content-length"
-                | "content-type"
-                | "authorization"
-                | "x-api-key"
-                | "cookie"
-                | "x-forwarded-for"
-                | "forwarded"
-                | "x-real-ip"
-                | "x-tokmo-caller-key"
-                | "x-tokmo-request-id"
-                | "accept-encoding"
-                | "x-tenant-id"
-                | "x-request-id"
-                | "x-claude-code-session-id"
-                | "x-claude-code-agent-id"
-                | "x-claude-code-parent-agent-id"
-                | "thread-id"
-                | "x-codex-parent-thread-id"
-                | "x-session-id"
-                | "x-parent-session-id"
-        ) || reserved.starts_with("x-dynamo-")
+        if crate::protocol::headers::hop_by_hop(&reserved)
+            || matches!(
+                reserved.as_str(),
+                "content-type"
+                    | "authorization"
+                    | "x-api-key"
+                    | "cookie"
+                    | "x-forwarded-for"
+                    | "forwarded"
+                    | "x-real-ip"
+                    | "x-tokmo-caller-key"
+                    | "x-tokmo-request-id"
+                    | "accept-encoding"
+                    | "x-tenant-id"
+                    | "x-request-id"
+                    | "x-claude-code-session-id"
+                    | "x-claude-code-agent-id"
+                    | "x-claude-code-parent-agent-id"
+                    | "thread-id"
+                    | "x-codex-parent-thread-id"
+                    | "x-session-id"
+                    | "x-parent-session-id"
+            )
+            || reserved.starts_with("x-dynamo-")
             || reserved.starts_with("x-media-")
             || reserved.starts_with("x-shim-")
             || reserved.starts_with("x-tokmo-caller-")
@@ -214,9 +195,16 @@ pub fn bind_scoped(
         } else if scope.legacy_cache.is_some() || binding.history_owner(model) == "backend" {
             scope.legacy_or_active()
         } else {
-            (scope.deployment_cache_tenant.unwrap_or(scope.tenant), scope.key)
+            (
+                scope.deployment_cache_tenant.unwrap_or(scope.tenant),
+                scope.key,
+            )
         };
-        let cache = opaque_id(prefix_key, "cache-namespace", &[prefix_tenant, &binding.namespace]);
+        let cache = opaque_id(
+            prefix_key,
+            "cache-namespace",
+            &[prefix_tenant, &binding.namespace],
+        );
         headers.insert("x-tenant-id", HeaderValue::from_str(&cache).unwrap());
         if let Some(logical) = logical_session_key(
             client,

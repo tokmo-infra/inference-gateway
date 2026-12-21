@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "tokmo-inference-gateway"
 version = "0.1.0"
-description = "Inference gateway and host-local media worker"
+description = "Offline tests for the Rust gateway and media worker"
 readme = "README.md"
 requires-python = ">=3.10"
 license-files = ["LICENSES/*"]
@@ -15,13 +15,8 @@ dependencies = ["aiohttp==3.14.5", "async-timeout==5.0.1; python_version < '3.11
 media = ["Pillow==12.3.0", "pillow-heif==1.8.1", "imageio-ffmpeg==0.8.2", "av==19.0.2"]
 test = ["pytest>=8.4,<10"]
 
-[project.scripts]
-shim-media = "shim_media.media_service:main"
-
-[tool.setuptools.packages.find]
-where = ["src"]
-include = ["shim_media", "shim_media.*"]
+[tool.setuptools]
+packages = []
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src"]

@@ -106,42 +106,6 @@ def row(d, name, rid):
     return None
 
 
-def worker_environment(binary, cwd):
-    """Bind both the Worker and its -m shim_media.codec child to the same code."""
-    version = subprocess.check_output([str(binary), "--version"], text=True).strip().split()
-    if len(version) != 3 or version[0] != "tokmo-gateway":
-        raise ValueError("unrecognized gateway version")
-    if version[-1] == "development":
-        source = Path(__file__).resolve().parents[2] / "src"
-        if not all((source / "shim_media" / name).is_file() for name in ("__init__.py", "media_service.py", "codec.py")):
-            raise ValueError("development smoke needs the checkout's src/shim_media")
-    else:
-        source = binary.parent / "smoke-media-worker.zip"
-        if not source.is_file():
-            raise ValueError("missing smoke-media-worker.zip: package the Worker at the gateway revision")
-        checksum = source.with_suffix(".sha256")
-        expected = hashlib.sha256(source.read_bytes()).hexdigest() + "  " + source.name
-        if not checksum.is_file() or checksum.read_text().strip() != expected:
-            raise ValueError("missing or mismatched Worker archive checksum")
-        with zipfile.ZipFile(source) as z:
-            manifest = json.loads(z.read("release.json"))
-        if (not re.fullmatch(r"[0-9a-f]{40}", version[-1]) or manifest.get("revision") != version[-1]
-                or manifest.get("gateway_sha256") != hashlib.sha256(binary.read_bytes()).hexdigest()):
-            raise ValueError("gateway and bundled Worker do not match")
-    env = dict(PATH=os.environ["PATH"], TMPDIR=str(cwd), PYTHONPATH=str(source),
-               PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1")
-    # Probe using the very interpreter, cwd and import path used for both children.
-    probe = """import importlib.util, sys
-from pathlib import Path
-root = Path(sys.argv[1]) / 'shim_media'
-for name in ('media_service', 'codec', 'media_formats'):
-    if Path(importlib.util.find_spec('shim_media.' + name).origin) != root / (name + '.py'):
-        raise SystemExit('unexpected media module origin: ' + name)
-"""
-    subprocess.run([sys.executable, "-B", "-c", probe, str(source)], env=env, cwd=cwd, check=True)
-    return env
-
-
 def suite(binary, migrate, large=False, drain=0, log_failure=False, media_worker=False):
     with tempfile.TemporaryDirectory(prefix="shim-unified-") as tmp:
         root = Path(tmp)
@@ -221,8 +185,8 @@ def suite(binary, migrate, large=False, drain=0, log_failure=False, media_worker
             if media_worker:
                 worker_root = tempfile.TemporaryDirectory(prefix="shim-media-", dir="/tmp")
                 media_sock = Path(worker_root.name) / "m.sock"
-                worker_env = worker_environment(binary, root)
-                worker = subprocess.Popen([sys.executable, "-B", "-m", "shim_media.media_service", "--socket", str(media_sock), "--spool", str(root / "media-spool"), "--image-workers", "1", "--video-workers", "1"], env=worker_env, cwd=root, stdout=logfile, stderr=subprocess.STDOUT)
+                worker_env = {k:v for k,v in os.environ.items() if k in ("PATH","SHIM_MEDIA_FFMPEG","SHIM_MEDIA_FFPROBE")}
+                worker = subprocess.Popen([str(binary.resolve().with_name("shim-media")), "--socket", str(media_sock), "--spool", str(root / "media-spool"), "--image-workers", "1", "--video-workers", "1"], env=worker_env, cwd=root, stdout=logfile, stderr=subprocess.STDOUT)
                 until(media_sock.exists)
                 env.update(SHIM_MEDIA_ENABLE="1", SHIM_MEDIA_SOCKET=str(media_sock), SHIM_REQUEST_MEMORY_MIB="2048")
             proc = start("test61", root / "old")

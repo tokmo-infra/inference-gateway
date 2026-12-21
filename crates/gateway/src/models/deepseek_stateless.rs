@@ -1,5 +1,9 @@
 //! Explicit provider compatibility. Do not change generic Anthropic/OpenAI behavior.
-use crate::error::ApiError;
+use crate::error::invalid;
+use crate::{
+    config::rewrites::{Background, ParameterPolicy, Prompt},
+    error::ApiError,
+};
 use serde_json::{Value, json};
 fn identifier(v: &Value) -> bool {
     v.as_str().is_some_and(|s| {
@@ -9,7 +13,13 @@ fn identifier(v: &Value) -> bool {
                 .all(|b| b.is_ascii_alphanumeric() || b"_:-.".contains(&b))
     })
 }
-pub(crate) fn responses(b: &mut Value, registry_empty: bool) -> Result<(), ApiError> {
+pub(crate) fn responses(
+    b: &mut Value,
+    registry_empty: bool,
+    policy: &ParameterPolicy,
+    compat: bool,
+    labels: &mut Vec<String>,
+) -> Result<(), ApiError> {
     // Never convert a request for private state or a configured prompt into an inline request.
     if b.get("store").is_some_and(|v| v != false)
         || [
@@ -30,7 +40,7 @@ pub(crate) fn responses(b: &mut Value, registry_empty: bool) -> Result<(), ApiEr
         return Ok(());
     }
     if !b["prompt"].is_null() {
-        if !registry_empty {
+        if !registry_empty || (!compat && policy.prompt == Prompt::Model) {
             return Ok(());
         }
         let p = &b["prompt"];
@@ -39,15 +49,29 @@ pub(crate) fn responses(b: &mut Value, registry_empty: bool) -> Result<(), ApiEr
                 && identifier(&p["id"])
                 && (!m.contains_key("version") || identifier(&p["version"]))
         }) {
-            return Err(ApiError::invalid(
+            return invalid(
                 "prompt",
                 "Expected an inline request with a prompt id and optional version.",
-            ));
+            );
         }
+        if policy.prompt == Prompt::Reject {
+            return invalid(
+                "prompt",
+                "This prompt is not registered. Supply the full prompt in input.",
+            );
+        }
+        labels.push("prompt:ignored-inline".into());
         b.as_object_mut().unwrap().remove("prompt");
         b["store"] = json!(false);
     }
-    if b["background"] == true {
+    if b["background"] == true && (compat || policy.background != Background::Model) {
+        if policy.background == Background::Reject {
+            return invalid(
+                "background",
+                "This inline request requires background:false.",
+            );
+        }
+        labels.push("background:synchronous".into());
         b["background"] = json!(false);
         b["store"] = json!(false);
     }
@@ -76,10 +100,7 @@ pub(crate) fn messages(b: &mut Value) -> Result<(), ApiError> {
                         }))
             });
         if !valid {
-            return Err(ApiError::invalid(
-                "container",
-                "Invalid container or skill descriptor.",
-            ));
+            return invalid("container", "Invalid container or skill descriptor.");
         }
         b.as_object_mut().unwrap().remove("container");
     }
@@ -87,7 +108,10 @@ pub(crate) fn messages(b: &mut Value) -> Result<(), ApiError> {
     // point into an earlier inline document; never turn it into a new model citation.
     let mut docs = Vec::new();
     let mut budget = 8usize << 20;
-    for m in b["messages"].as_array().into_iter().flatten() {
+    for (index, m) in b["messages"].as_array().into_iter().flatten().enumerate() {
+        if !m.is_object() {
+            return invalid(format!("messages[{index}]"), "Expected a message object.");
+        }
         for part in m["content"].as_array().into_iter().flatten() {
             if m["role"] == "user" && part["type"] == "document" {
                 let src = &part["source"];
@@ -115,9 +139,15 @@ pub(crate) fn messages(b: &mut Value) -> Result<(), ApiError> {
                         let valid = c["cited_text"].is_string()
                             && c["encrypted_index"].as_str().is_some_and(|s| !s.is_empty())
                             && (c["title"].is_null() || c["title"].is_string())
-                            && c["url"].as_str().and_then(|s| url::Url::parse(s).ok())
-                                .is_some_and(|u| matches!(u.scheme(), "http" | "https") && u.host().is_some());
-                        if !valid { return Err(err()); }
+                            && c["url"]
+                                .as_str()
+                                .and_then(|s| url::Url::parse(s).ok())
+                                .is_some_and(|u| {
+                                    matches!(u.scheme(), "http" | "https") && u.host().is_some()
+                                });
+                        if !valid {
+                            return Err(err());
+                        }
                         continue;
                     }
                     if c["type"] != "char_location" {
@@ -151,10 +181,20 @@ pub(crate) fn messages(b: &mut Value) -> Result<(), ApiError> {
             }
         }
     }
-    for m in b["messages"].as_array_mut().into_iter().flatten() {
+    for m in b
+        .get_mut("messages")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
         let user = m["role"] == "user";
         let assistant = m["role"] == "assistant";
-        for part in m["content"].as_array_mut().into_iter().flatten() {
+        for part in m
+            .get_mut("content")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
             if (user
                 && part["type"] == "document"
                 && part["source"]["type"] == "text"
@@ -184,25 +224,67 @@ mod tests {
                 json!({"input":"inline","background":true,"prompt":{"id":"p","version":"1"}});
             b[field] = value;
             let old = b.clone();
-            responses(&mut b, true).unwrap();
+            responses(&mut b, true, &ParameterPolicy::default(), true, &mut vec![]).unwrap();
             assert_eq!(b, old);
         }
         let b = json!({"input":"inline","background":true,"prompt":{"id":"p","version":"1"}});
         let mut with_registry = b.clone();
-        responses(&mut with_registry, false).unwrap();
+        responses(
+            &mut with_registry,
+            false,
+            &ParameterPolicy::default(),
+            true,
+            &mut vec![],
+        )
+        .unwrap();
         assert_eq!(with_registry, b);
         let mut inline = b;
-        responses(&mut inline, true).unwrap();
+        responses(
+            &mut inline,
+            true,
+            &ParameterPolicy::default(),
+            true,
+            &mut vec![],
+        )
+        .unwrap();
         assert_eq!(
             inline,
             json!({"input":"inline","background":false,"store":false})
         );
     }
     #[test]
+    fn malformed_messages_and_strict_inline_controls() {
+        for item in [json!("bad"), json!(42), json!(null), json!([])] {
+            let mut value = json!({"messages":[{"role":"user","content":"ok"},item]});
+            let err = messages(&mut value).unwrap_err();
+            assert_eq!(err.status, 400);
+            assert_eq!(err.param.as_deref(), Some("messages[1]"));
+        }
+        let policy: ParameterPolicy =
+            serde_json::from_value(json!({"background":"reject","prompt":"reject"})).unwrap();
+        for field in ["background", "prompt"] {
+            let mut value = json!({"input":"x"});
+            value[field] = if field == "background" {
+                json!(true)
+            } else {
+                json!({"id":"p"})
+            };
+            let err = responses(&mut value, true, &policy, true, &mut Vec::new()).unwrap_err();
+            assert_eq!(err.param.as_deref(), Some(field));
+        }
+    }
+    #[test]
     fn prior_web_citation_is_metadata_only() {
-        let input=json!({"messages":[{"role":"assistant","content":[{"type":"text","text":"Here is the news.","citations":[{"type":"web_search_result_location","url":"https://example.com/news","title":"Example News","cited_text":"Example news.","encrypted_index":"AAAAAAA="}]}]}]});
-        let mut bad=input.clone(); bad["messages"][0]["content"][0]["citations"][0]["encrypted_index"]=json!(true); assert!(messages(&mut bad).is_err());
-        let mut valid=input; messages(&mut valid).unwrap(); assert_eq!(valid["messages"][0]["content"][0],json!({"type":"text","text":"Here is the news."}));
+        let input = json!({"messages":[{"role":"assistant","content":[{"type":"text","text":"Here is the news.","citations":[{"type":"web_search_result_location","url":"https://example.com/news","title":"Example News","cited_text":"Example news.","encrypted_index":"AAAAAAA="}]}]}]});
+        let mut bad = input.clone();
+        bad["messages"][0]["content"][0]["citations"][0]["encrypted_index"] = json!(true);
+        assert!(messages(&mut bad).is_err());
+        let mut valid = input;
+        messages(&mut valid).unwrap();
+        assert_eq!(
+            valid["messages"][0]["content"][0],
+            json!({"type":"text","text":"Here is the news."})
+        );
     }
     #[test]
     fn history_offsets_are_unicode_chars_and_never_invent_a_quote() {

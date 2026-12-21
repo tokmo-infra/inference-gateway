@@ -5,26 +5,11 @@ import os
 import socket
 import subprocess
 from pathlib import Path
-import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
-from shim import shim
-from test_rust_http import RustClient
 
-@pytest.fixture
-def rust_environment(tmp_path, monkeypatch):
-    if not os.getenv('RUST_SHIM_BINARY'):
-        pytest.skip('set RUST_SHIM_BINARY to the compiled Rust gateway')
-    key = tmp_path / 'binding.key'
-    key.write_bytes(b'k' * 32)
-    monkeypatch.setenv('SHIM_BINDING_KEY_FILE', str(key))
-    monkeypatch.setenv('SHIM_BINDING_TENANT', 'test-tenant')
+from gateway_testkit import RustClient, binding
 
-def binding(target='router-contract', namespace='one', **values):
-    return dict(target=target, namespace=namespace, profile='compat-v1', version='1',
-        endpoints=['chat/completions','responses','messages'], router_media_disabled=True,
-        responses_history='shim' if target=='dynamo-contract' else 'stateless',
-        measured_usage=target=='dynamo-contract', **values)
 
 def test_stream_transport_failure_logs_categories_without_payload(rust_environment, monkeypatch):
     async def backend(request):
@@ -39,8 +24,7 @@ def test_stream_transport_failure_logs_categories_without_payload(rust_environme
         app=web.Application();app.router.add_post('/v1/chat/completions',backend)
         async with TestServer(app) as upstream:
             rules={'model_routes':{'model':str(upstream.make_url('/')).rstrip('/')},'backend_bindings':{'model':binding()}}
-            monkeypatch.setattr(shim,'rules',lambda:rules)
-            async with RustClient({}) as client:
+            async with RustClient(rules) as client:
                 response=await client.post('/v1/chat/completions?secret=private-query',json={
                     'model':'model','messages':[{'role':'user','content':'private-prompt'}],'stream':True},
                     headers={'Authorization':'Bearer private-client-key'})
@@ -68,8 +52,7 @@ def test_shared_pool_scopes_and_hot_reload(rust_environment, monkeypatch):
             rules={'model_alias':{'alias-a':'model-a'},'model_routes':{'model-a':url,'model-b':url},
                 'backend_bindings':{'model-a':binding('dynamo-contract','one',session_affinity_header='X-Session-ID'),
                                     'model-b':binding('router-contract','two')}}
-            monkeypatch.setattr(shim,'rules',lambda:rules)
-            async with RustClient({}) as client:
+            async with RustClient(rules) as client:
                 async def send(i):
                     model='alias-a' if i%2==0 else 'model-b'
                     response=await client.post('/v1/chat/completions',json={'model':model,'messages':[], 'cache_salt':'client-salt'},
@@ -117,14 +100,16 @@ def test_stream_admission_and_cancellation_release_resources(rust_environment, m
         app=web.Application();app.router.add_post('/v1/chat/completions',backend)
         async with TestServer(app,handler_cancellation=True) as upstream:
             rules={'model_routes':{'model':str(upstream.make_url('/')).rstrip('/')},'backend_bindings':{'model':binding()}}
-            monkeypatch.setattr(shim,'rules',lambda:rules)
-            async with RustClient({}) as client:
+            async with RustClient(rules) as client:
                 async def send():
                     return await client.post('/v1/chat/completions',json={'model':'model','messages':[],'stream':True})
                 active=await asyncio.gather(*(send() for _ in range(8)))
                 for response in active:assert b'OK' in await response.content.readany()
                 health=await client.get('/shim_health');assert (await health.json())['inflight']==8
-                rejection=await send();assert rejection.status==429;await rejection.read()
+                rejection = await send()
+                assert rejection.status == 503
+                assert (await rejection.json())['error']['code'] == 'gateway_capacity_exceeded'
+                assert rejection.headers['Retry-After'] == '1'
                 for response in active:response.close()
                 for _ in range(100):
                     health=await client.get('/shim_health');state=await health.json()
@@ -146,8 +131,7 @@ def test_history_model_allowlist_is_enforced(rust_environment, monkeypatch):
         async with TestServer(app) as upstream:
             rules={'model_routes':{'model':str(upstream.make_url('/')).rstrip('/')},
                 'backend_bindings':{'model':binding('dynamo-contract')}}
-            monkeypatch.setattr(shim,'rules',lambda:rules)
-            async with RustClient({}) as client:
+            async with RustClient(rules) as client:
                 response=await client.post('/v1/responses',json={'model':'model','input':'hello'})
                 assert response.status==503;await response.read();assert not seen
                 response=await client.post('/v1/responses',json={'model':'model','input':'hello','store':False})
@@ -164,8 +148,7 @@ def test_capacity_probe_measures_content_and_full_overlap(rust_environment, monk
         '--threads','2','--hold-seconds','2','--interval-ms','50'],stdout=log,stderr=subprocess.STDOUT)
     async def run():
         rules={'model_routes':{'capacity-fixture':f'http://127.0.0.1:{port}'},'backend_bindings':{'capacity-fixture':binding()}}
-        monkeypatch.setattr(shim,'rules',lambda:rules)
-        async with RustClient({}) as client:
+        async with RustClient(rules) as client:
             url=str(client.session._base_url).rstrip('/')
             result=tmp_path/'capacity.json'
             await asyncio.to_thread(subprocess.run,[str(probe),'--mode','client','--threads','2','--url',url,
@@ -174,3 +157,108 @@ def test_capacity_probe_measures_content_and_full_overlap(rust_environment, monk
             assert value['ttft_seconds']['p99']<1
     try:asyncio.run(run())
     finally:proc.terminate();proc.wait(timeout=5);log.close()
+
+
+def test_binding_parameter_reload_is_atomic_and_model_local(rust_environment, monkeypatch):
+    """Two future models on one backend, including an alias and a bad live edit."""
+    seen = []
+
+    async def backend(request):
+        seen.append(await request.json())
+        return web.json_response({'choices': [{'message': {'content': 'OK'}, 'finish_reason': 'stop'}]})
+
+    async def run():
+        app = web.Application()
+        app.router.add_post('/v1/chat/completions', backend)
+        async with TestServer(app) as upstream:
+            url = str(upstream.make_url('/')).rstrip('/')
+            rules = {'model_alias': {'preview': 'future-a'},
+                     'model_routes': {'future-a': url, 'future-b': url},
+                     'backend_bindings': {'future-a': binding(), 'future-b': binding()}}
+            async with RustClient(rules) as client:
+                async def send(name, grade='xhigh', **controls):
+                    response = await client.post('/v1/chat/completions', json={
+                        'model': name, 'messages': [], 'reasoning_effort': grade, **controls})
+                    assert response.status == 200, await response.text()
+                    await response.read()
+                    return seen[-1]
+
+                async def change(policy):
+                    target = rules['backend_bindings']['future-a']
+                    if policy is None:
+                        target.pop('parameter_policy')
+                    else:
+                        target['parameter_policy'] = policy
+                    path = Path(client.temp.name) / 'rules.json'
+                    tmp = path.with_suffix('.tmp')
+                    tmp.write_text(json.dumps(rules))
+                    tmp.replace(path)
+                    await asyncio.sleep(2.3)
+
+                fields = {'temperature': .6, 'top_k': 7}
+                old = await send('preview', **fields)
+                await change({'sampling': {'temperature': {'replace': .2}, 'top_p': {'default': .88}},
+                              'supported_efforts': ['low', 'high'], 'none_effort': 'low',
+                              'unsupported_effort': 'high'})
+                changed = await send('preview', **fields)
+                assert changed == dict(old, temperature=.2, top_p=.88, reasoning_effort='high')
+                assert (await send('future-a', 'none'))['reasoning_effort'] == 'low'
+                other = await send('future-b', **fields)
+                assert other['temperature'] == .6 and other['reasoning_effort'] == 'xhigh'
+                assert 'top_p' not in other
+                response = await client.get('/shim_health')
+                view = (await response.json())['model_policies']['future-a']
+                assert view['parameter_policy']['none_effort'] == 'low'
+                await change({'sampling': {'top_p': {'force': 1.2}}})
+                assert await send('preview', **fields) == changed
+                for temp_mode, k_mode in [('default', 'force'), ('force', 'default')]:
+                    policy = {'sampling': {'temperature': {temp_mode: .3}, 'top_k': {k_mode: 40}}}
+                    await change(policy)
+                    current = await send('preview', **fields)
+                    assert current == dict(old, temperature=.6 if temp_mode == 'default' else .3,
+                                          top_k=7 if k_mode == 'default' else 40)
+                    assert type(current['top_k']) is int
+                    missing = await send('future-a')
+                    assert missing == dict(old, temperature=.3, top_k=40)
+                    assert type(missing['top_k']) is int
+                    assert await send('future-b', **fields) == other
+                    response = await client.get('/shim_health')
+                    view = (await response.json())['model_policies']['future-a']
+                    assert view['parameter_policy']['sampling'] == policy['sampling']
+                await change({'sampling': {'top_k': {'force': 1.5}}})
+                assert await send('preview', **fields) == current
+                await change(None)
+                assert await send('preview', **fields) == old
+    asyncio.run(run())
+
+
+def test_terminal_then_late_data_and_json_error(rust_environment, monkeypatch):
+    async def backend(request):
+        if not (await request.json()).get('stream'):
+            return web.json_response({'error': {'message': 'private-debug-text'},
+                                      'usage': {'prompt_tokens': 42}})
+        response = web.StreamResponse(headers={'content-type': 'text/event-stream'})
+        await response.prepare(request)
+        await response.write(b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+        await asyncio.sleep(.1)
+        try:
+            await response.write(b'data: {"error":"late"}\n\n')
+        except ConnectionError:
+            pass
+        return response
+
+    async def run():
+        app = web.Application()
+        app.router.add_post('/v1/chat/completions', backend)
+        async with TestServer(app) as upstream:
+            rules = {'model_routes': {'model': str(upstream.make_url('/')).rstrip('/')},
+                     'backend_bindings': {'model': binding()}}
+            async with RustClient(rules) as client:
+                path = '/v1/chat/completions'
+                r = await client.post(path, json={'model': 'model', 'stream': True, 'messages': []})
+                data = await r.text()
+                assert data.count('[DONE]') == 1 and data.rstrip().endswith('[DONE]')
+                assert 'error' not in data
+                r = await client.post(path, json={'model': 'model', 'messages': []})
+                assert r.status == 502 and 'private-debug-text' not in await r.text()
+    asyncio.run(run())

@@ -4,9 +4,9 @@ from copy import deepcopy
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
-from shim import kimi_policy, shim
-from test_rust_http import RustClient
-from test_rust_runtime import binding, rust_environment
+
+from gateway_testkit import RustClient, binding
+
 
 @pytest.mark.parametrize('prefix', ['{', '```python\n', '尊敬的用户您好，'])
 @pytest.mark.parametrize('parts', [False, True])
@@ -17,8 +17,9 @@ def test_partial_wire(rust_environment, monkeypatch, prefix, parts, stream):
         body={'model':'kimi-k3.1-pro','messages':[{'role':'user','content':'Continue'},
             {'role':'assistant','content':content,'partial':True}], 'stream':stream,
             'tools':[{'type':'function','function':{'name':'history_tool','parameters':{'type':'object'}}}]}
-        expected=deepcopy(body);kimi_policy.apply(expected,'chat/completions',None)
-        assert expected['messages'][-1]['content']==prefix
+        expected = deepcopy(body)
+        expected['messages'][-1]['content'] = prefix
+        expected.update(tool_choice='none', continue_final_message=True, add_generation_prompt=False, echo=False)
         async def backend(request):
             actual=await request.json()
             for key in ['messages','tools','tool_choice','continue_final_message','add_generation_prompt','echo']:
@@ -32,8 +33,7 @@ def test_partial_wire(rust_environment, monkeypatch, prefix, parts, stream):
         async with TestServer(app) as upstream:
             rules={'model_routes':{'kimi-k3.1-pro':str(upstream.make_url('/')).rstrip('/')},
                 'backend_bindings':{'kimi-k3.1-pro':{**binding(),'profile':'official-first-v1'}}}
-            monkeypatch.setattr(shim,'rules',lambda:rules)
-            async with RustClient({}) as client:
+            async with RustClient(rules) as client:
                 response=await client.post('/v1/chat/completions',json=body)
                 raw=await response.text();assert response.status==200,raw
                 values=[json.loads(l[6:]) for l in raw.splitlines() if l.startswith('data: {')] if stream else [json.loads(raw)]

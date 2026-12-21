@@ -1,4 +1,5 @@
 //! Public DeepSeek controls, preserving the established precedence and errors.
+use crate::error::invalid;
 use crate::{error::ApiError, protocol::Api};
 use serde_json::{Map, Value, json};
 
@@ -26,10 +27,10 @@ pub fn prepare_beta_prefix(body: &mut Value) -> Result<bool, ApiError> {
                 .as_str()
                 .is_some_and(|s| !s.trim().is_empty())
         {
-            return Err(ApiError::invalid(
+            return invalid(
                 format!("messages[{i}].prefix"),
                 "A prefix requires the final assistant message to contain text.",
-            ));
+            );
         }
         continuation = true;
     }
@@ -39,10 +40,7 @@ pub fn prepare_beta_prefix(body: &mut Value) -> Result<bool, ApiError> {
             ("continue_final_message", true),
         ] {
             if !body[key].is_null() && body[key] != required {
-                return Err(ApiError::invalid(
-                    key,
-                    "Conflicts with the assistant prefix.",
-                ));
+                return invalid(key, "Conflicts with the assistant prefix.");
             }
             body[key] = json!(required);
         }
@@ -68,10 +66,10 @@ pub fn normalize_reasoning_alias(body: &mut Value, api: Api) -> Result<(), ApiEr
                 (obj.get("reasoning"), obj.get("reasoning_content"))
             {
                 if !alias.is_null() && !canonical.is_null() && alias != canonical {
-                    return Err(ApiError::invalid(
+                    return invalid(
                         format!("messages[{index}].reasoning"),
                         "Conflicting reasoning fields.",
-                    ));
+                    );
                 }
                 if canonical.is_null() {
                     obj.insert("reasoning_content".into(), alias.clone());

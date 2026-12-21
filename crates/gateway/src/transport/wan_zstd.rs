@@ -36,15 +36,7 @@ fn invalid() -> ApiError {
 }
 
 fn one<'a>(headers: &'a HeaderMap, name: &str) -> Result<&'a str> {
-    let mut values = headers.get_all(name).iter();
-    let value = values
-        .next()
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(invalid)?;
-    if values.next().is_some() {
-        return Err(invalid());
-    }
-    Ok(value)
+    crate::protocol::headers::single(headers, name).ok_or_else(invalid)
 }
 
 pub(super) struct Frame {

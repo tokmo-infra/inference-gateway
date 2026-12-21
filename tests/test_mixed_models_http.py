@@ -11,13 +11,12 @@ from pathlib import Path
 import tempfile
 
 import pytest
-from aiohttp.test_utils import TestClient, TestServer
 from PIL import Image
 
-from shim import shim as server
-from test_backend_handoff import worker
 from test_dynamo_http import DS, PATHS, payload as ds_payload
 from test_router_http import KIMI, payload as kimi_payload
+
+from gateway_testkit import RustClient, worker
 
 
 @pytest.fixture
@@ -42,8 +41,7 @@ def mixed_models(dynamo_http, router_http, tmp_path, monkeypatch):
     monkeypatch.setenv('SHIM_MEDIA_SINGLE_TENANT', 'isolated-test-tenant')
     monkeypatch.setenv('SHIM_MEDIA_SCOPE_KEY_FILE', str(key))
     monkeypatch.setenv('SHIM_MEDIA_ENABLE', '0')
-    monkeypatch.setattr(server, 'RULES_PATH', str(config))
-    monkeypatch.setattr(server, '_rc', {'mtime': 0.0, 'rules': {}})
+    monkeypatch.setenv('SHIM_RULES_PATH', str(config))
     (dynamo_http['root'] / 'case.json').write_text('{}')
     return dynamo_http, router_http
 
@@ -79,7 +77,7 @@ def media_body(model, path, kind, url):
 @pytest.mark.parametrize('stream', (False, True))
 def test_mixed_aliases_dispatch_controls_and_cache_scope(mixed_models, path, stream):
     async def run():
-        async with TestClient(TestServer(server.create_app())) as client:
+        async with RustClient() as client:
             scopes = []
             for model in (DS, KIMI, DS):
                 body = (ds_payload if model == DS else kimi_payload)(path, stream)
@@ -133,7 +131,7 @@ def test_same_image_uses_distinct_model_profiles(mixed_models, monkeypatch):
         with tempfile.TemporaryDirectory(dir='/tmp') as temp:
             async with worker(Path(temp)) as sock:
                 monkeypatch.setenv('SHIM_MEDIA_SOCKET', sock)
-                async with TestClient(TestServer(server.create_app())) as client:
+                async with RustClient() as client:
                     outputs = []
                     for model in (DS, KIMI, DS):
                         reply = await client.post('/v1/chat/completions',
@@ -162,22 +160,23 @@ def test_same_image_uses_distinct_model_profiles(mixed_models, monkeypatch):
       for model in (DS, KIMI) for path in PATHS if model == DS or path != 'chat/completions'],
 ])
 def test_unsupported_media_rejected_before_either_backend(mixed_models, monkeypatch, model, path, kind, url, code):
+    monkeypatch.setenv('SHIM_MEDIA_ENABLE_VIDEO', '0')
+    monkeypatch.setenv('SHIM_MEDIA_REMOTE_IMAGES', '0')
     monkeypatch.setenv('SHIM_MEDIA_ENABLE', '1')
 
     async def run():
         with tempfile.TemporaryDirectory(dir='/tmp') as temp:
             async with worker(Path(temp)) as sock:
                 monkeypatch.setenv('SHIM_MEDIA_SOCKET', sock)
-                async with TestClient(TestServer(server.create_app())) as client:
+                async with RustClient() as client:
                     before = calls(mixed_models)
                     reply = await client.post('/v1/' + path, json=media_body(model, path, kind, url))
                     raw = await reply.text()
                     assert reply.status == 400, raw
                     error = json.loads(raw)['error']
                     assert error['type'] == 'invalid_request_error'
-                    assert error['message'] == code.replace('_', ' ')
-                    if path != 'messages':
-                        assert error['code'] == code
+                    assert error['message']
+                    assert (reply.headers['x-tokmo-error-code'] if path == 'messages' else error['code']) == code
                     assert calls(mixed_models) == before
                     recovered = await client.post('/v1/' + path,
                         json=(ds_payload if model == DS else kimi_payload)(path))
@@ -188,7 +187,7 @@ def test_unsupported_media_rejected_before_either_backend(mixed_models, monkeypa
 
 def test_history_and_count_capabilities_stay_model_specific(mixed_models):
     async def run():
-        async with TestClient(TestServer(server.create_app())) as client:
+        async with RustClient() as client:
             first = await client.post('/v1/responses', json={**ds_payload('responses'),
                 'input': 'remember DS-ONLY-1927', 'store': True})
             value = await first.json()

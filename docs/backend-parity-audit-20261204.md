@@ -89,7 +89,7 @@ flowchart TD
 
 图中的 Worker 仅用于有媒体的请求；文本请求直接转发。模型 processor 的解码、模型规定的抽帧和张量化保留在引擎侧。新 Router 实例实际关闭两类旧媒体 Worker，再设置 binding 的 `router_media_disabled=true`，避免重复转码；线上开关状态以运行进程的实际配置为准。
 
-实际分支点是 [resolved_model / ContractGateway](../src/shim/shim_contract.py)、[prepare_backend_request / _adapt_kimi](../src/shim/shim_backend.py)、[adapt_ds_sampling](../src/shim/shim_protocol.py) 和 [MediaAdapter.transform](../src/shim/shim_media_adapter.py)。模型兼容规则目前按明确 canonical ID 分支；`profile/version` 用于绑定、隔离和策略版本标识。新增模型还需接入对应策略。
+当前实现见 [Rust 请求处理](../crates/gateway/src/backends/prepare.rs) 和 [媒体客户端](../crates/gateway/src/media/mod.rs)。模型兼容规则目前按明确 canonical ID 分支；`profile/version` 用于绑定、隔离和策略版本标识。新增模型还需接入对应策略。
 
 | 区别 | DS | K31 |
 |---|---|---|

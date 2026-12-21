@@ -3,6 +3,7 @@
 //! Tokmo v1 control routes: TLS, a dedicated registered key, JSON metadata,
 //! and the same strict-local history authority used by every gateway slot.
 
+use crate::error::invalid;
 use super::{
     App, Result, body_too_large, budget, content_length, cpu, error_response, header, ingress,
     listener, read_request, tls_callers, wait,
@@ -34,12 +35,7 @@ pub(super) fn routes() -> Router<Arc<App>> {
 }
 
 fn path_denied() -> ApiError {
-    ApiError {
-        status: 404,
-        code: "path_not_allowed".into(),
-        message: "Path is not allowed.".into(),
-        param: None,
-    }
+    ApiError::path_not_allowed()
 }
 
 async fn hidden() -> StatusCode {
@@ -112,18 +108,20 @@ async fn execute(
         return Err(path_denied());
     }
     if request.uri().query().is_some() {
-        return Err(ApiError::invalid("", "Query parameters are not supported."));
+        return invalid("", "Query parameters are not supported.");
     }
     let cluster = app.history.as_ref().filter(|c| c.supports_conversations()).ok_or_else(history::unavailable)?;
     let owner = owner(app, &caller, cluster)?;
     let retry = if request.method() == Method::POST {
         if !request.headers().get(http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.split(';').next().is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"))) {
-            return Err(ApiError::invalid("", "Expected application/json."));
+            return invalid("", "Expected application/json.");
         }
         history::conversation_retry::tokmo_key(request.headers(), false)?
     } else {
-        if request.headers().contains_key("idempotency-key") { return Err(ApiError::invalid("Idempotency-Key", "GET does not accept an Idempotency-Key.")); }
+        if request.headers().contains_key("idempotency-key") {
+            return invalid("Idempotency-Key", "GET does not accept an Idempotency-Key.");
+        }
         None
     };
     let conversation_id = if request.method() == Method::GET {
@@ -138,11 +136,8 @@ async fn execute(
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
             })
-            .ok_or_else(|| ApiError {
-                status: 404,
-                code: "conversation_not_found".into(),
-                message: "Conversation not found.".into(),
-                param: None,
+            .ok_or_else(|| {
+                ApiError::new(404, "conversation_not_found", "Conversation not found.")
             })?;
         Some(id.to_owned())
     } else {
@@ -254,7 +249,10 @@ fn validate(raw: &[u8]) -> Result<Value> {
         .map_err(|_| ApiError::invalid("", "Invalid JSON request body."))?;
     let request = request.as_object_mut().ok_or_else(|| ApiError::invalid("", "Expected a JSON object."))?;
     if request.keys().any(|field| field != "metadata") {
-        return Err(ApiError::invalid("", "Only metadata is supported when creating a conversation."));
+        return invalid(
+            "",
+            "Only metadata is supported when creating a conversation.",
+        );
     }
     let metadata = request.remove("metadata").unwrap_or_else(|| json!({}));
     if !metadata.as_object().is_some_and(|map| {
@@ -267,29 +265,48 @@ fn validate(raw: &[u8]) -> Result<Value> {
                         .is_some_and(|value| value.chars().count() <= 512)
             })
     }) {
-        return Err(ApiError::invalid(
+        return invalid(
             "metadata",
             "Expected at most 16 string pairs with keys of 1–64 characters and values of at most 512 characters.",
-        ));
+        );
     }
     Ok(metadata)
 }
 
 pub(super) fn validate_turn(body: &mut Value, len: usize) -> Result<()> {
-    if len > crate::history::limits().bytes { return Err(crate::history::too_large()); }
-    let obj = body.as_object_mut().ok_or_else(|| ApiError::invalid("", "Expected a JSON object."))?;
-    if let Some(key) = obj.keys().find(|k| !matches!(k.as_str(),
-        "model" | "input" | "conversation" | "instructions" | "stream" | "max_output_tokens"
-        | "temperature" | "top_p" | "reasoning" | "metadata")) {
-        return Err(ApiError::invalid(key.as_str(), "This option is not supported with conversation."));
+    if len > crate::history::limits().bytes {
+        return Err(crate::history::too_large());
+    }
+    let obj = body
+        .as_object_mut()
+        .ok_or_else(|| ApiError::invalid("", "Expected a JSON object."))?;
+    if let Some(key) = obj.keys().find(|k| {
+        !matches!(
+            k.as_str(),
+            "model"
+                | "input"
+                | "conversation"
+                | "instructions"
+                | "stream"
+                | "max_output_tokens"
+                | "temperature"
+                | "top_p"
+                | "reasoning"
+                | "metadata"
+        )
+    }) {
+        return invalid(
+            key.as_str(),
+            "This option is not supported with conversation.",
+        );
     }
     if obj.get("stream").is_some_and(|v| !v.is_boolean()) {
-        return Err(ApiError::invalid("stream", "Expected a boolean."));
+        return invalid("stream", "Expected a boolean.");
     }
     if obj.get("reasoning").is_some_and(|v| !v.as_object().is_some_and(|options|
         options.iter().all(|(k,v)| matches!(k.as_str(), "effort" | "summary" | "generate_summary")
             && (v.is_string() || v.is_null())))) {
-        return Err(ApiError::invalid("reasoning", "Expected supported reasoning options."));
+        return invalid("reasoning", "Expected supported reasoning options.");
     }
     let invalid = || ApiError::invalid("input", "Expected inline text or an array of inline text messages.");
     match obj.get_mut("input") {

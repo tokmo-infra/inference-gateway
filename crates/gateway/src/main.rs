@@ -72,7 +72,7 @@ fn load_rules(path: &Path, candidate: Option<&Candidate>) -> Result<Rules, Error
         Some(candidate) => candidate.read_rules(path)?,
         None => std::fs::read(path)?,
     };
-    let mut rules: Rules = serde_json::from_slice(&data)?;
+    let mut rules = Rules::from_document(&data)?;
     if let Some(path) = forwarding_path() {
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -405,6 +405,69 @@ async fn check_standby_inputs(
     }
     Ok(())
 }
+fn start_diagnostics(app:&mut App,unified:bool,primary_standby:bool)->Result<(),Error> {
+    let configured_dir = std::env::var("SHIM_FAILURE_LOG_DIR")
+        .ok()
+        .filter(|s| !s.is_empty());
+    if env(
+        "SHIM_FAILURE_LOG_ENABLE",
+        if unified || configured_dir.is_some() {
+            "1"
+        } else {
+            "0"
+        },
+    ) == "1"
+    {
+        let start = || -> Result<transport::failure_log::FailureLog, Error> {
+            let dir = PathBuf::from(
+                configured_dir.unwrap_or_else(|| transport::failure_log::DEFAULT_DIR.into()),
+            );
+            let node = env("SHIM_FAILURE_LOG_NODE", &env("HOSTNAME", "unconfigured"));
+            let backups = number(
+                "SHIM_FAILURE_LOG_BACKUPS",
+                transport::failure_log::DEFAULT_BACKUPS,
+                0,
+                31,
+            )?;
+            let mib = 1024 * 1024;
+            Ok(transport::failure_log::FailureLog::start(
+                dir,
+                node,
+                if unified {
+                    192 * mib
+                } else {
+                    number("SHIM_FAILURE_LOG_BODY_MIB", 32, 1, 256)? * mib
+                },
+                number(
+                    "SHIM_FAILURE_LOG_MEMORY_MIB",
+                    if unified { 512 } else { 128 },
+                    1,
+                    1024,
+                )? * mib,
+                number(
+                    "SHIM_FAILURE_LOG_FILE_MIB",
+                    transport::failure_log::DEFAULT_FILE_MIB,
+                    1,
+                    65536,
+                )? as u64
+                    * mib as u64,
+                backups,
+            )?)
+        };
+        match start() {
+            Ok(log) => app.failure_log = Some(log),
+            Err(e) if primary_standby => {
+                return Err(format!("primary-standby failure capture unavailable: {e}").into());
+            }
+            Err(e) => {
+                eprintln!("failure capture unavailable: {e}");
+                app.failure_log_unavailable = true;
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn run(
     workers: usize,
     arg: Option<&str>,
@@ -748,65 +811,7 @@ async fn run(
     };
     // Starting raw capture can create or expire files. Commit to it only after
     // the complete listener set and its ownership checks have succeeded.
-    let configured_dir = std::env::var("SHIM_FAILURE_LOG_DIR")
-        .ok()
-        .filter(|s| !s.is_empty());
-    if env(
-        "SHIM_FAILURE_LOG_ENABLE",
-        if unified || configured_dir.is_some() {
-            "1"
-        } else {
-            "0"
-        },
-    ) == "1"
-    {
-        let start = || -> Result<transport::failure_log::FailureLog, Error> {
-            let dir = PathBuf::from(
-                configured_dir.unwrap_or_else(|| transport::failure_log::DEFAULT_DIR.into()),
-            );
-            let node = env("SHIM_FAILURE_LOG_NODE", &env("HOSTNAME", "unconfigured"));
-            let backups = number(
-                "SHIM_FAILURE_LOG_BACKUPS",
-                transport::failure_log::DEFAULT_BACKUPS,
-                0,
-                31,
-            )?;
-            let mib = 1024 * 1024;
-            Ok(transport::failure_log::FailureLog::start(
-                dir,
-                node,
-                if unified {
-                    192 * mib
-                } else {
-                    number("SHIM_FAILURE_LOG_BODY_MIB", 32, 1, 256)? * mib
-                },
-                number(
-                    "SHIM_FAILURE_LOG_MEMORY_MIB",
-                    if unified { 512 } else { 128 },
-                    1,
-                    1024,
-                )? * mib,
-                number(
-                    "SHIM_FAILURE_LOG_FILE_MIB",
-                    transport::failure_log::DEFAULT_FILE_MIB,
-                    1,
-                    65536,
-                )? as u64
-                    * mib as u64,
-                backups,
-            )?)
-        };
-        match start() {
-            Ok(log) => app.failure_log = Some(log),
-            Err(e) if candidate.is_some() => {
-                return Err(format!("primary-standby failure capture unavailable: {e}").into());
-            }
-            Err(e) => {
-                eprintln!("failure capture unavailable: {e}");
-                app.failure_log_unavailable = true;
-            }
-        }
-    }
+    start_diagnostics(&mut app, unified, candidate.is_some())?;
     let app = Arc::new(app);
     let reload = app.clone();
     let reload_policy = candidate.clone();

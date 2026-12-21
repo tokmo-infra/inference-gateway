@@ -3,10 +3,11 @@ import asyncio
 import json
 
 import pytest
-from aiohttp.test_utils import TestClient, TestServer
 
-from shim import shim as server
 from test_dynamo_http import PATHS, events
+
+from gateway_testkit import RustClient
+
 
 KIMI = "kimi-k3.1-pro"
 
@@ -22,8 +23,7 @@ def configure(tmp_path, monkeypatch, router, **overrides):
     key.write_bytes(b"synthetic-router-test-key-32bytes!")
     monkeypatch.setenv("SHIM_BINDING_TENANT", "isolated-test-tenant")
     monkeypatch.setenv("SHIM_BINDING_KEY_FILE", str(key))
-    monkeypatch.setattr(server, "RULES_PATH", str(rules))
-    monkeypatch.setattr(server, "_rc", {"mtime": 0.0, "rules": {}})
+    monkeypatch.setenv('SHIM_RULES_PATH', str(rules))
 
 
 def payload(path, stream=False):
@@ -46,7 +46,7 @@ def test_kimi_stop_boundaries(router_http, tmp_path, monkeypatch, api, key, stop
     configure(tmp_path, monkeypatch, router_http)
 
     async def run():
-        async with TestClient(TestServer(server.create_app())) as client:
+        async with RustClient() as client:
             body = payload(api)
             body[key] = stops
             before = len(router_http.calls)
@@ -68,7 +68,7 @@ def test_kimi_three_protocols_official_parameters_and_usage(router_http, tmp_pat
     configure(tmp_path, monkeypatch, router_http)
 
     async def run():
-        async with TestClient(TestServer(server.create_app(), handler_cancellation=True)) as client:
+        async with RustClient() as client:
             body = payload(path, stream)
             if path != "messages":
                 body.update(frequency_penalty=0, presence_penalty=0)
@@ -117,7 +117,7 @@ def test_tools_and_history_preserve_ids_schema_and_arguments(router_http, tmp_pa
     configure(tmp_path, monkeypatch, router_http)
 
     async def run():
-        async with TestClient(TestServer(server.create_app())) as client:
+        async with RustClient() as client:
             body = payload(path)
             for key in ("temperature", "top_p"):
                 body.pop(key)
@@ -162,7 +162,7 @@ def test_saved_production_errors_keep_semantics_and_recover(router_http, tmp_pat
     configure(tmp_path, monkeypatch, router_http)
 
     async def run():
-        async with TestClient(TestServer(server.create_app())) as client:
+        async with RustClient() as client:
             body = payload(path)
             # The fixture reproduces saved raw errors; it does not emulate model validation.
             body["metadata"] = {"fixture_error": failure}
@@ -191,7 +191,7 @@ def test_aborted_prefill_never_reaches_decode_and_recovers(router_http, tmp_path
     configure(tmp_path, monkeypatch, router_http)
 
     async def run():
-        async with TestClient(TestServer(server.create_app())) as client:
+        async with RustClient() as client:
             body = payload(path, stream)
             body["metadata"] = {"fixture_prefill_failure": failure}
             start = len(router_http.calls)
@@ -217,7 +217,7 @@ def test_alias_catalog_unknown_model_and_count_endpoint(router_http, tmp_path, m
     configure(tmp_path, monkeypatch, router_http)
 
     async def run():
-        async with TestClient(TestServer(server.create_app())) as client:
+        async with RustClient() as client:
             catalog = await client.get("/v1/models")
             names = {m["id"] for m in (await catalog.json())["data"]}
             assert names == {KIMI, "kimi-k3.1-pro-highspeed"}
@@ -236,7 +236,7 @@ def test_kimi_chat_stream_usage_visibility(router_http, tmp_path, monkeypatch, o
     configure(tmp_path, monkeypatch, router_http)
 
     async def run():
-        async with TestClient(TestServer(server.create_app())) as client:
+        async with RustClient() as client:
             body = payload("chat/completions", True)
             if option is not None:
                 body["stream_options"] = {"include_usage": option}
@@ -259,7 +259,7 @@ def test_router_missing_or_invalid_stream_terminal_fails_and_recovers(router_htt
     configure(tmp_path, monkeypatch, router_http)
 
     async def run():
-        async with TestClient(TestServer(server.create_app())) as client:
+        async with RustClient() as client:
             body = payload(path, True)
             body['metadata'] = {'fixture_stream': failure}
             reply = await client.post('/v1/' + path, json=body)

@@ -1,11 +1,11 @@
 //! Translate known rejections without returning backend prose or request values.
 mod validation;
+use regex::Regex;
+use std::sync::LazyLock;
 pub(crate) use validation::ClientFields;
 use super::{Api, diagnostics, errors::Classified};
 use crate::error::ApiError;
-use regex::Regex;
 use serde_json::Value;
-use std::sync::LazyLock;
 
 fn reject(code: &str, param: Option<String>, message: impl Into<String>) -> Classified {
     Classified {
@@ -22,37 +22,46 @@ fn at(code: &str, param: &str, message: impl Into<String>) -> Classified {
     reject(code, Some(param.into()), message)
 }
 
-static EMPTY_NAME: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^Function name at index ([0-9]{1,6}) cannot be empty$").unwrap());
-static LONG_NAME: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^Function name at index ([0-9]{1,6}) exceeds ([0-9]{1,4}) character limit, got [0-9]{1,10} characters$").unwrap()
-});
-static BAD_NAME: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?s)^Function at index ([0-9]{1,6}) has an invalid name: ".{0,256}"[.] *[[:space:]]*Only a-z, A-Z, 0-9, underscores, and dashes are allowed[.]$"#).unwrap()
-});
-static BAD_SCHEMA: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?s)^Function parameters at index ([0-9]{1,6}) for ".{0,128}" must be a JSON Schema object$"#).unwrap()
-});
-static OUTPUT_LIMIT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^Max( completion)? tokens must (?:not exceed ([0-9]{1,10}), got ([0-9]{1,10})|be greater than 0, got 0)$").unwrap()
-});
-static PROMPT_LIMIT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
+pattern!(
+    EMPTY_NAME,
+    r"^Function name at index ([0-9]{1,6}) cannot be empty$"
+);
+pattern!(
+    LONG_NAME,
+    r"^Function name at index ([0-9]{1,6}) exceeds ([0-9]{1,4}) character limit, got [0-9]{1,10} characters$"
+);
+pattern!(
+    BAD_NAME,
+    r#"(?s)^Function at index ([0-9]{1,6}) has an invalid name: ".{0,256}"[.] *[[:space:]]*Only a-z, A-Z, 0-9, underscores, and dashes are allowed[.]$"#
+);
+pattern!(
+    BAD_SCHEMA,
+    r#"(?s)^Function parameters at index ([0-9]{1,6}) for ".{0,128}" must be a JSON Schema object$"#
+);
+pattern!(
+    OUTPUT_LIMIT,
+    r"^Max( completion)? tokens must (?:not exceed ([0-9]{1,10}), got ([0-9]{1,10})|be greater than 0, got 0)$"
+);
+pattern!(
+    PROMPT_LIMIT,
+    concat!(
         r"^This model's maximum context length is ([0-9]{1,10}) tokens[.] However, your ",
         r"(?:prompt contains|messages resulted in) ([0-9]{1,10}) (?:input )?tokens(?:[,. ]|$)",
-    ))
-    .unwrap()
-});
-static SERVER_TOOL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"^tools\[([0-9]{1,6})\]: server tool type ".{1,256}" is not supported$"#).unwrap()
-});
-static CONTENT_BLOCK: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"^(messages\[[0-9]{1,6}\][.]content\[[0-9]{1,6}\]): content block type ".{1,256}" is not supported$"#).unwrap()
-});
+    )
+);
+pattern!(
+    SERVER_TOOL,
+    r#"^tools\[([0-9]{1,6})\]: server tool type ".{1,256}" is not supported$"#
+);
+pattern!(
+    CONTENT_BLOCK,
+    r#"^(messages\[[0-9]{1,6}\][.]content\[[0-9]{1,6}\]): content block type ".{1,256}" is not supported$"#
+);
 
-static TOOL_ARGUMENTS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^`(messages\[[0-9]{1,6}\]\.tool_calls\[[0-9]{1,6}\]\.function\.arguments)` must be a valid JSON object string(?:: |$)").unwrap()
-});
+pattern!(
+    TOOL_ARGUMENTS,
+    r"^`(messages\[[0-9]{1,6}\]\.tool_calls\[[0-9]{1,6}\]\.function\.arguments)` must be a valid JSON object string(?:: |$)"
+);
 
 fn chat_error(text: &str) -> Option<Classified> {
     if text == "Unknown or duplicate tool result ID (parameter=tool_call_id)" {

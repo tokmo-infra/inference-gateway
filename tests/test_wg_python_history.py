@@ -127,3 +127,15 @@ def test_wg_python_history(lab, tmp_path):
             assert glm['store'] is False
             post(A, model, headers=auth, store=True, status=400)
             post(A, model, headers=auth, parent=glm['id'], status=404)
+
+
+        saved = post(A, DS1214, text='retiring-model', headers=auth)['id']
+
+    # The rollout list gates new roots. Previous IDs still require the same scope.
+    with gateway(os.environ['RUST_SHIM_BINARY'], SHIM_WG_HISTORY_ENABLE='1',
+                 SHIM_HISTORY_DIR=str(tmp_path / 'generation'), SHIM_HISTORY_NODE='wgnewpython',
+                 SHIM_HISTORY_MODELS=DS):
+        post(A, DS1214, headers=auth, status=503)
+        post(A, DS1214, headers={'Authorization': 'Bearer wrong'}, parent=saved, status=404)
+        continue_from(B, DS1214, saved, 'retiring-model', auth)
+        assert post(A, DS1214, headers=auth, parent=saved, store=False)['store'] is False

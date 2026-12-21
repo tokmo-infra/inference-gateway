@@ -1,7 +1,7 @@
 //! Local Responses history authority. Ingress still authenticates callers and derives scopes.
 use super::{
-    LocalHistory, MAX_HISTORY, Result, conversations, digest, full, is_hex, missing, parse_id, too_large,
-    unavailable, valid_node, verify,
+    HistoryResult, LocalHistory, MAX_HISTORY, Result, conversations, digest, full, is_hex, missing,
+    parse_id, too_large, unavailable, valid_node, verify,
 };
 use crate::wg_history_domain::Domain;
 use fs2::FileExt;
@@ -223,13 +223,16 @@ pub(super) struct ConversationSocket(UnixStream);
 
 impl ConversationSocket {
     pub(super) async fn commit(&mut self, output: Value) -> Result<()> {
-        let bytes = serde_json::to_vec(&output).map_err(|_| unavailable())?;
+        let bytes = serde_json::to_vec(&output).or_unavailable()?;
         if bytes.len() > CONVERSATION_OUTPUT { return Err(too_large()); }
         let reply = timeout(TIMEOUT, async {
             send(&mut self.0, &bytes).await?;
             recv_bounded(&mut self.0, 4096).await
-        }).await.map_err(|_| unavailable())?.map_err(|_| unavailable())?;
-        conversation_result(serde_json::from_slice(&reply).map_err(|_| unavailable())?)?;
+        })
+        .await
+        .or_unavailable()?
+        .or_unavailable()?;
+        conversation_result(serde_json::from_slice(&reply).or_unavailable()?)?;
         Ok(())
     }
 }
@@ -273,22 +276,33 @@ impl Client {
         Ok(io)
     }
 
-    pub(super) async fn begin(&self, args: Vec<Value>, memory: &mut Option<crate::transport::budget::Reservation>) -> Result<(ConversationSocket, Vec<Value>)> {
-        let bytes = serde_json::to_vec(&Request { op: "conv_begin".into(), args })
-            .map_err(|_| unavailable())?;
-        if bytes.len() > CONVERSATION_INPUT { return Err(too_large()); }
+    pub(super) async fn begin(
+        &self,
+        args: Vec<Value>,
+        memory: &mut Option<crate::transport::budget::Reservation>,
+    ) -> Result<(ConversationSocket, Vec<Value>)> {
+        let bytes = serde_json::to_vec(&Request {
+            op: "conv_begin".into(),
+            args,
+        })
+        .or_unavailable()?;
+        if bytes.len() > CONVERSATION_INPUT {
+            return Err(too_large());
+        }
         let (io, reply) = timeout(TIMEOUT, async {
-            let _slot = self.slots.acquire().await.map_err(|_| unavailable())?;
-            let mut io = self.connect().await.map_err(|_| unavailable())?;
-            send(&mut io, &bytes).await.map_err(|_| unavailable())?;
-            let size = io.read_u32().await.map_err(|_| unavailable())? as usize;
+            let _slot = self.slots.acquire().await.or_unavailable()?;
+            let mut io = self.connect().await.or_unavailable()?;
+            send(&mut io, &bytes).await.or_unavailable()?;
+            let size = io.read_u32().await.or_unavailable()? as usize;
             if size == 0 || size > CONVERSATION_REPLAY { return Err(unavailable()); }
             if let Some(reservation) = memory.as_mut() { reservation.resize(65536 + size * 32)?; }
             let mut reply = vec![0; size];
-            io.read_exact(&mut reply).await.map_err(|_| unavailable())?;
+            io.read_exact(&mut reply).await.or_unavailable()?;
             Ok((io, reply))
-        }).await.map_err(|_| unavailable())??;
-        let value = conversation_result(serde_json::from_slice(&reply).map_err(|_| unavailable())?)?;
+        })
+        .await
+        .or_unavailable()??;
+        let value = conversation_result(serde_json::from_slice(&reply).or_unavailable()?)?;
         match value {
             Value::Array(items) => Ok((ConversationSocket(io), items)),
             _ => Err(unavailable()),
@@ -298,13 +312,13 @@ impl Client {
         let deadline = tokio::time::Instant::now() + TIMEOUT;
         let _slot = tokio::time::timeout_at(deadline, self.slots.acquire())
             .await
-            .map_err(|_| unavailable())?
-            .map_err(|_| unavailable())?;
+            .or_unavailable()?
+            .or_unavailable()?;
         let request = Request {
             op: op.to_owned(),
             args,
         };
-        let bytes = serde_json::to_vec(&request).map_err(|_| unavailable())?;
+        let bytes = serde_json::to_vec(&request).or_unavailable()?;
         if bytes.len() > LIMIT {
             return Err(too_large());
         }
@@ -314,9 +328,9 @@ impl Client {
             recv(&mut io).await
         })
         .await
-        .map_err(|_| unavailable())?
-        .map_err(|_| unavailable())?;
-        let reply = serde_json::from_slice(&result).map_err(|_| unavailable())?;
+        .or_unavailable()?
+        .or_unavailable()?;
+        let reply = serde_json::from_slice(&result).or_unavailable()?;
         if op.starts_with("conv_") { return conversation_result(reply); }
         match reply {
             Response::Ok(value) if op != "hello" || value.as_u64() == Some(1) => Ok(value),
@@ -544,7 +558,11 @@ async fn serve_one(
             Err(_) => {
                 let (result, _slot) = tokio::task::spawn_blocking(move || {
                     let result = begin_arguments(args).and_then(|(access, retry, _)| {
-                        store.lock().map_err(|_| unavailable())?.db.check_conversation_conflict(&access, &retry)?;
+                        store
+                            .lock()
+                            .or_unavailable()?
+                            .db
+                            .check_conversation_conflict(&access, &retry)?;
                         Err(unavailable())
                     });
                     (result, slot)
@@ -556,9 +574,15 @@ async fn serve_one(
         return serve_conversation(&mut io, store, args, lease_slot).await;
     }
     let (bytes, _slot) = tokio::task::spawn_blocking(move || {
-        let is_conversation = request.as_ref().is_ok_and(|req| req.op.starts_with("conv_"));
-        let result = request.map_err(|_| unavailable()).and_then(|req| dispatch(&store, &owner, req));
-        let reply = if is_conversation { conv_reply(result) } else {
+        let is_conversation = request
+            .as_ref()
+            .is_ok_and(|req| req.op.starts_with("conv_"));
+        let result = request
+            .or_unavailable()
+            .and_then(|req| dispatch(&store, &owner, req));
+        let reply = if is_conversation {
+            conv_reply(result)
+        } else {
             result.map_or_else(|e| Response::Error(e.status), Response::Ok)
         };
         let mut bytes = serde_json::to_vec(&reply)?;
@@ -584,13 +608,23 @@ async fn send_conversation_reply(io: &mut UnixStream, result: Result<Value>) -> 
     timeout(TIMEOUT, send(io, &raw)).await?
 }
 
+fn hex_arg(v: &Value) -> Result<&str> {
+    v.as_str().filter(|s| is_hex(s, 64)).ok_or_else(unavailable)
+}
+
+fn conversation_id(v: &Value) -> Result<&str> {
+    v.as_str()
+        .filter(|s| conversations::valid_id(s))
+        .ok_or_else(conversations::not_found)
+}
+
 fn begin_arguments(args: Vec<Value>) -> Result<(conversations::Access, String, Vec<Value>)> {
-    let [id, owner, scope, model, retry, items]: [Value; 6] = args.try_into().map_err(|_| unavailable())?;
-    let id = id.as_str().filter(|v| conversations::valid_id(v)).ok_or_else(conversations::not_found)?;
-    let owner = owner.as_str().filter(|v| is_hex(v, 64)).ok_or_else(unavailable)?;
-    let scope = scope.as_str().filter(|v| is_hex(v, 64)).ok_or_else(unavailable)?;
+    let [id, owner, scope, model, retry, items]: [Value; 6] = args.try_into().or_unavailable()?;
+    let id = conversation_id(&id)?;
+    let owner = hex_arg(&owner)?;
+    let scope = hex_arg(&scope)?;
     let model = model.as_str().filter(|v| !v.is_empty() && v.len() <= 256).ok_or_else(unavailable)?;
-    let retry = retry.as_str().filter(|v| is_hex(v, 64)).ok_or_else(unavailable)?;
+    let retry = hex_arg(&retry)?;
     let Value::Array(items) = items else { return Err(unavailable()); };
     Ok((conversations::Access { id:id.into(), owner:owner.into(), scope:scope.into(), model:model.into() },
         retry.into(), items))
@@ -605,9 +639,10 @@ async fn serve_conversation(
     let db = store.clone();
     let prepared = tokio::task::spawn_blocking(move || {
         let result = begin_arguments(args).and_then(|(access, retry, items)| {
-            db.lock().map_err(|_| unavailable())?.db.prepare_conversation_snapshot(
-                access, items, None, Some(retry),
-            )
+            db.lock()
+                .or_unavailable()?
+                .db
+                .prepare_conversation_snapshot(access, items, None, Some(retry))
         });
         (result, slot)
     }).await?;
@@ -621,11 +656,19 @@ async fn serve_conversation(
     let raw = timeout(CONVERSATION_LEASE, recv_bounded(io, CONVERSATION_OUTPUT)).await??;
     let slot = prepared.1;
     let (result, _slot) = tokio::task::spawn_blocking(move || {
-        let result = serde_json::from_slice::<Value>(&raw).map_err(|_| unavailable()).and_then(|output| {
-            if !output.is_array() { return Err(unavailable()); }
-            store.lock().map_err(|_| unavailable())?.db.commit_conversation(&pending, output)?;
-            Ok(Value::Null)
-        });
+        let result = serde_json::from_slice::<Value>(&raw)
+            .or_unavailable()
+            .and_then(|output| {
+                if !output.is_array() {
+                    return Err(unavailable());
+                }
+                store
+                    .lock()
+                    .or_unavailable()?
+                    .db
+                    .commit_conversation(&pending, output)?;
+                Ok(Value::Null)
+            });
         (result, slot)
     }).await?;
     send_conversation_reply(io, result).await
@@ -639,16 +682,25 @@ fn dispatch(store: &Mutex<Store>, owner: &str, request: Request) -> Result<Value
     match (op.as_str(), args.as_slice()) {
         ("conv_cap", []) => return Ok(json!(1)),
         ("conv_get", [id, principal]) => {
-            let id = id.as_str().filter(|v| conversations::valid_id(v)).ok_or_else(conversations::not_found)?;
-            let principal = principal.as_str().filter(|v| is_hex(v, 64)).ok_or_else(unavailable)?;
-            return store.lock().map_err(|_| unavailable())?.db.conversation_summary(id, principal);
+            let id = conversation_id(id)?;
+            let principal = hex_arg(principal)?;
+            return store
+                .lock()
+                .or_unavailable()?
+                .db
+                .conversation_summary(id, principal);
         }
         ("conv_create", [principal, metadata, retry]) => {
-            let principal = principal.as_str().filter(|v| is_hex(v, 64)).ok_or_else(unavailable)?;
+            let principal = hex_arg(principal)?;
             if !metadata.is_object() || (!retry.is_null() && !retry.as_str().is_some_and(|v| is_hex(v, 64))) {
                 return Err(unavailable());
             }
-            return store.lock().map_err(|_| unavailable())?.db.insert_keyed(principal, metadata.clone(), vec![], retry.as_str());
+            return store.lock().or_unavailable()?.db.insert_keyed(
+                principal,
+                metadata.clone(),
+                vec![],
+                retry.as_str(),
+            );
         }
         _ => ()
     }
@@ -677,9 +729,5 @@ fn dispatch(store: &Mutex<Store>, owner: &str, request: Request) -> Result<Value
     {
         return Err(missing());
     }
-    store
-        .lock()
-        .map_err(|_| unavailable())?
-        .db
-        .dispatch(&op, &args)
+    store.lock().or_unavailable()?.db.dispatch(&op, &args)
 }

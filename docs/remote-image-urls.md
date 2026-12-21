@@ -6,7 +6,7 @@ Chat Completions 使用 `image_url.url`，Responses 使用 `input_image.image_ur
 
 Shim 仅直连 HTTPS 443，验证证书和主机名，不使用系统代理，也不转发请求凭据。每一跳都重新检查 URL 和解析地址，再固定到校验通过的公网地址；禁止内网、保留地址和降级到 HTTP。最多跟随两次跳转。未配置 `media_limits` 时，每图最多 16 MiB，每请求最多八张远程图片。启用[统一媒体额度](unified-ingress.md)后，远程和内联图片共用图片数量和总字节预算，单图按 `image_mib` 限制。可通过 SHIM_MEDIA_REMOTE_DENY_CIDRS（逗号分隔的 CIDR）拒绝本组织的公网地址；每跳钉扎前检查全部解析地址。启用前配置出口网络策略，拒绝访问本节点、内网服务和组织内部使用的公网地址；仅凭 IP 分类无法知道自己的路由拓扑。
 
-远程图片须通过响应类型及文件签名检查。媒体 worker 在有超时的子进程里解码，清除原始元数据，将像素重新编码成 PNG 或 JPEG；不转发原文件。损坏或伪装的图片会被拒绝。像素、动图和输出大小按模型策略检查，具体值见 `src/shim_media/media_formats.py` 中的 `REMOTE_PIXELS` 和对应编解码器。仅在媒体 worker 以独立低权限帐号运行、无法联网且系统文件映射只读的环境启用。保持解码依赖更新；隔离用于限制解码器漏洞的影响范围。
+远程图片须通过响应类型及文件签名检查。媒体 worker 在有超时的子进程里解码，清除原始元数据，将像素重新编码成 PNG 或 JPEG；不转发原文件。损坏或伪装的图片会被拒绝。像素、动图和输出大小按模型策略检查，具体值见 `crates/gateway/src/bin/codec/image.rs` 中的 `cap` 和对应编解码器。仅在媒体 worker 以独立低权限帐号运行、无法联网且系统文件映射只读的环境启用。保持解码依赖更新；隔离用于限制解码器漏洞的影响范围。
 
 部署候选 unit 前，将 deploy/sysusers.d/shim-media.conf 放入 sysusers.d 并运行 systemd-sysusers 创建专用 socket 组。网关只加入该附加组；worker 使用独立动态用户、私有网络、仅 AF_UNIX 和只读系统目录。媒体程序须对该用户可读可执行，spool 使用 service 管理的私有 CacheDirectory。自定义网关 unit 也需加入 shim-media-sock，网关凭据仅授权给网关服务用户，禁止授权给该组。
 
@@ -24,6 +24,6 @@ Responses 保存的是原请求历史；展开原始 URL 时可能重新下载�
 
 62 真实 codec 单测覆盖四种静态格式的像素与元数据清理，以及动画、类型不符、截断和非图片的拒绝。Astra high 静态复审确认 URL 路径、worker 身份隔离、混合媒体预留、工具发现和越界数值回显的阻塞均已修复。部署时仍应限制本组织公网地址的出口访问。
 
-缓存依据下载内容、调用作用域和清洗策略；重复 URL 仍须重新下载。内嵌 PNG/JPEG 标签互换时纠正解码提示并完整执行既有 Worker 校验。远程图片仍要求 HTTP 类型与文件签名相符。
+缓存依据下载内容、调用作用域和清洗策略；重复 URL 仍须重新下载。内嵌 PNG/JPEG 标签互换时纠正解码提示并完整执行既有 Worker 校验。远程图片按 HTTP 类型和文件签名校验，application/octet-stream 通过文件签名识别。支持的格式、抽帧和模型配置见[图片输出策略](media-worker-release-smoke.md#图片输出策略)。
 
 原生后端若只需由 Shim 处理远程图片，可为该 legacy 绑定设置 media_owner 为 remote-images-worker。默认由后端处理内嵌媒体和视频，远程图片走隔离 Worker。GLM Flash 启用统一媒体额度后，内嵌静态图片也由 Worker 处理。

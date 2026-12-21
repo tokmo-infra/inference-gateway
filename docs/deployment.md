@@ -1,28 +1,18 @@
 # 两台 CPU 节点部署指南
 
-两台现役节点均由 systemd 管理：内网 HTTP 服务为 llm-shim.service（shim:shim、/opt/shim、90 秒停机超时、65536 文件描述符），公网 TLS 为独立的 llm-shim-tls.service。这个发布包替换前者；TLS、账本和生产流量入口保持原部署。下方命令在隔离环境或获得发布批准后执行，提交本仓库不会触发部署。实际地址、权重、版本、监听范围和切流在 prod-config 管理。
-
-| 用途 | systemd unit | 工作目录 | 规则和配置 |
-|---|---|---|---|
-| 内网 Shim | llm-shim.service | /opt/shim | /opt/shim/shim_rules.json、/etc/shim/shim.env |
-| 并行验收 | llm-shim-canary.service | /opt/shim-canary | /opt/shim-canary/shim_rules.json、/etc/shim/shim-canary.env |
-| 独立媒体 Worker（可选） | shim-media.service | /opt/shim-media | /etc/shim-media/shim-media.env；/run/shim-media/jobs.sock |
-| 现役公网 TLS | llm-shim-tls.service | /opt/shim-tls | 沿用现有部署 |
-
-默认转发入口是 `crates/gateway/src/main.rs` 编译得到的 `tokmo-gateway`；`src/shim` 保留 Python 参考和显式回退实现。媒体 Worker 继续安装 Python wheel。启动脚本在版本目录内，current 是可独立切换的软链。
+统一入口提供 HTTP 和 TLS，主备发布见[蓝绿验收和回退](media-worker-release-smoke.md)。实际路径、目标端口和服务参数取自节点配置仓库。以下为独立测试环境的安装示例。
 
 ## 安装与并行验证
 
-1. 按 [构建指南](build.md) 编译目标 Linux 的 Rust 二进制并准备媒体 wheelhouse，核对源码与产物哈希。先装到独立候选目录；REV 换成发布提交：
+1. 按[构建指南](build.md)准备已校验的 Rust 制品，按角色安装。媒体程序必须在同一 bin 目录。
 
        release=/opt/shim-canary/releases/REV
-       python3 -m venv "$release/venv"
-       "$release/venv/bin/python" -m pip install --no-index --find-links /path/to/wheelhouse 'tokmo-inference-gateway==0.1.0'
        install -Dm755 /path/to/verified/tokmo-gateway "$release/bin/tokmo-gateway"
        install -Dm755 scripts/start-shim "$release/scripts/start-shim"
-       ln -s "$release" /opt/shim-canary/current
+       install -Dm755 -t /opt/shim-media/releases/REV/bin /path/to/verified/{shim-media,shim-codec}
+       install -Dm755 scripts/start-shim-media /opt/shim-media/releases/REV/scripts/start-shim-media
 
-   媒体 Worker 如需启用，另在 /opt/shim-media/releases/REV 安装同一 wheel 的 [media] 扩展和 scripts/start-shim-media，并准备自己的 current。生产 Shim 另在 /opt/shim/releases/REV 安装，不覆盖现役 /opt/shim/shim.py、shim_rules.json 和 venv。服务用户不可写入版本目录；首次安装后更新 current 请用同文件系统的临时软链和原子 rename。
+   每个测试单元使用独立版本目录和 current 链接。二进制和脚本由发布用户持有，服务用户只读。
 
 2. 参照 configs/shim.env.example 准备 /etc/shim/shim-canary.env，将 SHIM_RULES_PATH 指向 /opt/shim-canary/shim_rules.json，SHIM_HOST=127.0.0.1、SHIM_PORT=18080（以核对后的空闲端口为准）。为每个模型提供已验证的显式 `backend_bindings`，再审查模型映射、能力、Responses 工具和历史路由；只有旧全局规则的配置会被 Rust 拒绝启动。热更新规则用同目录临时文件原子替换，生产规则和凭据由发布系统下发。
 
@@ -53,7 +43,7 @@ Rust 使用一个进程和按 CPU 预算设置的 `SHIM_RUNTIME_THREADS`，默�
 
 模板预算为图片 16 / 视频 4 并发，队列 8 / 2；24 逻辑 CPU 的时间上限，内存软限 3 GiB、硬限 5 GiB，两个队列临时盘配额 4 / 8 GiB，预留相应可用磁盘和余量。启动前核对机器及 cgroup 限额。GLM 抽帧参考产物保持关闭；Dynamo adapter 已入仓，未接现役入口：需可信会话、历史和 SSE 用量投影后再接线。详见 [后端契约](backend-contract.md)。
 
-新版 Python 媒体 Worker 默认启用本机图片和视频缓存：两类共用每台 128 GiB 上限，默认目录为 `<spool>/image-cache`，在与临时 spool 相同的本地文件系统上；用目录配额管理，不必重分区。缓存目录仅 Worker 用户可读写（0700），生产与候选请分别配置；缓存容量按目录计算，同一节点启用多个目录时要拆分总预算。只缓存成功的 Worker 结果：静态图片仅存改动过的输出；视频包括转码结果和通过校验的原生视频。原生视频命中后仍可按现有协议返回 204。默认首次处理后保留 24 小时；每次有效命中把到期时间重设为命中时间加 24 小时，并更新 LRU。已过期的条目不会被重新激活。跨媒体类型、调用方作用域、处理策略版本或 MIME 不共用。更改编解码器产物或校验语义时，升级媒体策略版本以隔离旧结果。
+新版 Python 媒体 Worker 默认启用本机图片和视频缓存：两类共用每台 128 GiB 上限，默认目录为 `<spool>/image-cache`，在与临时 spool 相同的本地文件系统上；用目录配额管理，不必重分区。缓存目录仅 Worker 用户可读写（0700），生产与候选请分别配置；缓存容量按目录计算，同一节点启用多个目录时要拆分总预算。只缓存成功的 Worker 结果：静态图转码后保存输出文件，直传图保存校验凭据并复用原始字节；视频包括转码结果和通过校验的原生视频。原生视频命中后仍可按现有协议返回 204。默认首次处理后保留 24 小时；每次有效命中把到期时间重设为命中时间加 24 小时，并更新 LRU。已过期的条目不会被重新激活。跨媒体类型、调用方作用域、处理策略版本或 MIME 不共用。更改编解码器产物或校验语义时，升级媒体策略版本以隔离旧结果。
 
 容量不足时先清过期，再按最近使用时间分批淘汰，写入新条目后仍留至少 10% 的配额空间；不会从目录遍历或全表排序挑选旧图。正在读取的项跳过。磁盘剩余空间低于 16 GiB 时跳过新写入，缓存不可用时走原处理路径。缓存用量按文件分配与估计索引开销计算。临时 spool 另占空间，磁盘硬限制由文件系统配额控制。通过 `/image/health` 检查 `disk_cache_*` 的命中、容量、淘汰、超时和写入计数。可设置 `SHIM_MEDIA_IMAGE_CACHE_MAX_BYTES=0` 停用；停用不删除现存缓存，清理时应先停用并确认目录没有 Worker 使用。
 

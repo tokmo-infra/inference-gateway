@@ -302,7 +302,7 @@ async fn sliding_expiry_only_on_authorized_access_and_no_resurrection() {
                 local
                     .db
                     .query_row("SELECT expires FROM conversations", [], |r| r.get(0))
-                    .map_err(db_error)
+                    .map_err(ApiError::from)
             })
             .await
             .unwrap()
@@ -313,7 +313,7 @@ async fn sliding_expiry_only_on_authorized_access_and_no_resurrection() {
                 local
                     .db
                     .execute("UPDATE conversations SET expires=?", [expiry])
-                    .map_err(db_error)
+                    .map_err(ApiError::from)
             })
             .await
             .unwrap();
@@ -364,7 +364,7 @@ async fn sliding_expiry_only_on_authorized_access_and_no_resurrection() {
         .with_local(|local| {
             local.db.query_row(
         "SELECT (SELECT count(*) FROM conversations),(SELECT count(*) FROM conversation_entries)",
-        [], |r| Ok((r.get(0)?,r.get(1)?))).map_err(db_error)
+        [], |r| Ok((r.get(0)?,r.get(1)?))).map_err(ApiError::from)
         })
         .await
         .unwrap();
@@ -395,7 +395,7 @@ async fn byte_budget_rejects_append_atomically_and_requires_strict_local() {
             local
                 .db
                 .execute("UPDATE conversations SET bytes=?", [near_limit])
-                .map_err(db_error)
+                .map_err(ApiError::from)
         })
         .await
         .unwrap();
@@ -416,6 +416,6 @@ async fn byte_budget_rejects_append_atomically_and_requires_strict_local() {
     assert_eq!(pending.persist(&response).await.unwrap_err().status, 413);
     let state: (i64, i64, bool, i64) = cluster.with_local(|local| local.db.query_row(
         "SELECT revision,bytes,binding_scope IS NULL,(SELECT count(*) FROM conversation_entries) FROM conversations", [],
-        |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).map_err(db_error)).await.unwrap();
+        |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).map_err(ApiError::from)).await.unwrap();
     assert_eq!(state, (0, near_limit, true, 1));
 }

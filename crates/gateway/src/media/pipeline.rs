@@ -8,7 +8,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-type Converted = Result<(String, String, bool)>;
+type Converted = Result<(String, String, bool, Option<Reservation>)>;
 type Saved = (Converted, Arc<Reservation>);
 
 // At most three quarters of the configured workers may be borrowed for
@@ -82,7 +82,7 @@ impl<'a> Window<'a> {
         &mut self,
         tail: &[Candidate],
         body: &Value,
-        profile: &'static str,
+        profile: &'a ImageRoute,
         bounded: bool,
         reservation: &mut Reservation,
     ) {
@@ -167,16 +167,17 @@ impl<'a> Window<'a> {
                             offset,
                             scope,
                             &path,
-                            profile,
+                            profile.select(&mime, &input[offset..]),
                             bare,
                             Some(&lease),
+                            None,
                         )
                         .await;
                     drop(input);
                     drop(permit);
                     // Ordered results can wait behind a slow earlier image. Retain
                     // only the actual output charge once all blocking work is done.
-                    let used = result.as_ref().map_or(0, |(_, data, _)| data.capacity());
+                    let used = result.as_ref().map_or(0, |(_, data, _, _)| data.capacity());
                     if used <= charge
                         && let Some(r) = Arc::get_mut(&mut lease)
                     {
@@ -194,7 +195,7 @@ impl<'a> Window<'a> {
         primary: impl Future<Output = Converted>,
         tail: &[Candidate],
         body: &Value,
-        profile: &'static str,
+        profile: &'a ImageRoute,
         bounded: bool,
         reservation: &mut Reservation,
     ) -> Converted {

@@ -1,16 +1,17 @@
 //! Standalone K3 native Chat dialect, independent of the K3.1 Router policy.
 use crate::config::{Binding, Target};
-use crate::error::ApiError;
+use crate::error::{ApiError, invalid};
 use serde_json::{Map, Value, json};
 
 pub const PROFILE: &str = "kimi-k3-legacy-chat-v1";
-pub const MODEL: &str = "kimi-k3";
+#[cfg(test)]
+const MODEL: &str = "kimi-k3";
 
 pub fn selected(model: &str, binding: &Binding) -> bool {
-    model == MODEL
+    binding.contract(model).adapter == super::Adapter::LegacyChat
         && binding.profile == PROFILE
         && binding.target == Target::Legacy
-        && binding.id.as_deref() == Some(MODEL)
+        && binding.id.as_deref() == Some(model)
         && binding.model_family.as_deref() == Some("generic")
 }
 
@@ -36,10 +37,10 @@ pub fn apply(body: &mut Map<String, Value>) -> Result<(), ApiError> {
         || nested == Some("none")
         || kwargs.is_some_and(|v| v["thinking"] == false || v["enable_thinking"] == false);
     if off && kwargs.is_some_and(|v| !v.is_object()) {
-        return Err(ApiError::invalid(
+        return invalid(
             "chat_template_kwargs",
             "Expected an object for the thinking switch.",
-        ));
+        );
     }
     if consume_thinking {
         body.remove("thinking");

@@ -17,14 +17,17 @@ from aiohttp import web, ClientSession, UnixConnector
 from aiohttp.test_utils import TestServer
 from PIL import Image, ImageDraw
 
-from shim import shim
-from shim_media.codec import still, ds_span
-from shim_media.media_formats import (DEEPSEEK_INPUT, DEEPSEEK_DECODE_MEMORY,
-    DEEPSEEK_QUEUE_SECONDS, IMAGE_LIMIT, upload_digest)
-from shim_media.media_service import Service, Job, deepseek_decode_bytes
-from test_backend_handoff import worker
-from test_rust_http import RustClient
-from test_rust_runtime import rust_environment, binding  # noqa: F401
+from test_still_compat import still
+IMAGE_LIMIT = 4 << 20
+DEEPSEEK_DECODE_MEMORY = 2 << 30
+
+def ds_span(w,h):
+    import math
+    scale = max(1, math.sqrt(295936/(w*h)))
+    return math.ceil(int(h*scale)/42)*(math.ceil(int(w*scale)/42)+1)+2
+
+from gateway_testkit import RustClient, binding, worker
+
 
 MODEL = 'deepseek-v4.1-flash-1017'
 
@@ -79,42 +82,6 @@ def test_extreme_aspect_ratio_is_checked_after_padding(size, tmp_path):
     assert out.stat().st_size <= IMAGE_LIMIT
 
 
-def test_source_pixel_resource_guard_precedes_full_decode(tmp_path):
-    # Valid BMP header with no pixel payload: the resource check must not decode it.
-    path = tmp_path/'huge.bmp'
-    path.write_bytes(b'BM' + struct.pack('<IHHI', 54, 0, 0, 54) +
-        struct.pack('<IiiHHIIiiII', 40, 10001, 10000, 1, 24, 0, 0, 0, 0, 0, 0))
-    with pytest.raises(ValueError, match='media_source_pixels_exceeded'):
-        deepseek_decode_bytes(path, 'image/bmp')
-
-
-def test_weighted_decode_admission_releases_memory_without_starving_small_jobs(tmp_path):
-    async def run():
-        svc = Service(argparse.Namespace(kind='image', workers=3, queue=8), tmp_path)
-        active = []
-        async def convert(job):
-            active.append((job.key, svc.decode_bytes))
-            assert svc.decode_bytes <= DEEPSEEK_DECODE_MEMORY
-            await asyncio.sleep(.02)
-            svc.finish(job, 200, 'image/jpeg')
-        svc.convert = convert
-        jobs = []
-        for i, amount in enumerate((3*DEEPSEEK_DECODE_MEMORY//4, 3*DEEPSEEK_DECODE_MEMORY//4, 1)):
-            job = Job(str(i), 'image/png', tmp_path, time.monotonic()+DEEPSEEK_QUEUE_SECONDS,
-                0, time.monotonic(), 'deepseek', 'a'*64, decode_bytes=amount)
-            jobs.append(job);svc.queue.append(job)
-        tasks = [asyncio.create_task(svc.worker()) for _ in range(3)]
-        try:
-            await asyncio.wait_for(asyncio.gather(*(j.done.wait() for j in jobs)), 2)
-            await asyncio.sleep(0)
-            assert [key for key, _ in active] == ['0', '2', '1']
-            assert svc.decode_bytes == 0 and svc.running == 0
-        finally:
-            for task in tasks:task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-    asyncio.run(run())
-
-
 def parts(api, sources):
     result = []
     for i, (mime, encoded) in enumerate(sources):
@@ -150,7 +117,6 @@ def test_actual_rust_three_protocols_large_input_and_fresh_worker_history(rust_e
         async with TestServer(app) as upstream:
             rules={'model_routes':{MODEL:str(upstream.make_url('/')).rstrip('/')},
                 'backend_bindings':{MODEL:binding('dynamo-contract')}}
-            monkeypatch.setattr(shim,'rules',lambda:rules)
             monkeypatch.setenv('SHIM_MEDIA_ENABLE','1')
             sources=[('image/png',base64.b64encode(originals[0].read_bytes()).decode()),
                      ('image/bmp',base64.b64encode(originals[1].read_bytes()).decode())]
@@ -162,7 +128,7 @@ def test_actual_rust_three_protocols_large_input_and_fresh_worker_history(rust_e
                 with tempfile.TemporaryDirectory(dir='/tmp') as temp:
                     async with worker(Path(temp)) as sock:
                         monkeypatch.setenv('SHIM_MEDIA_SOCKET',sock)
-                        async with RustClient({}) as client:
+                        async with RustClient(rules) as client:
                             for api in ('chat/completions','responses','messages'):
                                 key='input' if api=='responses' else 'messages'
                                 for count in (6,7,8):

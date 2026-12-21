@@ -1,4 +1,4 @@
-use crate::error::ApiError;
+use crate::error::{ApiError, invalid};
 use serde_json::{Value, json};
 
 /// Explicit public Responses controls, captured before applying model policy.
@@ -116,10 +116,10 @@ pub(crate) fn omit_builtin_tool_limit_for_client_functions(
             .as_u64()
             .is_some_and(|n| (1..=u64::from(u32::MAX)).contains(&n))
     {
-        return Err(ApiError::invalid(
+        return invalid(
             "max_tool_calls",
             "Expected a positive integer no greater than 4294967295, or null.",
-        ));
+        );
     }
     obj.remove("max_tool_calls");
     Ok(())
@@ -141,16 +141,16 @@ fn unwrap_function(value: &mut Value, path: &str) -> Result<(), ApiError> {
     names.sort();
     for key in names {
         if key == "function" {
-            return Err(ApiError::invalid(
+            return invalid(
                 format!("{path}.function"),
                 "Unexpected second function wrapper.",
-            ));
+            );
         }
         if obj.get(key).is_some_and(|old| old != &nested[key]) {
-            return Err(ApiError::invalid(
+            return invalid(
                 format!("{path}.{key}"),
                 "Conflicting nested and top-level function fields.",
-            ));
+            );
         }
         obj.entry(key.clone())
             .or_insert_with(|| nested[key].clone());

@@ -1,4 +1,5 @@
 use super::*;
+use crate::protocol::sse::{Frames, Framing};
 use std::collections::VecDeque;
 const MAX_EVENT: usize = 32 * 1024 * 1024;
 const MAX_TOTAL_ARGUMENTS: usize = 64 * 1024 * 1024;
@@ -24,6 +25,10 @@ struct Queued {
     size: usize,
 }
 
+enum Output {
+    Wire,
+    Project(Vec<(Vec<String>, Value)>),
+}
 pub struct ToolStream {
     adapter: ToolAdapter,
     calls: HashMap<String, Call>,
@@ -34,8 +39,7 @@ pub struct ToolStream {
     closed: bool,
     held: VecDeque<Queued>,
     held_bytes: usize,
-    pending: Vec<u8>,
-    scan: usize,
+    pending: Frames,
 }
 fn canonical(value: &Value) -> Value {
     match value {
@@ -82,16 +86,15 @@ impl ToolStream {
             closed: false,
             held: VecDeque::new(),
             held_bytes: 0,
-            pending: Vec::new(),
-            scan: 0,
+            pending: Frames::default(),
         }
     }
     fn start_call(&mut self, event: &Value) -> Result<Option<String>> {
-        let item = field(event, "item");
-        if field(item, "type") != "function_call" {
+        let item = &event["item"];
+        if item["type"] != "function_call" {
             return Ok(None);
         }
-        let alias = field(item, "name").as_str().unwrap_or_default();
+        let alias = item["name"].as_str().unwrap_or_default();
         let Some(spec) = self.adapter.specs.get(alias) else {
             if alias.starts_with("rt_") && !self.adapter.plain.contains(alias) {
                 return Err(bad_stream());
@@ -101,14 +104,12 @@ impl ToolStream {
         if !self.adapter.active.contains(alias) {
             return Err(bad_stream());
         }
-        let id = field(item, "id")
+        let id = item["id"]
             .as_str()
             .filter(|s| !s.is_empty())
             .ok_or_else(bad_stream)?
             .to_owned();
-        let index = field(event, "output_index")
-            .as_i64()
-            .ok_or_else(bad_stream)?;
+        let index = event["output_index"].as_i64().ok_or_else(bad_stream)?;
         if self.calls.contains_key(&id)
             || self.indices.contains_key(&index)
             || self.calls.len() >= 256
@@ -195,10 +196,7 @@ impl ToolStream {
         if self.terminal {
             return Err(bad_stream());
         }
-        let kind = field(&event, "type")
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
+        let kind = event["type"].as_str().unwrap_or_default().to_owned();
         if kind == "response.output_item.added" {
             if let Some(id) = self.start_call(&event)? {
                 if self.calls[&id].spec.kind == "local_shell" {
@@ -216,7 +214,7 @@ impl ToolStream {
                         return Err(bad_stream());
                     }
                     if kind.ends_with(".delta") {
-                        let delta = field(&event, "delta").as_str().ok_or_else(bad_stream)?;
+                        let delta = event["delta"].as_str().ok_or_else(bad_stream)?;
                         let state = self.calls.get_mut(&id).unwrap();
                         if state.final_args.is_some() {
                             return Err(bad_stream());
@@ -230,7 +228,7 @@ impl ToolStream {
                         self.argument_bytes += delta.len();
                         return Ok(vec![]);
                     }
-                    return self.finish_arguments(&id, field(&event, "arguments"));
+                    return self.finish_arguments(&id, &event["arguments"]);
                 }
                 if event.get("name").is_some() {
                     event["name"] = json!(self.calls[&id].spec.name);
@@ -240,12 +238,11 @@ impl ToolStream {
                 }
             }
         } else if kind == "response.output_item.done" {
-            let item = field(&event, "item");
+            let item = &event["item"];
             let id = self.state_id(&event)?;
             if id.is_none()
-                && item
-                    .get("name")
-                    .and_then(Value::as_str)
+                && item["name"]
+                    .as_str()
                     .is_some_and(|s| self.adapter.specs.contains_key(s))
             {
                 return Err(bad_stream());
@@ -256,12 +253,12 @@ impl ToolStream {
                     || !item.is_object()
                     || ["id", "call_id", "name", "type"]
                         .iter()
-                        .any(|k| field(item, k) != field(&state.item, k))
+                        .any(|k| &item[k] != &state.item[k])
                 {
                     return Err(bad_stream());
                 }
                 let mut extra = if matches!(state.spec.kind.as_str(), "custom" | "local_shell") {
-                    self.finish_arguments(&id, field(item, "arguments"))?
+                    self.finish_arguments(&id, &item["arguments"])?
                 } else {
                     vec![]
                 };
@@ -294,7 +291,7 @@ impl ToolStream {
                     if !item.is_object() {
                         return Err(bad_stream());
                     }
-                    let id = field(item, "id").as_str().unwrap_or_default();
+                    let id = item["id"].as_str().unwrap_or_default();
                     if let Some(state) = self.calls.get(id) {
                         if !seen.insert(id.to_owned())
                             || state.signature.as_ref() != Some(&signature(item))
@@ -302,10 +299,9 @@ impl ToolStream {
                             return Err(bad_stream());
                         }
                     } else if matches!(
-                        field(item, "type").as_str(),
+                        item["type"].as_str(),
                         Some("custom_tool_call" | "local_shell_call")
-                    ) || field(item, "type") == "function_call"
-                        && !field(item, "namespace").is_null()
+                    ) || item["type"] == "function_call" && !item["namespace"].is_null()
                     {
                         return Err(bad_stream());
                     }
@@ -315,7 +311,10 @@ impl ToolStream {
                 }
             }
             self.terminal = true;
-            if matches!(kind.as_str(), "response.failed" | "error") {
+            if matches!(
+                kind.as_str(),
+                "response.incomplete" | "response.failed" | "error"
+            ) {
                 for state in self.calls.values_mut() {
                     state.deferred_ready = true;
                 }
@@ -323,13 +322,17 @@ impl ToolStream {
         }
         Ok(vec![Event::Ready(event)])
     }
-    fn encode(&mut self, mut event: Value, metadata: &[String]) -> Vec<u8> {
-        let kind = field(&event, "type").as_str().map(str::to_owned);
+    fn encode(&mut self, mut event: Value, metadata: &[String], sink: &mut Output) -> Vec<u8> {
+        let kind = event["type"].as_str().map(str::to_owned);
         if event.get("sequence_number").is_some()
             || kind.as_ref().is_some_and(|s| s.starts_with("response."))
         {
             event["sequence_number"] = json!(self.sequence);
             self.sequence += 1;
+        }
+        if let Output::Project(items) = sink {
+            items.push((metadata.to_vec(), event));
+            return Vec::new();
         }
         let mut lines = metadata.to_vec();
         if let Some(kind) = kind {
@@ -338,18 +341,23 @@ impl ToolStream {
         lines.push(format!("data: {}", serde_json::to_string(&event).unwrap()));
         (lines.join("\n") + "\n\n").into_bytes()
     }
-    fn queue(&mut self, events: Vec<Event>, metadata: Vec<String>) -> Result<Vec<u8>> {
+    fn queue(
+        &mut self,
+        events: Vec<Event>,
+        metadata: Vec<String>,
+        sink: &mut Output,
+    ) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         for event in events {
-            if self.held.is_empty() {
-                if let Event::Ready(value) = event {
-                    out.extend(self.encode(value, &metadata));
-                    continue;
-                }
+            if self.held.is_empty()
+                && let Event::Ready(value) = event
+            {
+                out.extend(self.encode(value, &metadata, sink));
+                continue;
             }
             let size = match &event {
                 Event::Deferred(_) => MAX_ARGUMENT,
-                Event::Ready(v) => serde_json::to_vec(v).unwrap().len(),
+                Event::Ready(v) => crate::protocol::sse::json_len(v),
             };
             self.held_bytes += size;
             if self.held_bytes > MAX_EVENT {
@@ -362,10 +370,10 @@ impl ToolStream {
             });
         }
         while let Some(first) = self.held.front() {
-            if let Event::Deferred(id) = &first.event {
-                if !self.calls[id].deferred_ready {
-                    break;
-                }
+            if let Event::Deferred(id) = &first.event
+                && !self.calls[id].deferred_ready
+            {
+                break;
             }
             let first = self.held.pop_front().unwrap();
             self.held_bytes -= first.size;
@@ -374,12 +382,12 @@ impl ToolStream {
                 Event::Deferred(id) => self.calls.get_mut(&id).unwrap().deferred_event.take(),
             };
             if let Some(event) = event {
-                out.extend(self.encode(event, &first.metadata));
+                out.extend(self.encode(event, &first.metadata, sink));
             }
         }
         Ok(out)
     }
-    fn frame(&mut self, raw: &[u8]) -> Result<Vec<u8>> {
+    fn frame(&mut self, raw: &[u8], sink: &mut Output) -> Result<Vec<u8>> {
         let text = std::str::from_utf8(raw).map_err(|_| bad_stream())?;
         let mut data = Vec::new();
         let mut extra = Vec::new();
@@ -394,6 +402,10 @@ impl ToolStream {
             }
         }
         if data.is_empty() {
+            if let Output::Project(items) = sink {
+                items.push((extra, Value::Null));
+                return Ok(vec![]);
+            }
             let mut out = raw.to_vec();
             out.extend(b"\n\n");
             return Ok(out);
@@ -403,6 +415,10 @@ impl ToolStream {
             if !self.terminal || !self.held.is_empty() {
                 return Err(bad_stream());
             }
+            if let Output::Project(items) = sink {
+                items.push((vec![], json!("[DONE]")));
+                return Ok(vec![]);
+            }
             return Ok(b"data: [DONE]\n\n".to_vec());
         }
         let event: Value = serde_json::from_str(&payload).map_err(|_| bad_stream())?;
@@ -410,61 +426,84 @@ impl ToolStream {
             return Err(bad_stream());
         }
         let events = self.translate(event)?;
-        self.queue(events, extra)
+        self.queue(events, extra, sink)
     }
     pub fn feed(&mut self, chunk: &[u8], final_chunk: bool) -> Result<Vec<u8>> {
+        self.feed_to(chunk, final_chunk, &mut Output::Wire)
+    }
+    pub(crate) fn project(
+        &mut self,
+        chunk: &[u8],
+        eof: bool,
+        p: &mut crate::protocol::stream::Projector,
+    ) -> Result<std::result::Result<Vec<u8>, crate::protocol::stream::ProtocolFailure>> {
+        let mut sink = Output::Project(Vec::new());
+        self.feed_to(chunk, eof, &mut sink)?;
+        let Output::Project(events) = sink else {
+            unreachable!()
+        };
+        // Retain the projector's normalized batch ceiling without rebuilding an SSE byte stream.
+        let mut remaining = p.frame_limit();
+        for (lines, value) in &events {
+            let metadata: usize = lines.iter().map(|line| line.len() + 1).sum();
+            let size = metadata
+                + if value.is_null() {
+                    1
+                } else if value == "[DONE]" {
+                    14
+                } else {
+                    8 + value["type"].as_str().map_or(0, |t| t.len() + 8)
+                        + crate::protocol::sse::json_len(value)
+                };
+            let Some(next) = remaining.checked_sub(size) else {
+                return Ok(Err(crate::protocol::stream::ProtocolFailure(
+                    "backend event exceeded buffer limit",
+                )));
+            };
+            remaining = next;
+        }
+        Ok((|| {
+            let mut bytes = Vec::new();
+            for (lines, value) in events {
+                let metadata = lines
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|s| {
+                        s.starts_with(':')
+                            || s.starts_with("id:")
+                            || s.starts_with("retry:")
+                            || matches!(*s, "id" | "retry")
+                    })
+                    .collect();
+                let kind = value["type"].as_str().unwrap_or_default().trim().to_owned();
+                bytes.extend(p.project_value(
+                    &kind,
+                    (!value.is_null()).then_some(value),
+                    metadata,
+                )?);
+            }
+            if eof {
+                bytes.extend(p.feed(&[], true)?);
+            }
+            Ok(bytes)
+        })())
+    }
+    fn feed_to(&mut self, chunk: &[u8], final_chunk: bool, sink: &mut Output) -> Result<Vec<u8>> {
         if self.closed {
             return Err(bad_stream());
         }
-        self.pending.extend_from_slice(chunk);
-        let mut out = Vec::new();
-        let mut consumed = 0;
-        while self.scan + 1 < self.pending.len() {
-            let rest = &self.pending[self.scan..];
-            let len = if rest.starts_with(b"\r\n\r\n") {
-                4
-            } else if rest.starts_with(b"\n\r\n") {
-                3
-            } else if rest.starts_with(b"\r\n\n") {
-                3
-            } else if rest.starts_with(b"\n\n") {
-                2
-            } else {
-                0
-            };
-            if len == 0 {
-                if rest.len() < 4 && matches!(rest[0], b'\r' | b'\n') {
-                    break;
-                }
-                self.scan += 1;
-                continue;
-            }
-            if self.scan - consumed > MAX_EVENT {
-                return Err(bad_stream());
-            }
-            let frame = self.pending[consumed..self.scan].to_vec();
-            if !frame.is_empty() {
-                out.extend(self.frame(&frame)?);
-            }
-            self.scan += len;
-            consumed = self.scan;
-        }
-        if consumed > 0 {
-            self.pending.drain(..consumed);
-            self.scan -= consumed;
-        }
-        if self.pending.len() > MAX_EVENT {
-            return Err(bad_stream());
-        }
+        let mut pending = std::mem::take(&mut self.pending);
+        let result = pending.feed(chunk, Framing::Tools, MAX_EVENT, bad_stream, |frame| {
+            self.frame(frame, sink)
+        });
+        self.pending = pending;
+        let out = result?;
         if final_chunk {
             self.closed = true;
-            if self.pending.iter().any(|b| !b.is_ascii_whitespace())
-                || !self.terminal
-                || !self.held.is_empty()
-            {
+            if !self.pending.is_blank() || !self.terminal || !self.held.is_empty() {
                 return Err(bad_stream());
             }
-            self.pending.clear();
+            self.pending = Frames::default();
         }
         Ok(out)
     }

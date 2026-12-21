@@ -2,10 +2,10 @@
 
 ## 当前规则
 
-DeepSeek Flash 新 binding 使用 `profile=performance-default-v1`。策略只在 Shim 的模型层执行，Router / Dynamo 负责协议承载与引擎执行。Rust 转发入口与 Python 回退入口使用同一规则；K31 保持 `official-first-v1`。`compat-v1` 保留旧回放语义，已有绑定不会因二进制更新而自动切换。
+DeepSeek Flash 新 binding 使用 `profile=performance-default-v1`。策略只在 Shim 的模型层执行，Router / Dynamo 负责协议承载与引擎执行。K31 保持 `official-first-v1`。`compat-v1` 保留旧回放语义，已有绑定不会因二进制更新而自动切换。
 
 - 客户没有指定采样或思考控制时，采用候选性能采样：thinking 缺省开启、temperature=.1、top_p=1。工具定义、历史、输出上限和停止条件保留。这是本服务为性能选择的采样默认值，官方 thinking 模式另有默认值。
-- 客户指定 temperature、top_p、penalty、seed、top_k/min_p、思考模式、effort 或思考预算等任一控制时，整组退出性能档，避免只指定 top_p 却被隐含性能温度覆盖。显式0和null不会按未传处理；仅 reasoning.summary、输出 schema、工具定义不触发退出。
+- 客户指定 temperature、top_p、penalty、seed、top_k/min_p、思考模式、effort 或思考预算等任一控制时，整组退出性能档，避免只指定 top_p 却被隐含性能温度覆盖。显式0和null不会按未传处理；输出 schema 和工具定义本身不触发退出。Responses 中传入 reasoning 对象（包括仅包含 summary 的对象）会启用显式策略。
 - 显式控制按 Flash 官方规则：thinking 时 temperature=1，忽略 presence/frequency penalty，top_p 缺省1、低于.95归一到.95；non-thinking 保留合法 temperature，缺省/null为1，top_p固定1。temperature范围0–2；Chat top_p须大于0，Responses/Messages可传0并按模式归一。非法类型/越界值在转发前拒绝。
 - effort 的 minimal→low、medium/xhigh→high、ultra→max。显式 thinking 模式优先；Messages adaptive按开启处理，budget_tokens和top_k按官方忽略。内部 Messages 用 adaptive 承载无预算的 thinking，避免原生 Anthropic enabled 强制预算校验。Dynamo Responses 的固定枚举没有max，Shim通过原生 template extension保留max等级，不降成high。
 - 官方没有明确覆盖的旧扩展仍保留线上语义，例如 Chat `reasoning_effort:null`关闭思考（显式 thinking 模式优先）。三种协议分别验证 null 的含义。

@@ -2,7 +2,7 @@
 mod grammar;
 pub(crate) mod optional_hosted;
 mod streaming;
-use crate::error::ApiError;
+use crate::error::{ApiError, invalid};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -28,37 +28,27 @@ fn unsupported() -> ApiError {
     )
 }
 fn bad_stream() -> ApiError {
-    ApiError {
-        status: 502,
-        code: "responses_compatibility_error".into(),
-        message: "The upstream Responses tool stream is invalid or incomplete.".into(),
-        param: None,
-    }
+    ApiError::new(
+        502,
+        "responses_compatibility_error",
+        "The upstream Responses tool stream is invalid or incomplete.",
+    )
 }
-fn field<'a>(v: &'a Value, k: &str) -> &'a Value {
-    v.get(k).unwrap_or(&Value::Null)
-}
+
 fn name(v: &Value) -> Result<String> {
-    let s = v.as_str().ok_or_else(|| {
-        error(
-            "Tool and namespace names must contain 1-64 letters, digits, underscores or hyphens.",
-            "tools",
-            "invalid_value",
-        )
-    })?;
-    if s.is_empty()
-        || s.len() > 64
-        || !s
+    let name = v.as_str().unwrap_or_default();
+    if name.is_empty()
+        || name.len() > 64
+        || !name
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
     {
-        return Err(error(
-            "Tool and namespace names must contain 1-64 letters, digits, underscores or hyphens.",
+        return invalid(
             "tools",
-            "invalid_value",
-        ));
+            "Tool and namespace names must contain 1-64 letters, digits, underscores or hyphens.",
+        );
     }
-    Ok(s.into())
+    Ok(name.into())
 }
 fn fields(v: &Value, allowed: &[&str]) -> Result<()> {
     if v.as_object()
@@ -71,10 +61,9 @@ fn fields(v: &Value, allowed: &[&str]) -> Result<()> {
 fn shell_action(v: &Value, request: bool) -> Result<()> {
     let failure = || {
         if request {
-            error(
-                "local_shell action must be a complete exec action.",
+            ApiError::invalid(
                 "input",
-                "invalid_value",
+                "local_shell action must be a complete exec action.",
             )
         } else {
             bad_stream()
@@ -92,22 +81,22 @@ fn shell_action(v: &Value, request: bool) -> Result<()> {
         ],
     )
     .is_err()
-        || field(v, "type") != "exec"
-        || !field(v, "command")
+        || v["type"] != "exec"
+        || !v["command"]
             .as_array()
             .is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_string))
-        || !field(v, "env")
+        || !v["env"]
             .as_object()
             .is_some_and(|o| o.values().all(Value::is_string))
     {
         return Err(failure());
     }
     for key in ["user", "working_directory"] {
-        if !field(v, key).is_null() && !field(v, key).is_string() {
+        if !v[key].is_null() && !v[key].is_string() {
             return Err(failure());
         }
     }
-    if !field(v, "timeout_ms").is_null() && field(v, "timeout_ms").as_u64().is_none() {
+    if !v["timeout_ms"].is_null() && v["timeout_ms"].as_u64().is_none() {
         return Err(failure());
     }
     Ok(())
@@ -175,22 +164,17 @@ impl ToolAdapter {
         }
         let alias = spec.alias();
         if self.plain.contains(&alias) || self.specs.get(&alias).is_some_and(|old| old != &spec) {
-            return Err(error(
-                "Tool names conflict with the compatibility namespace.",
+            return invalid(
                 "tools",
-                "invalid_value",
-            ));
+                "Tool names conflict with the compatibility namespace.",
+            );
         }
         if !self.specs.contains_key(&alias) {
             self.charge(1024 + alias.len())?;
         }
         self.specs.insert(alias.clone(), spec);
         if active && !self.active.insert(alias.clone()) {
-            return Err(error(
-                "Duplicate tool definitions are not supported.",
-                "tools",
-                "invalid_value",
-            ));
+            return invalid("tools", "Duplicate tool definitions are not supported.");
         }
         Ok(alias)
     }
@@ -222,10 +206,10 @@ impl ToolAdapter {
         Ok(obj[key].clone())
     }
     pub fn restore_item(&self, item: &Value, partial: bool) -> Result<Value> {
-        if field(item, "type") != "function_call" {
+        if item["type"] != "function_call" {
             return Ok(item.clone());
         }
-        let alias = field(item, "name").as_str().unwrap_or_default();
+        let alias = item["name"].as_str().unwrap_or_default();
         let Some(spec) = self.specs.get(alias) else {
             if alias.starts_with("rt_") && !self.plain.contains(alias) {
                 return Err(bad_stream());
@@ -247,12 +231,12 @@ impl ToolAdapter {
             result["input"] = if partial {
                 json!("")
             } else {
-                self.decode(spec, field(item, "arguments"))?
+                self.decode(spec, &item["arguments"])?
             };
             result.as_object_mut().unwrap().remove("arguments");
         } else if spec.kind == "local_shell" {
             result["type"] = json!("local_shell_call");
-            result["action"] = self.decode(spec, field(item, "arguments"))?;
+            result["action"] = self.decode(spec, &item["arguments"])?;
             for k in ["arguments", "name", "namespace"] {
                 result.as_object_mut().unwrap().remove(k);
             }
@@ -269,15 +253,15 @@ impl ToolAdapter {
                 *item = self.restore_item(item, false)?;
             }
         }
-        if response.get("tools").is_some() {
-            if let Some(tools) = &self.original_tools {
-                response["tools"] = tools.clone();
-            }
+        if response.get("tools").is_some()
+            && let Some(tools) = &self.original_tools
+        {
+            response["tools"] = tools.clone();
         }
-        if response.get("tool_choice").is_some() {
-            if let Some(choice) = &self.original_choice {
-                response["tool_choice"] = choice.clone();
-            }
+        if response.get("tool_choice").is_some()
+            && let Some(choice) = &self.original_choice
+        {
+            response["tool_choice"] = choice.clone();
         }
         Ok(())
     }
@@ -288,43 +272,27 @@ impl ToolAdapter {
         ns_description: Option<&str>,
     ) -> Result<Vec<Value>> {
         if !tool.is_object() {
-            return Err(error(
-                "Each tool must be an object.",
-                "tools",
-                "invalid_value",
-            ));
+            return invalid("tools", "Each tool must be an object.");
         }
-        let kind = field(tool, "type").as_str().unwrap_or_default();
+        let kind = tool["type"].as_str().unwrap_or_default();
         if kind == "namespace" && namespace.is_none() {
             fields(tool, &["type", "name", "description", "tools"])?;
-            let ns = name(field(tool, "name"))?;
-            let tools = field(tool, "tools")
+            let ns = name(&tool["name"])?;
+            let tools = tool["tools"]
                 .as_array()
                 .filter(|t| !t.is_empty())
                 .ok_or_else(|| {
-                    error(
-                        "A namespace must contain a nonempty tools list.",
-                        "tools",
-                        "invalid_value",
-                    )
+                    ApiError::invalid("tools", "A namespace must contain a nonempty tools list.")
                 })?;
             if tool.get("description").is_some_and(|v| !v.is_string()) {
-                return Err(error(
-                    "Namespace description must be a string.",
-                    "tools",
-                    "invalid_value",
-                ));
+                return invalid("tools", "Namespace description must be a string.");
             }
             let mut result = Vec::new();
             for child in tools {
-                if !matches!(field(child, "type").as_str(), Some("function" | "custom")) {
+                if !matches!(child["type"].as_str(), Some("function" | "custom")) {
                     return Err(unsupported());
                 }
-                result.extend(self.convert_tool(
-                    child,
-                    Some(&ns),
-                    tool.get("description").and_then(Value::as_str),
-                )?);
+                result.extend(self.convert_tool(child, Some(&ns), tool["description"].as_str())?);
             }
             return Ok(result);
         }
@@ -337,20 +305,15 @@ impl ToolAdapter {
                     &["type", "name", "description", "parameters", "strict"],
                 )?;
                 if namespace.is_none() {
-                    let name = name(field(tool, "name"))?;
+                    let name = name(&tool["name"])?;
                     if !self.plain.insert(name.clone()) {
-                        return Err(error(
-                            "Duplicate tool definitions are not supported.",
-                            "tools",
-                            "invalid_value",
-                        ));
+                        return invalid("tools", "Duplicate tool definitions are not supported.");
                     }
                     if self.specs.contains_key(&name) {
-                        return Err(error(
-                            "Tool names conflict with the compatibility namespace.",
+                        return invalid(
                             "tools",
-                            "invalid_value",
-                        ));
+                            "Tool names conflict with the compatibility namespace.",
+                        );
                     }
                     return Ok(vec![tool.clone()]);
                 }
@@ -358,7 +321,7 @@ impl ToolAdapter {
             }
             "custom" => {
                 fields(tool, &["type", "name", "description", "format"])?;
-                validator = grammar::prepare(field(tool, "format")).map_err(|_| unsupported())?;
+                validator = grammar::prepare(&tool["format"]).map_err(|_| unsupported())?;
                 json!({"type":"function","parameters":{"type":"object","properties":{"input":{"type":"string"}},"required":["input"],"additionalProperties":false},"strict":true})
             }
             "local_shell" if namespace.is_none() => {
@@ -374,7 +337,7 @@ impl ToolAdapter {
         let original_name = if kind == "local_shell" {
             "local_shell".into()
         } else {
-            name(field(tool, "name"))?
+            name(&tool["name"])?
         };
         let alias = self.register(
             Spec {
@@ -390,13 +353,9 @@ impl ToolAdapter {
         }
         let description = match tool.get("description") {
             None => "",
-            Some(v) => v.as_str().ok_or_else(|| {
-                error(
-                    "Tool description must be a string.",
-                    "tools",
-                    "invalid_value",
-                )
-            })?,
+            Some(v) => v
+                .as_str()
+                .ok_or_else(|| ApiError::invalid("tools", "Tool description must be a string."))?,
         };
         let mut prefix = format!(
             "Tool {}{original_name}.",
@@ -427,13 +386,13 @@ impl ToolAdapter {
         if !item.is_object() {
             return Ok(());
         }
-        if !field(item, "type").is_null() && !field(item, "type").is_string() {
+        if !item["type"].is_null() && !item["type"].is_string() {
             return Err(unsupported());
         }
-        let kind = field(item, "type").as_str().unwrap_or_default().to_owned();
+        let kind = item["type"].as_str().unwrap_or_default().to_owned();
         match kind.as_str() {
             "function_call" | "custom_tool_call" | "local_shell_call" => {
-                let namespace = field(item, "namespace").clone();
+                let namespace = item["namespace"].clone();
                 if kind == "function_call" && namespace.is_null() {
                     return Ok(());
                 }
@@ -453,7 +412,7 @@ impl ToolAdapter {
                 let tool_name = if tool_kind == "local_shell" {
                     "local_shell".into()
                 } else {
-                    name(field(item, "name"))?
+                    name(&item["name"])?
                 };
                 item["name"] = json!(self.register(
                     Spec {
@@ -466,18 +425,14 @@ impl ToolAdapter {
                 item["type"] = json!("function_call");
                 item.as_object_mut().unwrap().remove("namespace");
                 if tool_kind == "custom" {
-                    if !field(item, "input").is_string() {
-                        return Err(error(
-                            "custom_tool_call input must be a string.",
-                            "input",
-                            "invalid_value",
-                        ));
+                    if !item["input"].is_string() {
+                        return invalid("input", "custom_tool_call input must be a string.");
                     }
                     let input = item.as_object_mut().unwrap().remove("input").unwrap();
                     item["arguments"] =
                         json!(serde_json::to_string(&json!({"input":input})).unwrap());
                 } else if tool_kind == "local_shell" {
-                    shell_action(field(item, "action"), true)?;
+                    shell_action(&item["action"], true)?;
                     let action = item.as_object_mut().unwrap().remove("action").unwrap();
                     item["arguments"] =
                         json!(serde_json::to_string(&json!({"action":action})).unwrap());
@@ -485,21 +440,16 @@ impl ToolAdapter {
             }
             "custom_tool_call_output" => item["type"] = json!("function_call_output"),
             "local_shell_call_output" => {
-                if !field(item, "output").is_string() {
-                    return Err(error(
-                        "local_shell_call_output output must be a string.",
-                        "input",
-                        "invalid_value",
-                    ));
+                if !item["output"].is_string() {
+                    return invalid("input", "local_shell_call_output output must be a string.");
                 }
-                if !field(item, "id").as_str().is_some_and(|s| !s.is_empty())
+                if !item["id"].as_str().is_some_and(|s| !s.is_empty())
                     || item.get("call_id").is_some()
                 {
-                    return Err(error(
-                        "local_shell_call_output requires its call identifier in id.",
+                    return invalid(
                         "input",
-                        "invalid_value",
-                    ));
+                        "local_shell_call_output requires its call identifier in id.",
+                    );
                 }
                 let id = item.as_object_mut().unwrap().remove("id").unwrap();
                 item["type"] = json!("function_call_output");
@@ -521,7 +471,7 @@ impl ToolAdapter {
                 "unsupported_parameter",
             ));
         }
-        let kind = field(choice, "type").as_str().unwrap_or_default();
+        let kind = choice["type"].as_str().unwrap_or_default();
         let mut candidates = Vec::new();
         if kind == "local_shell" {
             fields(choice, &["type"])?;
@@ -532,7 +482,7 @@ impl ToolAdapter {
             }
         } else if matches!(kind, "function" | "custom") {
             fields(choice, &["type", "name", "namespace"])?;
-            let name = name(field(choice, "name"))?;
+            let name = name(&choice["name"])?;
             for alias in &self.active {
                 let spec = &self.specs[alias];
                 let ns_match = choice
@@ -556,11 +506,10 @@ impl ToolAdapter {
             ));
         }
         if candidates.len() != 1 {
-            return Err(error(
-                "tool_choice must identify exactly one declared tool; specify its namespace when names are ambiguous.",
+            return invalid(
                 "tool_choice",
-                "invalid_value",
-            ));
+                "tool_choice must identify exactly one declared tool; specify its namespace when names are ambiguous.",
+            );
         }
         Ok(json!({"type":"function","name":candidates[0]}))
     }
@@ -583,11 +532,7 @@ pub(crate) fn prepare_with_history(
     history: HistorySupport,
 ) -> Result<(Option<ToolAdapter>, Vec<String>)> {
     if !body.is_object() {
-        return Err(error(
-            "Responses body must be an object.",
-            "",
-            "invalid_value",
-        ));
+        return invalid("", "Responses body must be an object.");
     }
     let mut adapter = ToolAdapter::new(body);
     let mut labels = std::collections::BTreeSet::new();
@@ -595,14 +540,14 @@ pub(crate) fn prepare_with_history(
     if let Some(tools) = body.get("tools").filter(|v| !v.is_null()) {
         let tools = tools
             .as_array()
-            .ok_or_else(|| error("tools must be a list.", "tools", "invalid_value"))?;
+            .ok_or_else(|| ApiError::invalid("tools", "tools must be a list."))?;
         let mut size = crate::transport::budget::JsonSize(0);
         serde_json::to_writer(&mut size, tools).map_err(|_| tool_capacity())?;
         adapter.charge(size.0)?;
         let mut converted = Vec::new();
         for tool in tools {
             converted.extend(adapter.convert_tool(tool, None, None)?);
-            if field(tool, "type") != "function" {
+            if tool["type"] != "function" {
                 labels.insert(format!(
                     "responses-tools:{}",
                     tool["type"].as_str().unwrap()
@@ -630,13 +575,12 @@ pub(crate) fn prepare_with_history(
                             "unsupported_tool",
                         ));
                     }
-                    let name = name(field(tool, "name"))?;
+                    let name = name(&tool["name"])?;
                     if adapter.specs.contains_key(&name) {
-                        return Err(error(
-                            "Tool names conflict with the compatibility namespace.",
+                        return invalid(
                             "input",
-                            "invalid_value",
-                        ));
+                            "Tool names conflict with the compatibility namespace.",
+                        );
                     }
                     adapter.charge(512 + name.len())?;
                     adapter.plain.insert(name);
@@ -646,7 +590,7 @@ pub(crate) fn prepare_with_history(
     }
     if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
         for item in input {
-            let kind = field(item, "type").as_str();
+            let kind = item["type"].as_str();
             if (history != HistorySupport::None
                 && matches!(
                     kind,
@@ -659,15 +603,14 @@ pub(crate) fn prepare_with_history(
                 continue;
             }
             let needs = matches!(
-                field(item, "type").as_str(),
+                item["type"].as_str(),
                 Some(
                     "custom_tool_call"
                         | "local_shell_call"
                         | "custom_tool_call_output"
                         | "local_shell_call_output"
                 )
-            ) || field(item, "type") == "function_call"
-                && !field(item, "namespace").is_null();
+            ) || item["type"] == "function_call" && !item["namespace"].is_null();
             adapter.convert_input(item)?;
             if needs {
                 changed = true;
@@ -679,31 +622,19 @@ pub(crate) fn prepare_with_history(
         let converted = if client_discovery && choice["type"] == "allowed_tools" {
             fields(choice, &["type", "mode", "tools"])?;
             if !matches!(choice["mode"].as_str(), Some("auto" | "required")) {
-                return Err(error(
-                    "Expected auto or required.",
-                    "tool_choice",
-                    "invalid_value",
-                ));
+                return invalid("tool_choice", "Expected auto or required.");
             }
             let choices = choice["tools"]
                 .as_array()
                 .filter(|xs| !xs.is_empty())
                 .ok_or_else(|| {
-                    error(
-                        "Expected a list of allowed tools.",
-                        "tool_choice",
-                        "invalid_value",
-                    )
+                    ApiError::invalid("tool_choice", "Expected a list of allowed tools.")
                 })?;
             let choices = choices
                 .iter()
                 .map(|entry| {
                     if !entry.is_object() {
-                        return Err(error(
-                            "Expected an allowed tool object.",
-                            "tool_choice",
-                            "invalid_value",
-                        ));
+                        return invalid("tool_choice", "Expected an allowed tool object.");
                     }
                     adapter.charge(512)?;
                     adapter.convert_choice(entry)

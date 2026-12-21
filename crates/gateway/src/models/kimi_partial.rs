@@ -1,4 +1,4 @@
-use crate::error::ApiError;
+use crate::error::{ApiError, invalid};
 use serde_json::{Value, json};
 
 /// Partial is an engine prompt continuation, never response-prefix stripping.
@@ -24,29 +24,29 @@ pub(super) fn normalize(body: &mut Value) -> Result<bool, ApiError> {
                 .get("tool_calls")
                 .is_some_and(|v| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty()))
         {
-            return Err(ApiError::invalid(
+            return invalid(
                 format!("messages.{index}.partial"),
                 "Partial requires a final assistant text message without tool calls.",
-            ));
+            );
         }
         if let Some(parts) = message["content"].as_array() {
             let mut text = String::new();
             for part in parts {
                 if part["type"] != "text" || !part["text"].is_string() {
-                    return Err(ApiError::invalid(
+                    return invalid(
                         format!("messages.{index}.content"),
                         "Partial requires text content.",
-                    ));
+                    );
                 }
                 text.push_str(part["text"].as_str().unwrap());
             }
             message["content"] = json!(text);
         }
         if !message["content"].is_string() {
-            return Err(ApiError::invalid(
+            return invalid(
                 format!("messages.{index}.content"),
                 "Partial requires text content.",
-            ));
+            );
         }
         partial = true;
     }
@@ -57,10 +57,10 @@ pub(super) fn normalize(body: &mut Value) -> Result<bool, ApiError> {
         .get("tool_choice")
         .is_some_and(|v| v != "auto" && v != "none")
     {
-        return Err(ApiError::invalid(
+        return invalid(
             "tool_choice",
             "Partial text continuation cannot require a tool call.",
-        ));
+        );
     }
     body["continue_final_message"] = json!(true);
     body["add_generation_prompt"] = json!(false);

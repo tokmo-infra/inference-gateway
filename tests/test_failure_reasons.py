@@ -7,9 +7,8 @@ import time
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
-from shim import shim
-from test_rust_http import RustClient
-from test_rust_runtime import binding, rust_environment  # noqa: F401
+
+from gateway_testkit import RustClient, binding
 
 
 async def records(client, count):
@@ -60,8 +59,7 @@ def test_local_and_upstream_reasons_are_preserved_privately(api, persistent, tmp
         async with TestServer(app) as upstream:
             rules = {'model_routes': {'kimi-k3.1-pro': str(upstream.make_url('/')).rstrip('/')},
                      'backend_bindings': {'kimi-k3.1-pro': {**binding(), 'profile': 'official-first-v1'}}}
-            monkeypatch.setattr(shim, 'rules', lambda: rules)
-            async with RustClient({}) as client:
+            async with RustClient(rules) as client:
                 client.reason_directory = directory
                 body = {'model': 'kimi-k3.1-pro', 'stream': False}
                 if api == 'responses':
@@ -155,10 +153,10 @@ def test_content_shape_distinguishes_router_failures_without_changing_requests(t
         app = web.Application()
         app.router.add_post('/v1/chat/completions', backend)
         async with TestServer(app) as upstream:
-            monkeypatch.setattr(shim, 'rules', lambda: {
+            rules = {
                 'model_routes': {'kimi-k3.1-pro': str(upstream.make_url('/')).rstrip('/')},
-                'backend_bindings': {'kimi-k3.1-pro': {**binding(), 'profile': 'official-first-v1'}}})
-            async with RustClient({}) as client:
+                'backend_bindings': {'kimi-k3.1-pro': {**binding(), 'profile': 'official-first-v1'}}}
+            async with RustClient(rules) as client:
                 client.reason_directory = directory
                 for i, (content, field, actual) in enumerate([
                     (None, 'messages[1].content', 'null'),
@@ -212,10 +210,13 @@ def reason_budget(tmp_path, monkeypatch, rust_environment):
     directory.mkdir(mode=0o700)
     monkeypatch.setenv('SHIM_FAILURE_REASON_DIR', str(directory))
     monkeypatch.setenv('SHIM_FAILURE_LOG_ENABLE', '0')
-    monkeypatch.setattr(shim, 'rules', lambda: {
+    rules = {
         'model_routes': {'model': 'http://127.0.0.1:9'},
         'backend_bindings': {'model': binding()},
-    })
+    }
+    path = tmp_path / 'rules.json'
+    path.write_text(json.dumps(rules))
+    monkeypatch.setenv('SHIM_RULES_PATH', str(path))
     return directory
 
 
@@ -236,7 +237,7 @@ def test_reason_budget_parsing_and_metrics(mib, reason_budget, monkeypatch):
     configured = {None: 1024, '1': 1, '32': 32, '1024': 1024}.get(mib, 0)
 
     async def run():
-        async with RustClient({}) as client:
+        async with RustClient() as client:
             await emit_failure(client)
             await budget_metrics(client, max_bytes=configured << 20, persistent=1,
                                  writer_available=int(configured != 0), written_total=int(configured != 0),
@@ -263,7 +264,7 @@ def test_reason_budget_preserves_overlimit_store_but_rotates_at_limit(
     over = preexisting_bytes > 32 << 20
 
     async def run():
-        async with RustClient({}) as client:
+        async with RustClient() as client:
             assert segment.stat().st_size == preexisting_bytes
             await emit_failure(client)
             await budget_metrics(client, max_bytes=32 << 20, writer_available=int(not over),

@@ -10,9 +10,7 @@ import tempfile
 from PIL import Image
 from imageio_ffmpeg import get_ffmpeg_exe
 
-from shim.shim_backend import prepare_backend_request
-from shim.shim_media_adapter import MediaAdapter
-from test_backend_handoff import config, IDENTITY, worker
+from gateway_testkit import capture_wire, worker
 
 
 def test_shim_to_router_loopback(monkeypatch, router_http):
@@ -37,20 +35,11 @@ def test_shim_to_router_loopback(monkeypatch, router_http):
             glm = {'stream': False, 'max_tokens': 32, 'messages': [{'role': 'user', 'content': [
                 {'type': 'video_url', 'video_url': {'url': video}}]}]}
             async with worker(root) as sock:
-                media = MediaAdapter(enabled=True, video=True, socket_path=sock)
-                await media.start(None)
-                try:
-                    return (
-                        await prepare_backend_request(kimi, 'chat/completions', config('router-contract',
-                            model='kimi-k3.1-pro', media_owner='worker', router_media_disabled=True),
-                            IDENTITY, [], media),
-                        await prepare_backend_request(ds, 'responses', config('router-contract'), IDENTITY, [], media),
-                        await prepare_backend_request(glm, 'chat/completions', config('router-contract',
-                            model='glm-5.3-flash', media_owner='worker', router_media_disabled=True),
-                            IDENTITY, [], media),
-                    )
-                finally:
-                    await media.stop(None)
+                return (
+                    await capture_wire(sock, 'kimi-k3.1-pro', 'chat/completions', kimi),
+                    await capture_wire(sock, 'deepseek-v4.1-flash-1017', 'responses', ds),
+                    await capture_wire(sock, 'glm-5.3-flash', 'chat/completions', glm),
+                )
 
     image = io.BytesIO()
     Image.new('RGB', (32, 32), 'blue').save(image, 'BMP')
@@ -58,16 +47,16 @@ def test_shim_to_router_loopback(monkeypatch, router_http):
     chat, resp, video = asyncio.run(prepared())
     for req in (chat, resp, video):
         start = len(router_http.calls)
-        status, data = harness.post('/v1/' + req.endpoint, req.body)
+        status, data = harness.post(req['path'], req['body'])
         assert status == 200, data
         calls = router_http.calls[start:]
         assert [c[0] for c in calls] == ['P', 'D']
         wire = calls[-1][3]
-        assert wire['model'] == req.body['model']
+        assert wire['model'] == req['body']['model']
         if req is chat:
             assert wire['temperature'] == 1.0
             part = wire['messages'][0]['content'][0]
-            assert part['image_url']['url'] == req.body['messages'][0]['content'][0]['image_url']['url']
+            assert part['image_url']['url'] == req['body']['messages'][0]['content'][0]['image_url']['url']
             assert part['image_url']['url'].startswith('data:image/png;base64,')
         elif req is resp:
             assert wire['temperature'] == 1.0
@@ -75,5 +64,5 @@ def test_shim_to_router_loopback(monkeypatch, router_http):
             assert wire['tool_choice'] == {'type': 'function', 'name': 'lookup'}
         else:
             part = wire['messages'][0]['content'][0]
-            assert part['video_url']['url'] == req.body['messages'][0]['content'][0]['video_url']['url']
+            assert part['video_url']['url'] == req['body']['messages'][0]['content'][0]['video_url']['url']
             assert part['video_url']['url'].startswith('data:video/mp4;base64,')

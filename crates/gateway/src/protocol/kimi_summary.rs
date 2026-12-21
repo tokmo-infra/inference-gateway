@@ -16,7 +16,7 @@ fn item(value: &mut Value) {
     {
         return;
     }
-    let Some(parts) = value.get("content").and_then(Value::as_array) else {
+    let Some(parts) = value["content"].as_array() else {
         return;
     };
     if parts.is_empty()

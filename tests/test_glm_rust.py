@@ -4,9 +4,8 @@ import copy
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
-from shim import glm_policy, shim
-from test_rust_http import RustClient
-from test_rust_runtime import rust_environment  # noqa: F401
+
+from gateway_testkit import RustClient
 
 
 @pytest.mark.parametrize('model', ['glm-5.3', 'glm-5.3-flash'])
@@ -27,11 +26,10 @@ def test_glm_controls_reject_before_dispatch_and_preserve_valid_fields(rust_envi
                 'target':'legacy','namespace':'glm-test','profile':'official-first-v1','version':'1',
                 'endpoints':[api],'media_owner':'backend','responses_history':'stateless',
                 'responses_effort_in_template':model=='glm-5.3'}}}
-            monkeypatch.setattr(shim,'rules',lambda:rules)
             base={'model':model,'stream':False,'temperature':.7,'top_p':.8}
             if api=='responses':base.update(input=[{'role':'developer','content':'system instruction'},{'role':'user','content':'OK'}],max_output_tokens=64)
             else:base.update(messages=[{'role':'user','content':'OK'}],max_tokens=64)
-            async with RustClient({}) as client:
+            async with RustClient(rules) as client:
                 controls=[{'thinking':{'type':'disabled'}},{'chat_template_kwargs':{'enable_thinking':False}}]
                 effort_key='reasoning_effort' if api=='chat/completions' else 'reasoning' if api=='responses' else 'output_config'
                 # Falling back to max must not override a conflicting template grade.
@@ -57,11 +55,7 @@ def test_glm_controls_reject_before_dispatch_and_preserve_valid_fields(rust_envi
                     assert wire['temperature']==.7 and wire['top_p']==.8
                     if effort == 'off':
                         assert 'effort:unsupported->max' in response.headers['x-shim-applied'].split(',')
-                    else:  # Only the Rust ingress normalizes unsupported grades.
-                        python_wire = copy.deepcopy(body)
-                        labels = glm_policy.apply(python_wire, api)
-                        assert ('glm:effort:none->low' in labels) == (effort == 'none')
-                        assert python_wire['chat_template_kwargs'] == wire['chat_template_kwargs']
+                    assert ('glm:effort:none->low' in response.headers['x-shim-applied'].split(',')) == (effort == 'none')
                     if api=='chat/completions':
                         assert wire[effort_key] == expected
                     elif api!='responses' or model!='glm-5.3':
@@ -84,8 +78,7 @@ def test_glm_native_backend_owns_media_urls(rust_environment, monkeypatch):
             for model in ('glm-5.3-flash','glm-5.3'):
                 rules['model_routes'][model]=str(upstream.make_url('/')).rstrip('/')
                 rules['backend_bindings'][model]={'target':'legacy','profile':'official-first-v1','version':'1','namespace':model,'media_owner':'backend','endpoints':['chat/completions']}
-            monkeypatch.setattr(shim,'rules',lambda:rules)
-            async with RustClient({}) as client:
+            async with RustClient(rules) as client:
                 body={'model':'glm-5.3-flash','messages':[{'role':'user','content':[{'type':'image_url','image_url':{'url':'https://example.invalid/fixture.png'}}]}]}
                 response=await client.post('/v1/chat/completions',json=body)
                 assert response.status==200,await response.text();await response.read()

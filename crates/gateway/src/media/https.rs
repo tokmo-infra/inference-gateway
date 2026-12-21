@@ -2,7 +2,7 @@
 use super::{Result, alias, error};
 use crate::error::ApiError;
 use crate::transport::bandwidth::Bandwidth;
-use http::{HeaderName, StatusCode, header};
+use http::{StatusCode, header};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use std::{
     net::{IpAddr, SocketAddr, ToSocketAddrs},
@@ -325,9 +325,9 @@ impl Fetcher {
                 .map(|s| alias(s.split(';').next().unwrap().trim()))
                 .filter(|mime| {
                     if video {
-                        super::kimi_video_type(mime) || mime == "application/octet-stream"
+                        super::kimi_video_type(mime) || mime == super::OPAQUE_MEDIA
                     } else {
-                        super::image_type(mime)
+                        super::image_type(mime) || mime == super::OPAQUE_MEDIA
                     }
                 })
                 .ok_or_else(|| error("unsupported_media_type", 415, path))?;
@@ -356,7 +356,7 @@ impl Fetcher {
             if video {
                 // An opaque CDN label is accepted only for an ISO media container.
                 // The isolated codec must decode and re-encode it before forwarding.
-                let mime = if mime == "application/octet-stream" && bytes.get(4..8) == Some(b"ftyp") {
+                let mime = if mime == super::OPAQUE_MEDIA && bytes.get(4..8) == Some(b"ftyp") {
                     "video/mp4".to_owned()
                 } else { mime };
                 if !super::kimi_video_type(&mime) || bytes.is_empty() {
@@ -427,6 +427,8 @@ fn fetch_timeout(path: &str, phase: &str) -> ApiError {
 pub(super) fn image_signature(mime: &str, bytes: &[u8]) -> bool {
     match mime {
         "image/bmp" => bytes.starts_with(b"BM"),
+        "image/tiff" => bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*"),
+        "image/vnd.microsoft.icon" => bytes.starts_with(&[0,0,1,0]) && bytes.len() >= 6 && bytes[4..6] != [0,0],
         "image/heic" | "image/heif" | "image/avif" => {
             let Some(size) = bytes.get(..4).and_then(|b| <[u8; 4]>::try_from(b).ok()) else { return false };
             let end = u32::from_be_bytes(size) as usize;
@@ -445,12 +447,7 @@ pub(super) fn image_signature(mime: &str, bytes: &[u8]) -> bool {
     }
 }
 
-fn one_header(headers: &http::HeaderMap, name: HeaderName) -> Option<&str> {
-    let values = headers.get_all(name);
-    let mut values = values.iter();
-    let first = values.next()?.to_str().ok()?;
-    values.next().is_none().then_some(first)
-}
+use crate::protocol::headers::single as one_header;
 
 #[cfg(test)]
 mod tests;

@@ -180,3 +180,13 @@ def router_http():
             yield cls
         finally:
             cls.doClassCleanups()
+
+
+@pytest.fixture
+def rust_environment(tmp_path, monkeypatch):
+    if not os.getenv('RUST_SHIM_BINARY'):
+        pytest.skip('set RUST_SHIM_BINARY to the compiled Rust gateway')
+    key = tmp_path / 'binding.key'
+    key.write_bytes(b'k' * 32)
+    monkeypatch.setenv('SHIM_BINDING_KEY_FILE', str(key))
+    monkeypatch.setenv('SHIM_BINDING_TENANT', 'test-tenant')

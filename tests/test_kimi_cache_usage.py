@@ -1,23 +1,21 @@
-"""Exercise actual HTTP JSON and SSE paths in Python and the deployed Rust binary."""
+"""Exercise actual HTTP JSON and SSE paths through the compiled Rust gateway."""
 import asyncio
 import json
 import os
 from types import SimpleNamespace
 import pytest
 from aiohttp import web
-from aiohttp.test_utils import TestClient, TestServer
-from shim import shim as server
-from shim.shim_cache_usage import cache_writes_from_headers, project_chat_cache_writes
-from shim.shim_projection import encode_event
+from aiohttp.test_utils import TestServer
 from test_router_http import configure, payload
 from test_dynamo_http import events
 
+from gateway_testkit import RustClient, encode_event
 
-@pytest.mark.parametrize('implementation', ['python', 'rust'])
+
 @pytest.mark.parametrize('stream', [False, True])
 @pytest.mark.parametrize('tiers', [(2048, 0), (0, 4096), (0, 0)])
-def test_measured_tiers_survive_chat_bridge(tmp_path, monkeypatch, implementation, stream, tiers):
-    if implementation == 'rust' and not os.getenv('RUST_SHIM_BINARY'):
+def test_measured_tiers_survive_chat_bridge(tmp_path, monkeypatch, stream, tiers):
+    if not os.getenv('RUST_SHIM_BINARY'):
         pytest.skip('requires compiled Rust gateway')
     original = dict(prompt_tokens=8192, completion_tokens=5, total_tokens=8197,
                     prompt_tokens_details=dict(cached_tokens=1024, cache_write_tokens=sum(tiers)))
@@ -40,12 +38,7 @@ def test_measured_tiers_survive_chat_bridge(tmp_path, monkeypatch, implementatio
         backend = web.Application(); backend.router.add_post('/v1/chat/completions', upstream)
         async with TestServer(backend) as endpoint:
             configure(tmp_path, monkeypatch, SimpleNamespace(url=str(endpoint.make_url('')).rstrip('/')))
-            if implementation == 'rust':
-                from test_rust_http import RustClient
-                client = RustClient({})
-            else:
-                client = TestClient(TestServer(server.create_app(), handler_cancellation=True))
-            async with client:
+            async with RustClient() as client:
                 body = payload('chat/completions', stream)
                 body['prompt_cache_options'] = dict(mode='implicit', ttl='1h' if tiers[1] else '5m')
                 body['stream_options'] = dict(include_usage=True)
@@ -68,31 +61,9 @@ def test_measured_tiers_survive_chat_bridge(tmp_path, monkeypatch, implementatio
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('a,b', [('-1','0'), ('+1','0'), ('','0'), ('1,2','0'), ('0','bad'),
-    ('18446744073709551615','1'), ('18446744073709551616','0')])
-def test_invalid_headers_do_not_invent_usage(a,b):
-    assert cache_writes_from_headers(dict(zip(
-        ['msh-usage-cache-write-tokens-5m', 'msh-usage-cache-write-tokens-1h'], [a,b]))) is None
-
-
-def test_missing_duplicate_and_inconsistent_measurements():
-    from multidict import CIMultiDict
-    assert cache_writes_from_headers({}) is None
-    h = CIMultiDict([('msh-usage-cache-write-tokens-5m','1'), ('msh-usage-cache-write-tokens-5m','1'),
-                     ('msh-usage-cache-write-tokens-1h','0')])
-    assert cache_writes_from_headers(h) is None
-    for value in [dict(usage=None), dict(usage=dict(prompt_tokens_details=dict(cache_write_tokens=True))),
-                  dict(usage=dict(prompt_tokens_details=dict(cache_write_tokens=0))),
-                  dict(error={}, usage=dict(prompt_tokens_details=dict(cache_write_tokens=2048)))]:
-        before = json.dumps(value)
-        project_chat_cache_writes(value, (2048,0))
-        assert json.dumps(value) == before
-
-
-@pytest.mark.parametrize('implementation', ['python', 'rust'])
 @pytest.mark.parametrize('stream', [False, True])
 @pytest.mark.parametrize('api', ['chat/completions', 'responses'])
-def test_cache_option_errors_name_the_field(tmp_path, monkeypatch, implementation, stream, api):
+def test_cache_option_errors_name_the_field(tmp_path, monkeypatch, stream, api):
     async def upstream(request):
         body = await request.json()
         assert body['prompt_cache_options'] == {'mode': 'manual', 'ttl': '2h'}
@@ -106,12 +77,7 @@ def test_cache_option_errors_name_the_field(tmp_path, monkeypatch, implementatio
         backend = web.Application(); backend.router.add_post('/v1/' + api, upstream)
         async with TestServer(backend) as endpoint:
             configure(tmp_path, monkeypatch, SimpleNamespace(url=str(endpoint.make_url('')).rstrip('/')))
-            if implementation == 'rust':
-                from test_rust_http import RustClient
-                client = RustClient({})
-            else:
-                client = TestClient(TestServer(server.create_app(), handler_cancellation=True))
-            async with client:
+            async with RustClient() as client:
                 body = payload(api, stream)
                 body['prompt_cache_options'] = {'mode': 'manual', 'ttl': '2h'}
                 reply = await client.post('/v1/' + api, json=body)

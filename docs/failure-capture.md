@@ -2,6 +2,12 @@
 
 Rust 统一入口默认开启，设 SHIM_FAILURE_LOG_ENABLE=0 可关闭原始留档。公网请求返回非 200 时记录，包括路由 404/405 和鉴权拒绝；HTTP 200 后发生的 SSE 失败或取消也保留。正常完成的 200 不落盘。请求若没到 Rust，需查 New API 或入口代理。仍由旧入口处理的流量不在本改动覆盖范围内。
 
+先看是否配置 `SHIM_SHARED_DIAGNOSTIC_DIR`。启用时，原文 raw 和摘要 reasons 共享每节点 32 GiB 的池，扣除同目录 `legacy-reserved-bytes` 记录的预留量。例如预留 10 GiB，实际可用 22 GiB。两个写入器各自从就绪队列批取最多 32 条，累计约 512 KiB 时提前提交，大条原文单独提交。每批在同一把跨进程锁里对账、处理过期、修复截断尾行并追加，只有超额时排序淘汰旧分段。空闲时每 30 秒维护一次。保留期为 7 天。
+
+管理口 `/metrics` 中 `shim_diagnostic_pool_{cap,reserved,effective,used}_bytes` 分别展示总额、预留、可用上限和最近一次对账的占用估计。使用共享池时两个单独写入器的 max_bytes 都指同一份总额，无需相加。
+
+未启用共享池时，默认按下表分别管理：
+
 | 每台节点独立目录 | 内容 | 容量 |
 | --- | --- | --- |
 | /var/log/shim-failure-reasons | 结构化摘要，按 request_id 与正文关联 | 1 GiB |

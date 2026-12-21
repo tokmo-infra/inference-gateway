@@ -1,13 +1,14 @@
 """Check the real HTTP handoff, including tenant isolation and ambiguous headers."""
 import asyncio
-from copy import deepcopy
+import json
 
 from aiohttp import web
-from aiohttp.test_utils import TestClient, TestServer
+from aiohttp.test_utils import TestServer
 import pytest
 
-from shim import shim
 from test_dynamo_http import configure, DS, PATHS, payload
+
+from gateway_testkit import RustClient
 
 
 @pytest.mark.parametrize('path', PATHS)
@@ -35,9 +36,8 @@ def test_session_handoff_across_gateways(tmp_path, monkeypatch, path, header):
         async with TestServer(app) as backend:
             configure(tmp_path, monkeypatch, {'url': str(backend.make_url('/')).rstrip('/')},
                       session_affinity_header=header)
-            rules = deepcopy(shim.rules())
-            monkeypatch.setattr(shim, 'rules', lambda: rules)
-            async with TestClient(TestServer(shim.create_app())) as a, TestClient(TestServer(shim.create_app())) as b:
+            rules = json.loads((tmp_path / 'rules.json').read_text())
+            async with RustClient() as a, RustClient() as b:
                 async def send(client, headers):
                     reply = await client.post('/v1/' + path, json=payload(path), headers=headers)
                     assert reply.status == 200, await reply.text()
@@ -57,14 +57,16 @@ def test_session_handoff_across_gateways(tmp_path, monkeypatch, path, header):
                 assert 'x-dynamo-session-id' not in absent
                 nominated = await send(a, {header: 'conversation-A', 'Connection': header})
                 assert 'x-dynamo-session-id' not in nominated
-                b.server.app[shim.CONTRACT].tenant = 'other-authenticated-tenant'
-                isolated = await send(b, raw)
-                assert isolated['x-dynamo-session-id'] != session
-                assert isolated['x-tenant-id'] != first['x-tenant-id']
+                async with RustClient(rules, tenant='other-authenticated-tenant') as other:
+                    isolated = await send(other, raw)
+                    assert isolated['x-dynamo-session-id'] != session
+                    assert isolated['x-tenant-id'] != first['x-tenant-id']
                 rules['backend_bindings'][DS]['namespace'] = 'another-model'
-                assert (await send(a, raw))['x-dynamo-session-id'] != session
+                async with RustClient(rules) as changed:
+                    assert (await send(changed, raw))['x-dynamo-session-id'] != session
                 rules['backend_bindings'][DS].pop('session_affinity_header')
-                assert 'x-dynamo-session-id' not in await send(a, raw)
+                async with RustClient(rules) as disabled:
+                    assert 'x-dynamo-session-id' not in await send(disabled, raw)
     asyncio.run(run())
 
 
@@ -77,7 +79,7 @@ def test_session_handoff_across_gateways(tmp_path, monkeypatch, path, header):
 def test_invalid_session_rejected_before_backend(tmp_path, monkeypatch, headers):
     async def run():
         configure(tmp_path, monkeypatch, {'url': 'http://127.0.0.1:1'}, session_affinity_header='X-Session-ID')
-        async with TestClient(TestServer(shim.create_app())) as client:
+        async with RustClient() as client:
             reply = await client.post('/v1/chat/completions', json=payload('chat/completions'), headers=headers)
             assert reply.status == 400, await reply.text()
             assert (await reply.json())['error']['type'] == 'invalid_request_error'

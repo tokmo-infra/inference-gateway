@@ -3,7 +3,7 @@
 //! Keep the result of request preparation per request. Only project replies for
 //! legacy callers, and keep one stream projector for the lifetime of a reply.
 use super::errors::truthy;
-use crate::error::ApiError;
+use crate::error::{ApiError, invalid};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 
@@ -48,17 +48,17 @@ pub fn prepare_request(body: &mut Value) -> Result<bool> {
     }
     for key in ["tools", "tool_choice"] {
         if present(obj, key).is_some() {
-            return Err(ApiError::invalid(
+            return invalid(
                 key,
                 "Cannot mix modern tool controls with legacy Chat functions.",
-            ));
+            );
         }
     }
     if present(obj, "parallel_tool_calls").is_some_and(|v| v != false) {
-        return Err(ApiError::invalid(
+        return invalid(
             "parallel_tool_calls",
             "Legacy Chat can represent only one function call per choice.",
-        ));
+        );
     }
 
     let mut declared = HashSet::new();
@@ -77,7 +77,7 @@ pub fn prepare_request(body: &mut Value) -> Result<bool> {
             let name = name(function)
                 .ok_or_else(|| ApiError::invalid(key(), "Expected a function name."))?;
             if !declared.insert(name) {
-                return Err(ApiError::invalid(key(), "Duplicate function name."));
+                return invalid(key(), "Duplicate function name.");
             }
         }
     }
@@ -93,10 +93,10 @@ pub fn prepare_request(body: &mut Value) -> Result<bool> {
                 )
             })?;
             if !declared.contains(name) {
-                return Err(ApiError::invalid(
+                return invalid(
                     "function_call.name",
                     "The selected function must be declared in functions.",
-                ));
+                );
             }
             Some(json!({"type":"function", "function":{"name":name}}))
         }
@@ -104,10 +104,7 @@ pub fn prepare_request(body: &mut Value) -> Result<bool> {
     // Validate and plan history edits before touching the request (including when
     // only the history is legacy). Leave bulk message content in place.
     if messages.is_none() && present(obj, "messages").is_some() {
-        return Err(ApiError::invalid(
-            "messages",
-            "Expected an array of Chat messages.",
-        ));
+        return invalid("messages", "Expected an array of Chat messages.");
     }
     let edits = messages.map(history_edits).transpose()?.unwrap_or_default();
     if let Some(Value::Array(functions)) = obj.remove("functions") {
@@ -180,37 +177,37 @@ fn history_edits(messages: &[Value]) -> Result<Vec<(usize, HistoryEdit)>> {
         let call = msg.get("function_call").filter(|v| !v.is_null());
         let calls = msg.get("tool_calls").filter(|v| !v.is_null());
         if call.is_some() && (role != Some("assistant") || calls.is_some()) {
-            return Err(ApiError::invalid(
+            return invalid(
                 path(".function_call"),
                 "Expected a legacy assistant call without tool_calls.",
-            ));
+            );
         }
         if calls.is_some() && role != Some("assistant") {
-            return Err(ApiError::invalid(
+            return invalid(
                 path(".tool_calls"),
                 "Only assistant messages may contain tool_calls.",
-            ));
+            );
         }
         match role {
             Some("function") => {
                 if msg.get("tool_call_id").is_some_and(|v| !v.is_null()) {
-                    return Err(ApiError::invalid(
+                    return invalid(
                         path(".tool_call_id"),
                         "A legacy function result must identify its call by name.",
-                    ));
+                    );
                 }
                 if batch_size != 1 || pending.len() != 1 {
-                    return Err(ApiError::invalid(
+                    return invalid(
                         path(".name"),
                         "A legacy function result must follow exactly one outstanding call.",
-                    ));
+                    );
                 }
                 let (id, expected_name) = pending.iter().next().unwrap();
                 if name(msg) != Some(*expected_name) {
-                    return Err(ApiError::invalid(
+                    return invalid(
                         path(".name"),
                         "The function result name does not match its preceding call.",
-                    ));
+                    );
                 }
                 edits.push((i, HistoryEdit::Output(id.clone())));
                 pending.clear();
@@ -218,25 +215,25 @@ fn history_edits(messages: &[Value]) -> Result<Vec<(usize, HistoryEdit)>> {
             Some("tool") => {
                 let id = msg.get("tool_call_id").and_then(nonempty);
                 if !id.is_some_and(|id| pending.remove(id).is_some()) {
-                    return Err(ApiError::invalid(
+                    return invalid(
                         path(".tool_call_id"),
                         "No outstanding call matches this tool result.",
-                    ));
+                    );
                 }
             }
             _ => {
                 if !pending.is_empty() {
-                    return Err(ApiError::invalid(
+                    return invalid(
                         path(""),
                         "Expected results for the preceding assistant calls before continuing.",
-                    ));
+                    );
                 }
                 if let Some(call) = call {
                     if !complete_function(call) {
-                        return Err(ApiError::invalid(
+                        return invalid(
                             path(".function_call"),
                             "Expected a function name and string arguments.",
-                        ));
+                        );
                     }
                     let id = (0usize..)
                         .map(|n| format!("call_legacy_{i}_{n}"))
@@ -261,10 +258,10 @@ fn history_edits(messages: &[Value]) -> Result<Vec<(usize, HistoryEdit)>> {
                                 ApiError::invalid(field("id"), "Expected a unique tool call ID.")
                             })?;
                         if call["type"] != "function" || !complete_function(&call["function"]) {
-                            return Err(ApiError::invalid(
+                            return invalid(
                                 field("function"),
                                 "Expected a structured function call with string arguments.",
-                            ));
+                            );
                         }
                         pending.insert(id.to_owned(), name(&call["function"]).unwrap());
                     }
@@ -274,21 +271,13 @@ fn history_edits(messages: &[Value]) -> Result<Vec<(usize, HistoryEdit)>> {
         }
     }
     if !pending.is_empty() {
-        return Err(ApiError::invalid(
-            "messages",
-            "Missing results for the final assistant calls.",
-        ));
+        return invalid("messages", "Missing results for the final assistant calls.");
     }
     Ok(edits)
 }
 
 fn response_error(message: &'static str) -> ApiError {
-    ApiError {
-        status: 502,
-        code: "legacy_function_call_unrepresentable".into(),
-        message: message.into(),
-        param: None,
-    }
+    ApiError::new(502, "legacy_function_call_unrepresentable", message)
 }
 
 fn single_call(v: Option<&Value>) -> Result<Option<&Value>> {

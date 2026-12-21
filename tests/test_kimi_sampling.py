@@ -1,29 +1,33 @@
 """Zero top_p must reach the actual sampler, not only appear in response metadata."""
 import asyncio
-from copy import deepcopy
 import json
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
-from shim import kimi_policy, shim
-from test_rust_http import RustClient
-from test_rust_runtime import binding, rust_environment
+
+from gateway_testkit import RustClient, binding
 
 
 @pytest.mark.parametrize('api', ['chat/completions', 'responses'])
-@pytest.mark.parametrize('top_p', [0, 0.0, False])
+@pytest.mark.parametrize('top_p,policy', [
+    (0, {}), (0.0, {}), (False, {}),
+    (0, {'top_p': {'default': .8}, 'temperature': {'force': .3}}),
+    (None, {'top_p': {'default': .8}, 'temperature': {'force': .3}}),
+])
 @pytest.mark.parametrize('stream', [False, True])
-def test_zero_nucleus_reaches_backend(rust_environment, monkeypatch, api, top_p, stream):
+def test_zero_nucleus_reaches_backend(rust_environment, monkeypatch, api, top_p, policy, stream):
     async def run():
         expected = 0 if api == 'responses' and type(top_p) in (int, float) else .95
         body = {'model': 'kimi-k3.1-pro', 'top_p': top_p, 'stream': stream}
+        if policy:
+            expected = top_p
+            body['temperature'] = .6
         body.update({'input': 'OK'} if api == 'responses' else {'messages': [{'role': 'user', 'content': 'OK'}]})
-        reference = deepcopy(body)
-        kimi_policy.apply(reference, api, None)
-        assert reference['top_p'] == expected
         async def backend(request):
             wire = await request.json()
             assert wire['top_p'] == expected
+            if policy:
+                assert wire['temperature'] == .3
             if api == 'responses':
                 value = {'id':'resp_test', 'object':'response', 'status':'completed', 'top_p':wire['top_p'], 'output':[]}
                 frames = [{'type':'response.created', 'response':{**value,'status':'in_progress'}},
@@ -39,9 +43,10 @@ def test_zero_nucleus_reaches_backend(rust_environment, monkeypatch, api, top_p,
             return web.Response(content_type='text/event-stream', text=text)
         app = web.Application();app.router.add_post('/v1/'+api, backend)
         async with TestServer(app) as upstream:
-            monkeypatch.setattr(shim,'rules',lambda:{'model_routes':{'kimi-k3.1-pro':str(upstream.make_url('/')).rstrip('/')},
-                'backend_bindings':{'kimi-k3.1-pro':{**binding(),'profile':'official-first-v1'}}})
-            async with RustClient({}) as client:
+            rules = {'model_routes':{'kimi-k3.1-pro':str(upstream.make_url('/')).rstrip('/')},
+                'backend_bindings':{'kimi-k3.1-pro':{**binding(),'profile':'official-first-v1',
+                    'parameter_policy': {'sampling': policy}}}}
+            async with RustClient(rules) as client:
                 response = await client.post('/v1/'+api,json=body)
                 raw = await response.text();assert response.status == 200,raw
                 if api == 'responses':

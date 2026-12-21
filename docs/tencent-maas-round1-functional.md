@@ -15,7 +15,7 @@
 非空允许列表及每个函数名称在原始工具列表中的唯一声明。向后端只传递
 允许的原始工具定义，保留其 description 和 schema，并将 tool_choice
 转换为对应 mode。未知、重复或非 function 选择器返回 400，不扩大工具
-可见范围。Python Kimi 参考策略和 Rust 默认入口实现同样的转换。
+可见范围。转换由 Rust 的 Kimi 策略处理。
 
 验证入口：Rust `kimi_allowed_tools`；Python `test_kimi_allowed_tools.py`。
 覆盖两个模式、JSON/SSE 的真实 Rust HTTP、工具调用返回及不合法选择器。
@@ -45,7 +45,7 @@ parts 无分隔拼接，并显式传递 continue_final_message=true、
 add_generation_prompt=false、echo=false。带工具历史时保留定义，使用
 tool_choice=none 继续当前文本；要求新工具调用与文本续写冲突时拒绝。
 不删除生成结果的前缀，不更改前面的 assistant 历史。非末尾、非 assistant、
-非文本或非布尔 partial 返回 400。Rust 和 Python 参考策略保持一致。
+非文本或非布尔 partial 返回 400。
 
 回归入口：Rust `kimi_partial`、Python/HTTP `test_kimi_partial.py`。
 

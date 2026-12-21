@@ -1,41 +1,12 @@
 import asyncio
 import base64
-import importlib.util
 import json
 import os
-import socket
-import sys
-from pathlib import Path
 
-import pytest
 from aiohttp import web
-from aiohttp.test_utils import TestClient, TestServer
-from shim import shim
-from test_rust_http import RustClient
-from test_rust_runtime import rust_environment  # noqa: F401
+from aiohttp.test_utils import TestServer
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'deploy/legacy_edge'))
-import failure_capture
-from patch_failure_capture import patch
-
-
-def test_legacy_disk_budget_counts_active_file_and_keeps_existing_segments(tmp_path, monkeypatch):
-    directory = tmp_path / 'edge'
-    directory.mkdir(mode=0o700)
-    monkeypatch.setenv('SHIM_EDGE_FAILURE_LOG_FILE_MIB', '1536')
-    monkeypatch.setenv('SHIM_EDGE_FAILURE_LOG_BACKUPS', '8')
-    with pytest.raises(ValueError, match='exceeds the edge 12 GiB allocation'):
-        failure_capture.Writer(directory, '62-local-test')
-
-    monkeypatch.setenv('SHIM_EDGE_FAILURE_LOG_BACKUPS', '7')
-    writer = failure_capture.Writer(directory, '62-local-test')
-    extra = directory / 'failures.jsonl.8'
-    with failure_capture._private(extra) as f:
-        f.write(b'old record\n')
-    with pytest.raises(ValueError, match='exceed retention'):
-        writer.append({'request_id': 'new'})
-    assert extra.read_bytes() == b'old record\n'
+from gateway_testkit import RustClient
 
 
 async def records(directory, count):
@@ -81,8 +52,7 @@ def test_rust_failure_records_body_correlation_stages_and_no_success(tmp_path, m
                      'backend_bindings': {'model': {'target': 'legacy', 'namespace': 'model',
                          'profile': 'compat-v1', 'version': '1', 'media_owner': 'backend',
                          'endpoints': ['chat/completions']}}}
-            monkeypatch.setattr(shim, 'rules', lambda: rules)
-            async with RustClient({}) as client:
+            async with RustClient(rules) as client:
                 headers = {'X-New-Api-Request-Id': 'outer-123', 'X-Channel-Id': '3', 'X-Token-Name': 'qiniu',
                            'Authorization': 'Bearer private-header', 'Cookie': 'private-cookie'}
                 uri = '/v1/chat/completions'
@@ -131,68 +101,3 @@ def test_rust_failure_records_body_correlation_stages_and_no_success(tmp_path, m
                 assert os.stat(directory / 'failures.jsonl').st_mode & 0o777 == 0o600
 
     asyncio.run(go())
-
-
-@pytest.mark.parametrize('kind', ['http', 'tls'])
-def test_legacy_capture_before_rust_unreachable(tmp_path, monkeypatch, kind):
-    root = os.environ.get('SHIM_EDGE_CAPTURE_TEST_SNAPSHOT')
-    if not root:
-        pytest.skip('set SHIM_EDGE_CAPTURE_TEST_SNAPSHOT to local HTTP/TLS source snapshot')
-    root = Path(root)
-    folder = root / ('shim' if kind == 'http' else 'shim-tls')
-    monkeypatch.syspath_prepend(str(folder))
-    source = (folder / 'shim.py').read_text()
-    target = tmp_path / (kind + '.py')
-    target.write_text(patch(source, kind))
-    with pytest.raises(ValueError, match='already installed'):
-        patch(target.read_text(), kind)
-    spec = importlib.util.spec_from_file_location('failure_capture_edge_test_' + kind, target)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    directory = tmp_path / 'edge-log'
-    directory.mkdir(mode=0o700)
-    monkeypatch.setenv('SHIM_EDGE_FAILURE_LOG_DIR', str(directory))
-    monkeypatch.setenv('SHIM_EDGE_FAILURE_LOG_NODE', '62-local-test')
-    failure_capture._writer.cache_clear()
-    # A bound but non-listening socket reserves the port while refusing connects.
-    with socket.socket() as sock:
-        sock.bind(('127.0.0.1', 0))
-        endpoint = 'http://127.0.0.1:' + str(sock.getsockname()[1])
-        monkeypatch.setattr(module, 'route_for', lambda *a: endpoint)
-        if kind == 'tls':
-            async def acquire(_caller):
-                return True
-
-            monkeypatch.setattr(module, 'identify', lambda request: ('test-caller', 'key', None))
-            monkeypatch.setattr(module, 'caller_cfg', lambda caller: {})
-            monkeypatch.setattr(module, '_canon_model', lambda model, *_: model)
-            monkeypatch.setattr(module, 'acquire', acquire)
-            monkeypatch.setattr(module, 'release', lambda _: None)
-            # Exercise the real TLS handler and upstream code over local HTTP.
-            app = module.make_tls_app()
-        else:
-            app = module.app
-
-        async def go():
-            async with TestClient(TestServer(app)) as client:
-                text = {'model': 'glm-5.3', 'messages': [{'role': 'user', 'content': 'retain this'}]}
-                resp = await client.post('/v1/chat/completions', json=text, headers={
-                    'X-New-Api-Request-Id': 'outer-edge-123', 'X-Token-Name': 'qiniu',
-                    'Authorization': 'Bearer never-write-this'})
-                assert resp.status == 502
-                await resp.read()
-                row, = await records(directory, 1)
-                assert row['layer'] == 'legacy_' + kind and row['node'] == '62-local-test'
-                assert row['status'] == row['http_status'] == 502
-                assert row['stage'] == 'upstream_send' and row['error_class'] == 'ClientConnectorError'
-                assert row['request_body'] == text
-                assert row['request_headers']['x-new-api-request-id'] == ['outer-edge-123']
-                expected = 'upstream_unavailable' if kind == 'http' else 'upstream_error'
-                assert row['response_body']['error']['code'] == expected
-                if kind == 'tls':
-                    assert row['request_id'] == resp.headers['X-Tokmo-Request-Id']
-                    assert row['caller'] == 'test-caller'
-                assert 'never-write-this' not in (directory / 'failures.jsonl').read_text()
-
-        asyncio.run(go())
-    failure_capture._writer.cache_clear()

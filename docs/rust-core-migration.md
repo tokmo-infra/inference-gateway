@@ -2,7 +2,7 @@
 
 状态：Rust 核心和隔离候选验证已完成；验证范围与未测项见 [验证记录](rust-validation.md)。SWE 启动仍受最终提交/产物、会话、内存与缓存检查约束。生产入口尚未替换。
 
-当前 Python HTTP 核心约 4400 行，`shim.py` 同时持有旧模型策略、HTTP 转发、SSE 净化与入口生命周期；`shim_contract.py` 又编排新绑定、历史和投影。已有模块划分，但模型判断、后端判断和协议判断仍交织。迁移不以 Rust 代理包住 Python HTTP 转发作为完成标准。
+迁移前的 Python HTTP 核心约 4400 行，`shim.py` 同时持有旧模型策略、HTTP 转发、SSE 净化与入口生命周期；`shim_contract.py` 又编排新绑定、历史和投影。已有模块划分，但模型判断、后端判断和协议判断仍交织。迁移不以 Rust 代理包住 Python HTTP 转发作为完成标准。
 
 ## 目标目录
 
@@ -15,9 +15,8 @@
 | `crates/gateway/src/transport` | Rust HTTP 生命周期、连接复用、异步背压、取消、超时、分阶段延迟 | 模型专用分支 |
 | `crates/gateway/src/history` | 授权续接、持久化、跨节点 peer、事务及配额 | 用 session hint 授权读历史 |
 | `crates/gateway/src/media` | Unix socket 客户端、作用域、媒体字段定位与预算 | 图片/视频编解码 |
-| `src/shim_media` | 独立 Python 媒体 Worker，保留现有 codec 和压缩规则 | HTTP 推理转发 |
-| `src/shim` | 迁移期兼容参考与回退实现 | Rust 完成后默认生产转发 |
-| `tests/conformance` | Python 参考行为与 Rust 差分、真实 HTTP/流式验证 | 用静态检查替代集成验证 |
+| `crates/gateway/src/bin/media_worker` | Rust 媒体 Worker 与独立 shim-codec | HTTP 推理转发 |
+| `tests/conformance` | 历史样本与 Rust 差分、真实 HTTP/流式验证 | 用静态检查替代集成验证 |
 
 模型策略与后端适配独立选择：相同模型可以绑定 Router 或 Dynamo；同一后端承载多个模型。每个请求使用同一份已验证的快照读取命名空间、能力、协议和配置版本。配置错误失败关闭，不自动降级到其他后端。
 

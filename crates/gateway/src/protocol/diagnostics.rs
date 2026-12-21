@@ -42,14 +42,11 @@ fn explicit(text: &str, schema: &Value) -> Option<String> {
     if text.is_empty() || text.len() > 160 {
         return None;
     }
-    static RE: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"^([a-zA-Z_][a-zA-Z0-9_]*)(.*)$").unwrap());
-    static TAIL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(
-            r"^(?:\.([a-zA-Z_][a-zA-Z0-9_]*)|\.(0|[1-9][0-9]{0,5})|\[(0|[1-9][0-9]{0,5})\])",
-        )
-        .unwrap()
-    });
+    pattern!(RE, r"^([a-zA-Z_][a-zA-Z0-9_]*)(.*)$");
+    pattern!(
+        TAIL,
+        r"^(?:\.([a-zA-Z_][a-zA-Z0-9_]*)|\.(0|[1-9][0-9]{0,5})|\[(0|[1-9][0-9]{0,5})\])"
+    );
     let head = RE.captures(text)?;
     let mut parts = vec![json!(&head[1])];
     let mut rest = head.get(2)?.as_str();

@@ -31,6 +31,10 @@ Rust 核心使用一个进程和多线程 Tokio 运行时。模型配置选择�
 
 ## 验证与观测
 
+启用调用方账本时，`first_ms` 的字段以 Shim 开始处理请求为零点，单位毫秒：`upstream_byte` 是首个非空上游响应体数据块，流式请求另有 `event`（首个非 ping JSON 事件）、`reasoning`（思考增量）、`text`（正文）、`tool`（工具）。事件时间采自网关解析增量时，多种内容同块到达时可以相同。尚未观察到的字段为 null，非流式只记录上游首块时间。客户端实际看到正文还取决于后续网络与代理。原有 first_content 仍包含思考和工具。
+
+`http_status` 记录响应 HTTP 状态，`status` 是终态。传输中断时，`err` 区分发头前断开 client_gone、发头后中断 client_abort 和上游返回的 upstream_499。即使转换失败或连接已断，只要已读到用量，`usage_src` 保持 upstream。
+
 `/shim_health` 显示运行时、线程数、路由、活跃请求和预算占用。`/metrics` 提供请求读取、解析排队、准备、上游响应头、首字节、首内容及完整请求耗时，以及拒绝、取消、带宽等待和输入输出字节数。首内容时间不以 HTTP 200、SSE 心跳或角色事件代替。
 
 接入观测增加 `shim_http_connections_accepted_total`、`shim_http_dispatch_pending`、连接额度拒绝、socket 注册失败、任务异常，以及按 transient/backoff/fatal 分类的 `shim_http_accept_errors_total`。accept 错误日志按计数的 2 次幂采样，包含 errno；暂时性网络错误不会一律停顿 100 ms。`shim_phase_seconds` 的 `http_accept_dispatch` 测量 accept 到业务任务首次运行，`http_accept_first_request` 测量 accept 到该连接第一个完整 HTTP 请求头进入服务。它们不含客户端到 accept 的时间，也不替代客户端 TTFT；keep-alive 后续请求不重复计入接入直方图。

@@ -9,7 +9,41 @@ pub struct ApiError {
     pub param: Option<String>,
 }
 
+/// Reject a malformed field with the standard invalid_value response.
+pub(crate) fn invalid<T>(
+    param: impl Into<String>,
+    message: impl Into<String>,
+) -> Result<T, ApiError> {
+    Err(ApiError::invalid(param, message))
+}
+
 impl ApiError {
+    pub(crate) fn new(status: u16, code: &str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code: code.into(),
+            message: message.into(),
+            param: None,
+        }
+    }
+
+    pub(crate) fn at(mut self, param: impl Into<String>) -> Self {
+        self.param = Some(param.into());
+        self
+    }
+
+    pub(crate) fn model_not_found() -> Self {
+        Self::new(
+            404,
+            "model_not_found",
+            "The requested model is not available.",
+        )
+    }
+
+    pub(crate) fn path_not_allowed() -> Self {
+        Self::new(404, "path_not_allowed", "Path is not allowed.")
+    }
+
     pub fn invalid(param: impl Into<String>, message: impl Into<String>) -> Self {
         let param = param.into();
         Self::bad_request("invalid_value", (!param.is_empty()).then_some(param), message)
@@ -25,16 +59,15 @@ impl ApiError {
     }
 
     pub fn size_limit(param: &str, code: &str, message: &str) -> Self {
-        Self { status: 413, code: code.into(), message: message.into(), param: Some(param.into()) }
+        Self::new(413, code, message).at(param)
     }
 
     pub fn backend() -> Self {
-        Self {
-            status: 502,
-            code: "upstream_error".into(),
-            message: "The upstream service could not complete this request.".into(),
-            param: None,
-        }
+        Self::new(
+            502,
+            "upstream_error",
+            "The upstream service could not complete this request.",
+        )
     }
 
     // Use the public status after classification: an upstream auth failure is

@@ -1,20 +1,13 @@
-# Opt-in profile for 64 image slots
+# 64-slot media profile
 
-Review material only. The default rollout stays on the existing media profile. Pair a verified capacity-aware Rust gateway with a verified capacity-aware Python Worker, both using the same profile env and the new private worker socket. Keep the env scoped to those units; it is not a global default or a live rollout directive. A legacy executable is not an acceptable target even if systemd accepts the env file.
+Load profile.env.example in both the Rust gateway and the isolated Rust worker. Use separate sockets and cache indexes per slot. Preserve the previous env and arguments for rollback. Set SHIM_MEDIA_QUEUE_MULTIPLIER=6 in both units before passing --image-queue 192 --video-queue 12. The previous value 3 still selects 96/6. Only the isolated worker may enable remote input. Keep the node's approved CPU affinity, cgroup limits, decode budgets and video deadlines.
 
-The legacy shared-UID unit remains inline-only. The isolated unit runs as a dedicated account (create shim-media-cap64 and the shim-media-sock group; grant the gateway socket access). Downloaded and inline images share one 64-slot queue, decode budget and cache. Enable SHIM_MEDIA_REMOTE_IMAGES on the gateway after validating the worker and site egress.
+| Pool | Active | Waiting | Decode | Spool |
+|---|---:|---:|---:|---:|
+| Images | 64 | 192 | 16 GiB | 16 GiB |
+| Video | 4 | 12 | 2 GiB | 16 GiB |
 
-| Limit | Current default | Candidate |
-|---|---:|---:|
-| Python image workers / generic queue | 16 / 8 | 64 / 96 |
-| Python image decode budget / temporary spool reservation | 2 / 4 GiB | 16 / 16 GiB |
-| Python video workers / generic queue | 4 / 2 | 4 / 6 |
-| Python video decode budget / temporary spool reservation | 2 / 8 GiB | 2 / 8 GiB |
-| Rust media permits per gateway process | 30 shared | 160 image jobs (64 + 96), 30 videos, separate |
-| Rust parallel images per request / extra in-flight images per process | 2 / 1 | 2 / 4 |
-| Worker cgroup CPU quota, memory soft/hard limit | 24 CPU, 3/5 GiB | 96 CPU, 12/20 GiB |
-
-Set SHIM_MEDIA_QUEUE_MULTIPLIER=3 on both gateway and worker for this candidate. Without it the original queue limits remain. In the 64-slot profile an explicit --video-queue 2 must be replaced or removed. Python chooses image defaults from the env at startup. Do not carry forward explicit 16/8 image flags from the current service. For a known upload length, DeepSeek reserves actual input bytes plus 8 MiB output headroom. Generic image/video queue waits are 1 second. Generic codec deadlines are 6/30 seconds and their gateway result deadlines are 9/35 seconds. DeepSeek image and Kimi deadlines stay separate. JPEG HDR gain maps are normalized to the primary still; AVIF is decoded in the codec child. Existing DeepSeek/Kimi per-image decode charges are unchanged. In either profile, generic/GLM images also spend the shared image decode pool: reserving 16 bytes per source pixel plus 64 MiB, or 256 MiB when the header probe cannot establish dimensions. For example, small native Kimi images still charge 512 MiB each (16 GiB allows up to 32 such codecs at once), and large or non-native Kimi images still charge 2 GiB each. The 64-worker ceiling therefore does not promise 64 concurrent decodes for every profile. Generic video admission is 4+6 and Kimi retains its existing per-pool rule (three admitted per worker, including uploads/queued/running). The 30 Rust video permits are an upstream admission guard, not 30 active transcodes. Video cache, formats and byte limits are unchanged. All supported inline image formats and sizes are eligible for pairing; pairs never span a video. A queued codec starts only if its reservation fits. Queue deadlines, admission caps and per-model input limits still apply. The gateway's extra four slots are speculative lanes across the process within its image admission budget, not four more image permits or a per-caller reservation.
+Image and video uploads count toward admission. Decode and spool budgets can bind before the nominal queue depth. The 6x profile reserves up to 16 GiB of disk for 4 active and 12 queued Kimi videos (1 GiB per job); previous profiles retain 8 GiB. Monitor busy_admission, busy_queue_timeout, reserved_bytes and decode_reserved_bytes to tell these cases apart. The gateway allows 256 image jobs and 30 video jobs; worker concurrency stays 64/4.
 
 ## CPU placement must be reviewed separately on each host
 
@@ -44,7 +37,7 @@ Totals for 64: 1,003/1,004 images and 65/65 videos; all matched the expected ima
 
 ## Ordered image windows and the optional decode pool
 
-For gateway builds with the ordered scheduler, SHIM_MEDIA_IMAGE_WINDOW (default 8 on 64 slots, 4 on 16 slots) caps a single request. SHIM_MEDIA_SHARED_IMAGE_WINDOW (default 4) bounds the first fill and further fills with competing multi-image requests. Both accept 1 through 16. The smaller cap applies during contention. A window of 1 disables speculation including URL lookahead. Without unified media limits inline work stays capped at two. The 64-slot scheduler allows at most 48 extra in-flight conversions per process, excludes queued capacity from free slots, and retains request-memory headroom. A rejected speculative queue submission may be retried once at its ordinary position. URLs remain one download per request and may overlap conversion of the preceding URL.
+For gateway builds with the ordered scheduler, SHIM_MEDIA_IMAGE_WINDOW (default 8 on 64 slots, 4 on 16 slots) caps a single request. SHIM_MEDIA_SHARED_IMAGE_WINDOW (default 4) bounds the first fill and further fills with competing multi-image requests. The 64-slot candidate profile sets 32/4. Both settings accept 1 through the pool size (16 or 64). Existing in-flight work finishes when another batch arrives. The smaller cap applies to new work during contention. A window of 1 disables speculation including URL lookahead. Without unified media limits inline work stays capped at two. The 64-slot scheduler allows at most 48 extra in-flight conversions per process, excludes queued capacity from free slots, and retains request-memory headroom. A rejected speculative queue submission may be retried once at its ordinary position. URLs remain one download per request and may overlap conversion of the preceding URL.
 
 For an isolated 64-slot image Worker, SHIM_MEDIA_IMAGE_DECODE_GIB may be 16 (default), 32, or 64. The image reservation pool is independent of cgroup limits. Before raising it, provision matching memory headroom for codec overhead, cache and video and validate on a separate socket, spool and cache. The variable does not raise individual input limits, queue limits, video budgets or image slot counts. Verify decode_budget_bytes on the selected Worker and preserve the prior Worker for rollback. These options supersede the fixed pairing and aggregate decode values above only for the updated binaries.
 

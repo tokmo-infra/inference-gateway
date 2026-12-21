@@ -1,0 +1,67 @@
+{
+  "schema_version": 2,
+  "templates": {
+    "base": {
+      "binding": {
+        "model_contract": {
+          "adapter": "kimi",
+          "target": "router-contract",
+          "profile": "official-first-v1",
+          "store_version": "1",
+          "wg_history": true
+        },
+        "profile": "official-first-v1",
+        "target": "router-contract",
+        "router_media_disabled": true,
+        "version": "1",
+        "endpoints": [
+          "chat/completions"
+        ],
+        "media_owner": "worker",
+        "media_inputs": {
+          "chat/completions": {
+            "image_inline": true
+          }
+        },
+        "parameter_policy": {
+          "sampling": {
+            "temperature": {
+              "default": 0.6
+            },
+            "top_k": {
+              "force": 40
+            }
+          }
+        }
+      }
+    },
+    "interactive": {
+      "extends": "base",
+      "binding": {
+        "parameter_policy": {
+          "sampling": {
+            "temperature": {
+              "force": 0.3
+            }
+          }
+        }
+      }
+    }
+  },
+  "models": {
+    "demo-a": {
+      "extends": "base",
+      "route": "http://127.0.0.1:39000",
+      "binding": {
+        "namespace": "demo-a"
+      }
+    },
+    "demo-b": {
+      "extends": "interactive",
+      "route": "http://127.0.0.1:39000",
+      "binding": {
+        "namespace": "demo-b"
+      }
+    }
+  }
+}

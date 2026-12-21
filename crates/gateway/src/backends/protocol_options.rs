@@ -1,5 +1,6 @@
 //! Translate public request shapes to the Dynamo wire format. Never drop a requested
 //! enforcement policy or an execution resource merely to obtain a successful status.
+use crate::error::invalid;
 use crate::{error::ApiError, protocol::Api};
 use serde_json::{Value, json};
 
@@ -12,7 +13,7 @@ fn unsupported(field: &str, message: &str) -> ApiError {
 
 pub(super) fn normalize(body: &mut Value, api: Api, cache_30m_hint: bool) -> Result<(), ApiError> {
     let Some(obj) = body.as_object_mut() else {
-        return Err(ApiError::invalid("", "Expected an object."));
+        return invalid("", "Expected an object.");
     };
     if api == Api::Responses
         && let Some(reasoning) = obj.get_mut("reasoning").and_then(Value::as_object_mut)
@@ -21,19 +22,19 @@ pub(super) fn normalize(body: &mut Value, api: Api, cache_30m_hint: bool) -> Res
             .filter(|v| !v.is_null())
     {
         if !matches!(alias.as_str(), Some("auto" | "concise" | "detailed")) {
-            return Err(ApiError::invalid(
+            return invalid(
                 "reasoning.generate_summary",
                 "Unknown reasoning summary format.",
-            ));
+            );
         }
         if reasoning
             .get("summary")
             .is_some_and(|v| !v.is_null() && v != &alias)
         {
-            return Err(ApiError::invalid(
+            return invalid(
                 "reasoning.generate_summary",
                 "Conflicts with reasoning.summary.",
-            ));
+            );
         }
         reasoning.insert("summary".into(), alias);
     }
@@ -131,16 +132,15 @@ pub(super) fn normalize(body: &mut Value, api: Api, cache_30m_hint: bool) -> Res
             }) {
                 return Err(unsupported(&loc, "Unsupported text document option."));
             }
-            if let Some(c) = doc.get("citations").filter(|v| !v.is_null()) {
-                if !c
+            if let Some(c) = doc.get("citations").filter(|v| !v.is_null())
+                && !c
                     .as_object()
                     .is_some_and(|o| o.len() == 1 && o.get("enabled") == Some(&Value::Bool(false)))
-                {
-                    return Err(unsupported(
-                        &format!("{loc}.citations"),
-                        "Structured document citations are not available on this backend.",
-                    ));
-                }
+            {
+                return Err(unsupported(
+                    &format!("{loc}.citations"),
+                    "Structured document citations are not available on this backend.",
+                ));
             }
             let source = &block["source"];
             if source["media_type"] != "text/plain"
@@ -149,10 +149,10 @@ pub(super) fn normalize(body: &mut Value, api: Api, cache_30m_hint: bool) -> Res
                         .any(|k| !matches!(k.as_str(), "media_type" | "type" | "data"))
                 })
             {
-                return Err(ApiError::invalid(
+                return invalid(
                     format!("{loc}.source"),
                     "Expected a text/plain text source.",
-                ));
+                );
             }
             let mut text = String::new();
             for field in ["title", "context"] {

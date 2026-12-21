@@ -1,6 +1,6 @@
 //! Translate only recognized validation forms. Do not echo rejected values,
 //! arbitrary choices, schema contents, or upstream-only parameter names.
-use super::{Api, Classified, LazyLock, Regex, at, diagnostics, reject};
+use super::{Api, Classified, at, diagnostics, reject};
 use serde_json::Value;
 
 // Only keep bounded, client-supplied extension names, never the request body.
@@ -81,34 +81,32 @@ pub(super) fn extra(api: Api, key: &str, fields: &ClientFields) -> Classified {
     unsupported(api, &[key], fields)
 }
 
-static UNSUPPORTED: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
+pattern!(
+    UNSUPPORTED,
+    concat!(
         r"^Unsupported parameter\(s\): `[A-Za-z_][A-Za-z_0-9]{0,63}`",
         r"(?:, `[A-Za-z_][A-Za-z_0-9]{0,63}`){0,15}$"
-    ))
-    .unwrap()
-});
-static SINGLE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"^(?:Unknown|Unsupported|Unrecognized) parameter: '([A-Za-z_][A-Za-z_0-9]{0,63})'[.]?$",
     )
-    .unwrap()
-});
-static RANGE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
+);
+pattern!(
+    SINGLE,
+    r"^(?:Unknown|Unsupported|Unrecognized) parameter: '([A-Za-z_][A-Za-z_0-9]{0,63})'[.]?$"
+);
+pattern!(
+    RANGE,
+    concat!(
         r"^([a-zA-Z_ ]{1,28}) must be between (-?[0-9]{1,6}(?:\.[0-9]{1,6})?)",
         r" and (-?[0-9]{1,6}(?:\.[0-9]{1,6})?), got -?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$"
-    ))
-    .unwrap()
-});
-static EMPTY_STOP: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^Stop sequence at index ([0-9]{1,6}) cannot be empty$").unwrap());
-static COUNT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"^Maximum of ([0-9]{1,6}) (stop sequences allowed|tools are supported), got [0-9]+$",
     )
-    .unwrap()
-});
+);
+pattern!(
+    EMPTY_STOP,
+    r"^Stop sequence at index ([0-9]{1,6}) cannot be empty$"
+);
+pattern!(
+    COUNT,
+    r"^Maximum of ([0-9]{1,6}) (stop sequences allowed|tools are supported), got [0-9]+$"
+);
 
 pub(super) fn classify(api: Api, text: &str, fields: &ClientFields) -> Option<Classified> {
     if UNSUPPORTED.is_match(text) {

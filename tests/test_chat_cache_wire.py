@@ -6,9 +6,9 @@ from pathlib import Path
 
 from aiohttp import web
 from aiohttp.test_utils import TestServer
-from shim import shim
-from test_rust_http import RustClient
-from test_rust_runtime import binding, rust_environment
+
+from gateway_testkit import RustClient, binding
+
 
 DS = 'deepseek-v4.1-flash-1017'
 KIMI = 'kimi-k3.1-pro'
@@ -53,8 +53,7 @@ def test_chat_cache_wire(rust_environment, monkeypatch):
         async with TestServer(app) as upstream:
             rules = dict(model_routes=dict.fromkeys([DS, KIMI], str(upstream.make_url('/')).rstrip('/')),
                          backend_bindings={DS:binding('dynamo-contract'), KIMI:{**binding(), 'profile':'official-first-v1'}})
-            monkeypatch.setattr(shim, 'rules', lambda:rules)
-            async with RustClient({}) as client:
+            async with RustClient(rules) as client:
                 for model in (DS, KIMI):
                     for case, (extra, expected) in cases.items():
                         if model == DS and case not in ('hit', 'zero', 'absent'): continue

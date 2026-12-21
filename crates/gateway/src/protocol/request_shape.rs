@@ -60,25 +60,23 @@ fn label(value: Option<&Value>, roles: bool) -> &'static str {
 }
 
 fn url_kind(value: &Value) -> &'static str {
-    match value.as_str() {
-        Some(s) if s.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("data:")) => "data",
-        Some(s)
-            if s.get(..7)
-                .is_some_and(|s| s.eq_ignore_ascii_case("http://")) =>
+    let Some(s) = value.as_str() else {
+        return kind(Some(value));
+    };
+    for (prefix, label) in [
+        ("data:", "data"),
+        ("http://", "http"),
+        ("https://", "https"),
+        ("file:", "file"),
+        ("blob:", "blob"),
+    ] {
+        if s.get(..prefix.len())
+            .is_some_and(|v| v.eq_ignore_ascii_case(prefix))
         {
-            "http"
+            return label;
         }
-        Some(s)
-            if s.get(..8)
-                .is_some_and(|s| s.eq_ignore_ascii_case("https://")) =>
-        {
-            "https"
-        }
-        Some(s) if s.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:")) => "file",
-        Some(s) if s.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("blob:")) => "blob",
-        Some(_) => "other",
-        None => kind(Some(value)),
     }
+    "other"
 }
 
 #[derive(Default)]
@@ -210,14 +208,14 @@ impl Collector {
             for field in ["image_url", "video_url", "source", "input_audio", "file"] {
                 if let Some(value) = part.get(field) {
                     self.entry(&format!("{location}.{field}"), Some(value));
-                    if value.is_string() && matches!(field, "image_url" | "video_url") {
-                        if let Some(row) = self
+                    if value.is_string()
+                        && matches!(field, "image_url" | "video_url")
+                        && let Some(row) = self
                             .entries
                             .last_mut()
                             .filter(|r| r["path"] == format!("{location}.{field}"))
-                        {
-                            row["url_kind"] = json!(url_kind(value));
-                        }
+                    {
+                        row["url_kind"] = json!(url_kind(value));
                     }
                 }
             }
@@ -261,11 +259,9 @@ pub fn snapshot(body: &Value, api: Api, typed_chat: bool) -> Value {
             }
         }
     }
-    if api == Api::Messages || api == Api::CountTokens {
-        if body.get("system").is_some() {
+    if (api == Api::Messages || api == Api::CountTokens) && body.get("system").is_some() {
             c.content(body.get("system"), "system", false);
         }
-    }
     let mut result = json!({"api":api.endpoint(),"body_type":kind(Some(body)),
         "typed_chat_contract":typed_chat && api == Api::Chat,"entries":c.entries,
         "findings":c.findings,"visited_items":c.visits,"truncated":c.truncated,

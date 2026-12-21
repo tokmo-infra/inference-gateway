@@ -164,21 +164,19 @@ fn valid_id(s: &str, limit: usize) -> bool {
 }
 
 pub fn identity_required() -> ApiError {
-    ApiError {
-        status: 403,
-        code: "reasoning_identity_required".into(),
-        message: "Encrypted reasoning is not enabled for this caller.".into(),
-        param: None,
-    }
+    ApiError::new(
+        403,
+        "reasoning_identity_required",
+        "Encrypted reasoning is not enabled for this caller.",
+    )
 }
 
 pub fn unavailable() -> ApiError {
-    ApiError {
-        status: 503,
-        code: "reasoning_encryption_unavailable".into(),
-        message: "Encrypted reasoning is not configured on this gateway.".into(),
-        param: None,
-    }
+    ApiError::new(
+        503,
+        "reasoning_encryption_unavailable",
+        "Encrypted reasoning is not configured on this gateway.",
+    )
 }
 
 fn reject(reason: &AtomicU64) -> ApiError {
@@ -190,31 +188,27 @@ fn reject(reason: &AtomicU64) -> ApiError {
 }
 
 pub fn requested(body: &Value) -> bool {
-    body.get("include")
-        .and_then(Value::as_array)
+    body["include"]
+        .as_array()
         .is_some_and(|xs| xs.iter().any(|x| x == INCLUDE))
 }
 
+fn encrypted_items(body: &Value) -> impl Iterator<Item = &Value> {
+    ["input", "previous_input_messages"]
+        .into_iter()
+        .filter_map(|k| body[k].as_array())
+        .flatten()
+        .filter(|item| item["type"] == "reasoning")
+        .map(|item| &item["encrypted_content"])
+        .filter(|v| !v.is_null())
+}
+
 pub fn has_input(body: &Value) -> bool {
-    ["input", "previous_input_messages"].iter().any(|k| {
-        body.get(k).and_then(Value::as_array).is_some_and(|xs| {
-            xs.iter()
-                .any(|x| x["type"] == "reasoning" && !x["encrypted_content"].is_null())
-        })
-    })
+    encrypted_items(body).next().is_some()
 }
 
 pub fn has_shim_input(body: &Value) -> bool {
-    ["input", "previous_input_messages"].iter().any(|k| {
-        body.get(k).and_then(Value::as_array).is_some_and(|xs| {
-            xs.iter().any(|item| {
-                item["type"] == "reasoning"
-                    && item["encrypted_content"]
-                        .as_str()
-                        .is_some_and(|s| s.starts_with(PREFIX))
-            })
-        })
-    })
+    encrypted_items(body).any(|v| v.as_str().is_some_and(|s| s.starts_with(PREFIX)))
 }
 
 fn seconds() -> Result<u64> {

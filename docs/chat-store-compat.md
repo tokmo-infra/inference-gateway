@@ -21,7 +21,7 @@
 
 ~~~sh
 cargo build --locked --offline --bin tokmo-gateway
-export RUST_SHIM_BINARY="$PWD/target/debug/tokmo-gateway" PYTHONPATH="$PWD/src"
+export RUST_SHIM_BINARY="$PWD/target/debug/tokmo-gateway"
 export OLD_RUST_SHIM_BINARY=/path/to/sealed/local/old-gateway
 export SHIM_GLM_EDGE_SNAPSHOT=/path/to/pinned/edge-snapshot
 python -m pytest -q tests/test_chat_store_parity.py

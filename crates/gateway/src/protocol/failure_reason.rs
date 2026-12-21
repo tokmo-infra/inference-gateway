@@ -1,9 +1,7 @@
 //! Bounded error summaries for diagnostics. Body capture has a separate storage policy.
 use super::{Api, diagnostics};
 use crate::error::ApiError;
-use regex::Regex;
 use serde_json::{Value, json};
-use std::sync::LazyLock;
 
 pub fn identifier(value: &str) -> Option<&str> {
     (!value.is_empty()
@@ -15,15 +13,13 @@ pub fn identifier(value: &str) -> Option<&str> {
 }
 
 pub fn message(value: &str) -> String {
-    static QUOTED: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r#""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`[^`]*`"#).unwrap());
-    static URL: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)(?:https?://|data:)[^\s<>]+").unwrap());
-    static SECRET: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)\b(?:authorization|proxy-authorization|api[_-]?key|password|secret|cookie|access[_-]?token|bearer)\b\s*[:= ]\s*\S+.*").unwrap()
-    });
-    static OPAQUE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?:\bsk-[A-Za-z0-9_-]+|[A-Za-z0-9_+/=-]{40,})").unwrap());
+    pattern!(QUOTED, r#""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`[^`]*`"#);
+    pattern!(URL, r"(?i)(?:https?://|data:)[^\s<>]+");
+    pattern!(
+        SECRET,
+        r"(?i)\b(?:authorization|proxy-authorization|api[_-]?key|password|secret|cookie|access[_-]?token|bearer)\b\s*[:= ]\s*\S+.*"
+    );
+    pattern!(OPAQUE, r"(?:\bsk-[A-Za-z0-9_-]+|[A-Za-z0-9_+/=-]{40,})");
     let text: String = value.chars().take(4096).collect();
     let lower = text.to_ascii_lowercase();
     // Pydantic may stringify the rejected value, including an entire prompt.
@@ -70,7 +66,7 @@ pub fn upstream(value: &Value, api: Api) -> Value {
             .or_else(||value.get("detail").and_then(Value::as_str))
             .or_else(||value.get("error").and_then(Value::as_str)).map(message),
     });
-    if let Some(details) = value.get("detail").and_then(Value::as_array) {
+    if let Some(details) = value["detail"].as_array() {
         result["validation_errors"] = json!(details.iter().take(4).map(|detail| {
             let location = detail.get("loc").and_then(Value::as_array)
                 .filter(|loc|loc.len()<=13).cloned().unwrap_or_default();

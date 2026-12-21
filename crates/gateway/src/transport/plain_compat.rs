@@ -2,6 +2,7 @@
 //! input item references) return the same 404 before any store, worker or model
 //! access. Explicit persistence/background work returns 400. Full replay with
 //! inline tool calls/results is valid even when the items carry their original IDs.
+use crate::error::invalid;
 use crate::{
     config::{Binding, Target},
     error::ApiError,
@@ -104,35 +105,7 @@ pub(super) fn normalize_chat_store(body: &mut Value, model: &str, binding: &Bind
     let Some(store @ (Value::Bool(true) | Value::Null)) = body.get_mut("store") else {
         return false;
     };
-    let reviewed = matches!(
-        (
-            model,
-            binding.target,
-            binding.profile.as_str(),
-            binding.version.as_str()
-        ),
-        (
-            "deepseek-v4.1-flash-1017",
-            Target::Dynamo,
-            "performance-default-v1",
-            "20261205-t01"
-        ) | (
-            "deepseek-v4.1-flash-1214",
-            Target::Dynamo,
-            "performance-default-v1",
-            "20261214-t01"
-        ) | (
-            "kimi-k3.1-pro",
-            Target::Router,
-            "official-first-v1",
-            "621b730-72c0214"
-        ) | (
-            "glm-5.3-flash",
-            Target::Legacy,
-            "official-first-v1",
-            "72c0214"
-        )
-    );
+    let reviewed = binding.contract(model).chat_store_noop(binding);
     if reviewed {
         *store = Value::Bool(false);
     }
@@ -156,10 +129,10 @@ pub(super) fn cache_only_input(body: &mut Value, api: Api) -> Result<(), ApiErro
         }
         for field in ["store", "background"] {
             if obj.get(field).is_some_and(|v| v != false) {
-                return Err(ApiError::invalid(
+                return invalid(
                     field,
                     "Only stateless requests are allowed for this source.",
-                ));
+                );
             }
         }
     }
@@ -263,25 +236,16 @@ pub(super) fn responses_input(body: &mut Value, local_history: bool) -> Result<(
             continue;
         }
         if obj.get(key).is_some_and(|v| v != false) {
-            return Err(ApiError::invalid(
-                key,
-                "Only stateless Responses are allowed for this source.",
-            ));
+            return invalid(key, "Only stateless Responses are allowed for this source.");
         }
     }
     if !(input.as_str().is_some_and(|s| !s.is_empty())
         || input.as_array().is_some_and(|a| !a.is_empty()))
     {
-        return Err(ApiError::invalid(
-            "input",
-            "Send the full conversation in input.",
-        ));
+        return invalid("input", "Send the full conversation in input.");
     }
     if obj.get("prompt").is_some_and(|v| !v.is_null()) {
-        return Err(ApiError::invalid(
-            "prompt",
-            "Send inline input rather than a stored prompt.",
-        ));
+        return invalid("prompt", "Send inline input rather than a stored prompt.");
     }
     if !local_history {
         obj.insert("store".into(), json!(false));

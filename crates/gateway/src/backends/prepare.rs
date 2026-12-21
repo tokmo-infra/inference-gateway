@@ -1,3 +1,4 @@
+use crate::error::invalid;
 use crate::{
     backends::opaque_id,
     config::{Binding, Target},
@@ -10,18 +11,12 @@ use serde_json::{Value, json};
 type Result<T> = std::result::Result<T, ApiError>;
 
 pub(crate) fn ds41_dynamo_options(model: &str, binding: &Binding) -> bool {
-    binding.target == Target::Dynamo
-        && binding.profile == models::deepseek_controls::PROFILE
-        && matches!(
-            (model, binding.version.as_str()),
-            ("deepseek-v4.1-flash-1017", "20261205-t01" | "20261205")
-                | ("deepseek-v4.1-flash-1214", "20261214-t01")
-        )
+    binding.contract(model).ds_options(binding)
 }
 
 // DeepSeek's Messages input schema permits an absent/null signature. Dynamo
 // requires a string but only consumes the thinking text. Keep opaque strings intact.
-fn normalize_1214_thinking(body: &mut Value) -> Result<bool> {
+fn normalize_unsigned_thinking(body: &mut Value) -> Result<bool> {
     let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
         return Ok(false);
     };
@@ -46,7 +41,10 @@ fn normalize_1214_thinking(body: &mut Value) -> Result<bool> {
                 )
             };
             if !block["thinking"].is_string() {
-                return Err(invalid("thinking", "a thinking block requires a string here"));
+                return Err(invalid(
+                    "thinking",
+                    "a thinking block requires a string here",
+                ));
             }
             match &block["signature"] {
                 Value::String(_) => (),
@@ -90,7 +88,7 @@ fn chat_compat_options(body: &mut Value, reviewed: bool, labels: &mut Vec<String
             continue;
         };
         if !value.is_null() && !value.as_str().is_some_and(|v| allowed.contains(&v)) {
-            return Err(ApiError::invalid(field, message));
+            return invalid(field, message);
         }
         // Only the reviewed binding treats these standard controls as hints.
         if reviewed {
@@ -104,18 +102,25 @@ fn chat_compat_options(body: &mut Value, reviewed: bool, labels: &mut Vec<String
 }
 
 pub fn media_wire(body: &mut Value, api: Api, dynamo: bool, chat_video: bool) -> Result<()> {
-    let kimi = body["model"] == "kimi-k3.1-pro";
-    for slot in media::slots(body, api) {
+    let contract = models::Model::lookup(body["model"].as_str().unwrap_or_default());
+    wire(body, api, dynamo, chat_video, contract)
+}
+fn wire(
+    body: &mut Value,
+    api: Api,
+    dynamo: bool,
+    chat_video: bool,
+    contract: &models::Model,
+) -> Result<()> {
+    let kimi = contract.kimi();
+    for slot in media::slots_for(body, api, contract) {
         let part = body.pointer_mut(&slot.pointer).unwrap();
         let mode = part["type"].as_str().unwrap().to_owned();
         let kind = media::kind(&mode).unwrap();
         if dynamo && kind == "video" && !(api == Api::Chat && chat_video) {
-            return Err(ApiError {
-                status: 400,
-                code: "video_not_supported".into(),
-                message: "video_not_supported".into(),
-                param: Some(slot.location),
-            });
+            return Err(
+                ApiError::new(400, "video_not_supported", "video_not_supported").at(slot.location),
+            );
         }
         if dynamo && api == Api::Chat {
             let field = media::url_field(&mode);
@@ -133,22 +138,22 @@ pub fn media_wire(body: &mut Value, api: Api, dynamo: bool, chat_video: bool) ->
             {
                 let detail = part["image_url"].get("detail").cloned();
                 part["image_url"] = url;
-                if !part.as_object().unwrap().contains_key("detail") {
-                    if let Some(detail) = detail {
-                        part["detail"] = detail;
-                    }
+                if !part.as_object().unwrap().contains_key("detail")
+                    && let Some(detail) = detail
+                {
+                    part["detail"] = detail;
                 }
             }
             if dynamo
                 && !part["image_url"].is_string()
                 && crate::protocol::errors::truthy(&part["file_id"])
             {
-                return Err(ApiError {
-                    status: 400,
-                    code: "media_reference_not_supported".into(),
-                    message: "media_reference_not_supported".into(),
-                    param: Some(format!("{}.file_id", slot.location)),
-                });
+                return Err(ApiError::new(
+                    400,
+                    "media_reference_not_supported",
+                    "media_reference_not_supported",
+                )
+                .at(format!("{}.file_id", slot.location)));
             }
             part.as_object_mut()
                 .unwrap()
@@ -182,18 +187,15 @@ pub async fn request(
     .await
 }
 
-pub async fn request_scoped(
+fn apply_parameters(
     body: &mut Value,
     model: &str,
     api: Api,
     binding: &Binding,
-    scope: super::BindingScope<'_>,
-    media: &media::Adapter,
-    history_expanded: bool,
-    reservation: &mut crate::transport::budget::Reservation,
 ) -> Result<Vec<String>> {
     body["model"] = json!(model);
     let mut labels = vec!["backend-contract".into()];
+    let overrides = binding.parameter_policy.prepare_sampling(body, api)?;
     // Default before model normalization so model-specific constraints still win.
     if api != Api::CountTokens
         && let Some(t) = binding.default_temperature
@@ -219,10 +221,10 @@ pub async fn request_scoped(
         }
         super::protocol_options::normalize(body, api, binding.deepseek_stateless_compat)?;
         if api == Api::Messages
-            && model == "deepseek-v4.1-flash-1214"
+            && binding.contract(model).messages_compat
             && binding.deepseek_stateless_compat
             && ds41_dynamo_options(model, binding)
-            && normalize_1214_thinking(body)?
+            && normalize_unsigned_thinking(body)?
         {
             labels.push("thinking:empty-signature".into());
         }
@@ -230,7 +232,7 @@ pub async fn request_scoped(
     if api == Api::Chat && dynamo && binding.protocol_compat() {
         chat_compat_options(body, ds41_dynamo_options(model, binding), &mut labels)?;
     }
-    let glm = models::glm::supports(model) && binding.profile == "official-first-v1";
+    let glm = binding.contract(model).glm() && binding.profile == "official-first-v1";
     if api == Api::Chat && models::kimi_k3_chat::selected(model, binding) {
         models::kimi_k3_chat::apply(
             body.as_object_mut()
@@ -238,19 +240,20 @@ pub async fn request_scoped(
         )?;
         labels.push("kimi-k3-legacy-chat".into());
     }
-    if models::effort::normalize(
+    let family = binding.family(model);
+    models::effort::apply_policy(
         body,
-        model,
-        Family::resolve(model, binding.model_family.as_deref()),
+        binding.contract(model).glm(),
+        family,
         &binding.profile,
         api,
-    ) {
-        labels.push("effort:unsupported->max".into());
-    }
+        &binding.parameter_policy,
+        &mut labels,
+    )?;
     if api == Api::Responses
         && (binding.target != Target::Legacy
-            || model == "kimi-k3.1-pro"
-            || models::glm::supports(model))
+            || binding.contract(model).kimi()
+            || binding.contract(model).glm())
     {
         responses::normalize(body)?;
         if dynamo
@@ -259,49 +262,78 @@ pub async fn request_scoped(
         {
             responses::omit_builtin_tool_limit_for_client_functions(body)?;
         }
-        media_wire(body, api, false, false)?;
+        wire(body, api, false, false, binding.contract(model))?;
     }
     if glm && api != Api::CountTokens {
-        labels.extend(models::glm::apply(body, api)?);
+        labels.extend(models::glm::apply_resolved(
+            body,
+            api,
+            binding.contract(model),
+        )?);
         // Older native vLLM Responses schemas cannot represent `max`.
         // GLM policy has already put the exact validated effort in template args.
         if api == Api::Responses && binding.responses_effort_in_template {
             body["reasoning"].as_object_mut().unwrap().remove("effort");
         }
     }
-    if Family::resolve(model, binding.model_family.as_deref()) == Family::DeepSeek {
+    if family == Family::DeepSeek {
         models::deepseek::normalize_reasoning_alias(body, api)?;
     }
     if api != Api::CountTokens && binding.target != Target::Legacy {
-        match Family::resolve(model, binding.model_family.as_deref()) {
+        match family {
             Family::Kimi => labels.extend(models::kimi::apply(
                 body,
                 api,
                 Some(binding.kimi_stream_include_usage),
             )?),
             Family::DeepSeek if binding.profile == models::deepseek_controls::PROFILE => {
-                labels.push(models::deepseek_controls::apply_profile(body, api, binding.default_thinking_off)?.into());
+                labels.push(
+                    models::deepseek_controls::apply_profile(
+                        body,
+                        api,
+                        binding.default_thinking_off,
+                    )?
+                    .into(),
+                );
             }
             Family::DeepSeek => models::deepseek::apply(body, api),
             Family::Generic => (),
         }
     }
+    for rule in overrides {
+        let field = rule.field;
+        let prefix = format!("force_sampling:{field}=");
+        labels.retain(|label| !label.starts_with(&prefix));
+        if rule.changed || body.get(field) != Some(&rule.value) {
+            body[field] = rule.value;
+            labels.push(format!("sampling:policy:{field}"));
+        }
+    }
+    Ok(labels)
+}
+
+fn validate_backend_controls(
+    body: &mut Value,
+    model: &str,
+    api: Api,
+    binding: &Binding,
+    history_expanded: bool,
+) -> Result<()> {
     if let Some(limit) = binding.max_stop_sequences {
         let key = match api {
             Api::Chat => Some("stop"),
             Api::Messages => Some("stop_sequences"),
             _ => None,
         };
-        if let Some(key) = key {
-            if body[key]
+        if let Some(key) = key
+            && body[key]
                 .as_array()
                 .is_some_and(|values| values.len() > limit)
-            {
-                return Err(ApiError::invalid(
-                    key,
-                    format!("This backend supports at most {limit} stop strings."),
-                ));
-            }
+        {
+            return invalid(
+                key,
+                format!("This backend supports at most {limit} stop strings."),
+            );
         }
     }
     if api == Api::Responses {
@@ -311,10 +343,10 @@ pub async fn request_scoped(
                     || body.get("previous_response_id").is_some()
                     || body.get("previous_input_messages").is_some()
                 {
-                    return Err(ApiError::invalid(
+                    return invalid(
                         "previous_response_id",
                         "Resolve and expand authorized history before selecting this backend.",
-                    ));
+                    );
                 }
                 body["store"] = json!(false);
             }
@@ -339,80 +371,108 @@ pub async fn request_scoped(
             _ => (),
         }
     }
+    Ok(())
+}
+
+fn dynamo_wire(body: &mut Value, api: Api, binding: &Binding, family: Family) -> Result<()> {
+    if api == Api::Responses
+        && binding.profile == models::deepseek_controls::PROFILE
+        && body["reasoning"]["effort"] == "max"
+    {
+        // The pinned Responses enum lacks max, but its template extension
+        // accepts it. Model policy already set the exact canonical grade.
+        body["reasoning"].as_object_mut().unwrap().remove("effort");
+    }
+    for key in ["nvext", "cache_salt"] {
+        body.as_object_mut().unwrap().remove(key);
+    }
+    if binding.measured_usage {
+        body["nvext"] = json!({"require_measured_usage":true});
+    }
+    if api == Api::Messages
+        && family == Family::DeepSeek
+        && body["stop_sequences"]
+            .as_array()
+            .is_some_and(|stops| !stops.is_empty())
+    {
+        // Stop strings are enforced by Dynamo. Ask it for the matched string
+        // so its Messages converter can distinguish it from an ordinary EOS.
+        body["nvext"]["extra_fields"] = json!(["stop_reason"]);
+    }
+    if api == Api::Responses && family == Family::DeepSeek {
+        if body["input"].is_null() && body["instructions"].as_str().is_some_and(|s| !s.is_empty()) {
+            body["input"] = json!([]);
+        }
+        if body["reasoning"].is_null() {
+            body["reasoning"] = json!({"summary":"auto"});
+        } else if body["reasoning"].is_object()
+            && body["reasoning"]["effort"] != "none"
+            && body["reasoning"]["summary"].is_null()
+        {
+            body["reasoning"]["summary"] = json!("auto");
+        }
+    }
+    // Explicit video policies are applied before Dynamo validates the wire
+    // format. The backend sees only image parts for a frames binding.
+    if !binding.media_inputs.contains_key(api.endpoint()) {
+        wire(
+            body,
+            api,
+            true,
+            binding.dynamo_chat_video,
+            binding.contract(body["model"].as_str().unwrap_or_default()),
+        )?;
+    }
+    Ok(())
+}
+
+pub async fn request_scoped(
+    body: &mut Value,
+    model: &str,
+    api: Api,
+    binding: &Binding,
+    scope: super::BindingScope<'_>,
+    media: &media::Adapter,
+    history_expanded: bool,
+    reservation: &mut crate::transport::budget::Reservation,
+) -> Result<Vec<String>> {
+    let mut labels = apply_parameters(body, model, api, binding)?;
+    validate_backend_controls(body, model, api, binding, history_expanded)?;
+    let dynamo = binding.target == Target::Dynamo;
     if dynamo {
-        if api == Api::Responses
-            && binding.profile == models::deepseek_controls::PROFILE
-            && body["reasoning"]["effort"] == "max"
-        {
-            // The pinned Responses enum lacks max, but its template extension
-            // accepts it. Model policy already set the exact canonical grade.
-            body["reasoning"].as_object_mut().unwrap().remove("effort");
-        }
-        for key in ["nvext", "cache_salt"] {
-            body.as_object_mut().unwrap().remove(key);
-        }
-        if binding.measured_usage {
-            body["nvext"] = json!({"require_measured_usage":true});
-        }
-        if api == Api::Messages
-            && Family::resolve(model, binding.model_family.as_deref()) == Family::DeepSeek
-            && body["stop_sequences"]
-                .as_array()
-                .is_some_and(|stops| !stops.is_empty())
-        {
-            // Stop strings are enforced by Dynamo. Ask it for the matched string
-            // so its Messages converter can distinguish it from an ordinary EOS.
-            body["nvext"]["extra_fields"] = json!(["stop_reason"]);
-        }
-        if api == Api::Responses
-            && Family::resolve(model, binding.model_family.as_deref()) == Family::DeepSeek
-        {
-            if body["input"].is_null()
-                && body["instructions"].as_str().is_some_and(|s| !s.is_empty())
-            {
-                body["input"] = json!([]);
-            }
-            if body["reasoning"].is_null() {
-                body["reasoning"] = json!({"summary":"auto"});
-            } else if body["reasoning"].is_object()
-                && body["reasoning"]["effort"] != "none"
-                && body["reasoning"]["summary"].is_null()
-            {
-                body["reasoning"]["summary"] = json!("auto");
-            }
-        }
-        // Explicit video policies are applied before Dynamo validates the wire
-        // format. The backend sees only image parts for a frames binding.
-        if !binding.media_inputs.contains_key(api.endpoint()) {
-            media_wire(body, api, true, binding.dynamo_chat_video)?;
-        }
+        dynamo_wire(body, api, binding, binding.family(model))?;
     }
     // Conversions depend on the submitted bytes and codec policy, not the caller.
     // The Worker includes kind, profile, policy version and MIME in its digest.
     // Keep this deployment-local domain separate from history and model routing.
     let worker_scope = opaque_id(scope.key, "shared-media-conversions/v1", &[]);
-    let transform = media.transform_with_policy(
+    let transform = media.transform_resolved(
+        binding.contract(model),
         body,
         api,
         binding.media_owner(),
+        binding.image_output.as_ref(),
         binding.media_inputs.get(api.endpoint()).copied(),
         Some(&worker_scope[3..]),
         reservation,
     );
-    let rewrites = if model == "kimi-k3.1-pro" {
+    let rewrites = if binding.contract(model).kimi() {
         tokio::time::timeout(std::time::Duration::from_secs(210), transform)
             .await
-            .map_err(|_| ApiError {
-                status: 504,
-                code: "media_conversion_timeout".into(),
-                message: "media_conversion_timeout".into(),
-                param: None,
+            .map_err(|_| {
+                ApiError::new(504, "media_conversion_timeout", "media_conversion_timeout")
             })??
     } else {
         transform.await?
     };
     if dynamo && (!rewrites.is_empty() || binding.media_inputs.contains_key(api.endpoint())) {
-        media_wire(body, api, true, binding.dynamo_chat_video)?;
+        wire(
+            body,
+            api,
+            true,
+            binding.dynamo_chat_video,
+            binding.contract(body["model"].as_str().unwrap_or_default()),
+        )?;
     }
     labels.extend(rewrites);
     if binding.target == Target::Router {
@@ -437,7 +497,10 @@ mod tests {
     #[test]
     fn malformed_thinking_reports_the_original_position_without_request_values() {
         for (block, field) in [
-            (json!({"type":"thinking","thinking":"private","signature":42}), "signature"),
+            (
+                json!({"type":"thinking","thinking":"private","signature":42}),
+                "signature",
+            ),
             (json!({"type":"thinking","thinking":null}), "thinking"),
             (json!({"type":"thinking"}), "thinking"),
         ] {
@@ -445,7 +508,7 @@ mod tests {
                 {"role":"user","content":"private"},
                 {"role":"assistant","content":[{"type":"text","text":"private"},block]}
             ]});
-            let error = normalize_1214_thinking(&mut body).unwrap_err();
+            let error = normalize_unsigned_thinking(&mut body).unwrap_err();
             let expected = format!("messages[1].content[1].{field}");
             assert_eq!(error.param.as_ref(), Some(&expected));
             assert!(error.message.starts_with(&expected));
@@ -460,7 +523,7 @@ mod tests {
             {"role":"assistant","content":[{"type":"redacted_thinking","data":"x"},42,null]}
         ]});
         let original = body.clone();
-        assert!(!normalize_1214_thinking(&mut body).unwrap());
+        assert!(!normalize_unsigned_thinking(&mut body).unwrap());
         assert_eq!(body, original);
     }
 }

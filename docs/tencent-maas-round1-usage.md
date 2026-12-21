@@ -22,8 +22,7 @@ schema 或 metadata。JSON 响应在历史投影前处理；SSE 在 Router/Dynam
 分流及完成事件捕获前处理，覆盖 created、in_progress、completed、
 incomplete 和 failed 中携带的 response。缺失或 null usage 保持原状。
 
-适用范围是 `scripts/start-shim` 默认使用的 Rust 网关。Python 参考和显式
-旧入口回退代码未在本次改动中调整。Chat、Messages 和缓存实现不属于本项。
+适用范围是 `scripts/start-shim` 默认使用的 Rust 网关。Chat、Messages 和缓存实现不属于本项。
 
 ## 验证入口
 

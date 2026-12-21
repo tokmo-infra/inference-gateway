@@ -5,9 +5,8 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 from PIL import Image
-from shim import shim
-from test_backend_handoff import worker
-from test_rust_http import RustClient
+
+from gateway_testkit import RustClient, worker
 
 
 @pytest.mark.skipif(not os.getenv('RUST_SHIM_BINARY'), reason='requires Rust gateway')
@@ -30,7 +29,6 @@ def test_glm_images_and_live_limits(tmp_path, monkeypatch):
                     backend_bindings={model: dict(target='legacy', namespace='glm-test', profile='official-first-v1',
                         version='test', media_owner='remote-images-worker', responses_history='stateless',
                         endpoints=['chat/completions'], media_inputs={'chat/completions': {'image_inline': True}})})
-                monkeypatch.setattr(shim, 'rules', lambda: rules)
                 for key, value in dict(SHIM_MEDIA_ENABLE='1', SHIM_MEDIA_ENABLE_VIDEO='1', SHIM_MEDIA_SOCKET=sock,
                                        SHIM_BINDING_TENANT='test', SHIM_MEDIA_SINGLE_TENANT='test').items():
                     monkeypatch.setenv(key, value)
@@ -38,10 +36,10 @@ def test_glm_images_and_live_limits(tmp_path, monkeypatch):
                 keyfile.write_bytes(b'a' * 32)
                 for key in ('SHIM_MEDIA_SCOPE_KEY_FILE', 'SHIM_BINDING_KEY_FILE'):
                     monkeypatch.setenv(key, str(keyfile))
-                async with RustClient({}) as client:
+                async with RustClient(rules) as client:
                     path = Path(client.temp.name) / 'rules.json'
                     parts = []
-                    for fmt in ('PNG', 'JPEG', 'BMP', 'WEBP', 'GIF'):
+                    for fmt in ('PNG', 'JPEG', 'BMP', 'WEBP', 'GIF', 'TIFF', 'ICO'):
                         raw = io.BytesIO()
                         Image.new('RGB', (128, 128), 'blue').save(raw, fmt)
                         url = f'data:image/{fmt.lower()};base64,' + base64.b64encode(raw.getvalue()).decode()

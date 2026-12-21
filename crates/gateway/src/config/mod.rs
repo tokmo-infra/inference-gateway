@@ -1,3 +1,5 @@
+pub mod rewrites;
+pub mod registry;
 use crate::protocol::Api;
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
@@ -62,6 +64,9 @@ pub struct MediaInputs {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Binding {
+    pub model_contract: Option<crate::models::Model>,
+    #[serde(default)]
+    pub parameter_policy: rewrites::ParameterPolicy,
     /// Applied only to generation requests that omitted the field, before model policy.
     pub default_temperature: Option<f64>,
     pub sampling_canary: Option<crate::backends::sampling::SamplingCanary>,
@@ -72,6 +77,7 @@ pub struct Binding {
     pub namespace: String,
     pub endpoints: Vec<String>,
     pub media_owner: Option<String>,
+    pub image_output: Option<crate::image_policy::ImageOutput>,
     #[serde(default)]
     pub media_inputs: std::collections::BTreeMap<String, MediaInputs>,
     #[serde(default)]
@@ -129,7 +135,7 @@ impl Binding {
     pub fn history_owner(&self, model: &str) -> &str {
         self.responses_history
             .as_deref()
-            .unwrap_or(if model == "kimi-k3.1-pro" {
+            .unwrap_or(if self.contract(model).kimi() {
                 "stateless"
             } else {
                 "backend"
@@ -146,26 +152,49 @@ impl Binding {
     }
     pub fn validate(&self, model: &str) -> Result<(), String> {
         use crate::models::kimi_k3_chat;
-        if let Some(t) = self.default_temperature {
-            if !(0.0..=2.0).contains(&t) || self.sampling_canary.is_some() {
-                return Err(format!(
-                    "default_temperature for {model} requires 0..=2 and no sampling_canary"
-                ));
+        if let Some(c)=&self.model_contract { c.validate(self)?; }
+        self.parameter_policy.validate(model, self)?;
+        if let Some(out) = &self.image_output {
+            if self.media_owner() == "backend" || self.media_inputs.is_empty() || self.media_inputs.values().any(|p| p.limits.is_none()) {
+                return Err(format!("{model}: image_output requires managed media_inputs and media_limits"));
             }
+            let profile = crate::media::inline_profile(self.contract(model)).ok_or("missing image profile")?;
+            out.validate(profile).map_err(|e| format!("{model}: {e}"))?;
+        }
+        if let Some(t) = self.default_temperature
+            && (!(0.0..=2.0).contains(&t) || self.sampling_canary.is_some())
+        {
+            return Err(format!(
+                "default_temperature for {model} requires 0..=2 and no sampling_canary"
+            ));
         }
         if let Some(policy) = &self.sampling_canary {
             policy.validate(model, self)?;
         }
-        if self.deepseek_stateless_compat && !(self.target == Target::Dynamo && self.protocol_compat()
-            && crate::models::Family::resolve(model,self.model_family.as_deref()) == crate::models::Family::DeepSeek) {
-            return Err("deepseek_stateless_compat requires a DeepSeek Dynamo protocol binding".into());
+        let responses = self.endpoints.iter().any(|e| e == "responses");
+        let dynamo = self.target == Target::Dynamo;
+        let tools = self.responses_tools_compat.unwrap_or(true);
+        if self.deepseek_stateless_compat
+            && !(dynamo
+                && self.protocol_compat()
+                && self.family(model)
+                    == crate::models::Family::DeepSeek)
+        {
+            return Err(
+                "deepseek_stateless_compat requires a DeepSeek Dynamo protocol binding".into(),
+            );
         }
-        if self.responses_optional_hosted_text && !(crate::backends::prepare::ds41_dynamo_options(model, self)
-            && self.protocol_compat() && self.responses_tools_compat.unwrap_or(true)
-            && self.endpoints.iter().any(|e| e == "responses")) {
-            return Err("optional hosted text requires the reviewed DS4.1 Dynamo Responses binding".into());
+        if self.responses_optional_hosted_text
+            && !(crate::backends::prepare::ds41_dynamo_options(model, self)
+                && self.protocol_compat()
+                && tools
+                && responses)
+        {
+            return Err(
+                "optional hosted text requires the reviewed DS4.1 Dynamo Responses binding".into(),
+            );
         }
-        if self.isolate_prefix_cache_per_caller && self.target != Target::Dynamo {
+        if self.isolate_prefix_cache_per_caller && !dynamo {
             return Err("isolate_prefix_cache_per_caller requires dynamo-contract".into());
         }
         if self.profile == kimi_k3_chat::PROFILE
@@ -178,35 +207,23 @@ impl Binding {
                     .into(),
             );
         }
-        if self.responses_encrypted_reasoning == Some(true)
-            && !self.endpoints.iter().any(|e| e == "responses")
-        {
-            return Err(
-                "encrypted reasoning requires Responses".into(),
-            );
+        if self.responses_encrypted_reasoning == Some(true) && !responses {
+            return Err("encrypted reasoning requires Responses".into());
         }
-        if self.responses_echo_controls == Some(true)
-            && !self.endpoints.iter().any(|e| e == "responses")
-        {
+        if self.responses_echo_controls == Some(true) && !responses {
             return Err("control echo requires Responses".into());
         }
-        if self.responses_rejects_max_tool_calls == Some(true)
-            && (self.target != Target::Dynamo || !self.endpoints.iter().any(|e| e == "responses"))
-        {
+        if self.responses_rejects_max_tool_calls == Some(true) && (!dynamo || !responses) {
             return Err("max_tool_calls workaround requires Dynamo Responses".into());
         }
-        if self.responses_search_history == Some(true)
-            && (self.target != Target::Dynamo
-                || !self.endpoints.iter().any(|e| e == "responses")
-                || self.responses_tools_compat == Some(false))
-        {
+        if self.responses_search_history == Some(true) && (!dynamo || !responses || !tools) {
             return Err("search history requires Dynamo Responses tool compatibility".into());
         }
         if self.max_stop_sequences == Some(0) {
             return Err("max_stop_sequences must be positive".into());
         }
         if self.responses_effort_in_template
-            && !(self.target == Target::Legacy && crate::models::glm::supports(model))
+            && !(self.target == Target::Legacy && self.contract(model).glm())
         {
             return Err("template-only Responses effort requires a native GLM binding".into());
         }
@@ -231,7 +248,7 @@ impl Binding {
             return Err("unsupported endpoints".into());
         }
         if self.target != Target::Legacy
-            && model == "kimi-k3.1-pro"
+            && self.contract(model).kimi()
             && self.profile != "official-first-v1"
         {
             return Err("K31 requires official-first-v1".into());
@@ -244,12 +261,12 @@ impl Binding {
         for (endpoint, inputs) in &self.media_inputs {
             if !self.endpoints.contains(endpoint) || endpoint == "messages/count_tokens"
                 || self.media_owner() == "backend"
-                || !crate::media::worker_model(model)
+                || !self.contract(model).media_worker()
             {
                 return Err(format!("{model}: unsupported media_inputs endpoint {endpoint}"));
             }
             if [inputs.video_inline, inputs.video_url].contains(&VideoInput::Native)
-                && !(model == "kimi-k3.1-pro" && endpoint == "chat/completions" && self.target == Target::Router)
+                && !(self.contract(model).kimi() && endpoint == "chat/completions" && self.target == Target::Router)
             {
                 return Err(format!("{model}: native video requires K31 Router Chat"));
             }
@@ -291,15 +308,14 @@ impl Binding {
         {
             return Err("invalid deadline".into());
         }
-        if let Some(header) = &self.session_affinity_header {
-            if self.target != Target::Dynamo
+        if let Some(header) = &self.session_affinity_header
+            && (self.target != Target::Dynamo
                 || !matches!(
                     header.to_ascii_lowercase().as_str(),
                     "x-session-id" | "thread-id" | "x-claude-code-session-id"
-                )
-            {
-                return Err("invalid public session affinity header".into());
-            }
+                ))
+        {
+            return Err("invalid public session affinity header".into());
         }
         if self
             .model_family
@@ -386,7 +402,7 @@ impl Rules {
         if let Some(limits) = self.media_limits {
             limits.validate()?;
             for (name, binding) in &mut self.backend_bindings {
-                if !crate::media::worker_model(name) { continue; }
+                if !binding.contract(name).media_worker() { continue; }
                 for endpoint in &binding.endpoints {
                     if endpoint == "messages/count_tokens" { continue; }
                     let policy = binding.media_inputs.get_mut(endpoint)

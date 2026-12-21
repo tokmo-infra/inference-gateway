@@ -2,14 +2,11 @@ import asyncio
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
-from shim import shim
-from test_rust_http import RustClient
-from test_rust_runtime import binding, rust_environment
 from types import SimpleNamespace
-from aiohttp.test_utils import TestClient
-from shim.shim_projection import encode_event
 from test_router_http import configure
 from test_dynamo_http import events
+
+from gateway_testkit import RustClient, binding, encode_event
 
 
 ADAPTIVE_CASES = [
@@ -31,12 +28,18 @@ ADAPTIVE_CASES = [
     ('messages', {'type': 'enabled', 'budget_tokens': 1023}),
     ('chat/completions', {'type': 'adaptive'}), ('responses', {'type': 'adaptive'}),
 ])
-def test_adaptive_does_not_relax_other_thinking_validation(api, thinking):
-    from shim.kimi_policy import apply
-    from shim.shim_protocol import ProtocolError
-    with pytest.raises(ProtocolError) as error:
-        apply({'thinking': thinking}, api, None)
-    assert error.value.param == 'thinking'
+def test_adaptive_does_not_relax_other_thinking_validation(rust_environment, api, thinking):
+    async def run():
+        model = 'kimi-k3.1-pro'
+        rules = {'model_routes': {model: 'http://127.0.0.1:9'},
+                 'backend_bindings': {model: {**binding(), 'profile': 'official-first-v1'}}}
+        async with RustClient(rules) as client:
+            body = {'model': model, 'thinking': thinking}
+            body.update({'input': 'OK'} if api == 'responses' else {'messages': [{'role': 'user', 'content': 'OK'}]})
+            response = await client.post('/v1/' + api, json=body)
+            assert response.status == 400, await response.text()
+            assert (await response.json())['error']['param'] == 'thinking'
+    asyncio.run(run())
 
 @pytest.mark.parametrize('api,control', [('chat/completions',{'reasoning_effort':'none'}),
     ('responses',{'reasoning':{'effort':'none'}}),
@@ -55,8 +58,7 @@ def test_disabled_thinking_reaches_backend(rust_environment, monkeypatch, api, c
         async with TestServer(app) as upstream:
             rules={'model_routes':{'kimi-k3.1-pro':str(upstream.make_url('/')).rstrip('/')},
                 'backend_bindings':{'kimi-k3.1-pro':{**binding(),'profile':'official-first-v1'}}}
-            monkeypatch.setattr(shim,'rules',lambda:rules)
-            async with RustClient({}) as client:
+            async with RustClient(rules) as client:
                 body={'model':'kimi-k3.1-pro','input' if api=='responses' else 'messages':[{'role':'user','content':'Reply OK.'}],**control}
                 response=await client.post('/v1/'+api,json=body)
                 assert response.status==200,await response.text();await response.read()
@@ -64,10 +66,9 @@ def test_disabled_thinking_reaches_backend(rust_environment, monkeypatch, api, c
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('implementation', ['python', 'rust'])
 @pytest.mark.parametrize('label,stream,options,max_tokens,output_config', ADAPTIVE_CASES,
                          ids=[case[0] for case in ADAPTIVE_CASES])
-def test_adaptive_thinking_reaches_backend(tmp_path, monkeypatch, implementation, label, stream, options, max_tokens, output_config):
+def test_adaptive_thinking_reaches_backend(tmp_path, monkeypatch, label, stream, options, max_tokens, output_config):
     """Adaptive is native Messages configuration; retain it and the output cap."""
     thinking = {'type': 'adaptive', **options}
     reason = 'max_tokens' if max_tokens == 1 else 'end_turn'
@@ -104,9 +105,7 @@ def test_adaptive_thinking_reaches_backend(tmp_path, monkeypatch, implementation
         app.router.add_post('/v1/messages', backend)
         async with TestServer(app) as upstream:
             configure(tmp_path, monkeypatch, SimpleNamespace(url=str(upstream.make_url('')).rstrip('/')))
-            client = (RustClient({}) if implementation == 'rust' else
-                      TestClient(TestServer(shim.create_app(), handler_cancellation=True)))
-            async with client:
+            async with RustClient() as client:
                 body = {'model': 'kimi-k3.1-pro', 'messages': [{'role': 'user', 'content': 'Reply OK.'}],
                         'stream': stream, 'thinking': thinking, 'max_tokens': max_tokens,
                         'output_config': output_config}

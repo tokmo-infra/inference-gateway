@@ -38,13 +38,13 @@ static DISK_BUDGET: LazyLock<Option<u64>> = LazyLock::new(|| {
 });
 static QUEUE: LazyLock<mpsc::SyncSender<Value>> = LazyLock::new(|| {
     let (sender, receiver) = mpsc::sync_channel::<Value>(256);
-    let shared=std::env::var_os("SHIM_SHARED_DIAGNOSTIC_DIR").is_some();
+    let shared = std::env::var_os("SHIM_SHARED_DIAGNOSTIC_DIR").is_some();
     let directory = std::env::var_os("SHIM_FAILURE_REASON_DIR");
     PERSISTENT.store(shared || directory.is_some(), Ordering::Relaxed);
     let _ = std::thread::Builder::new()
         .name("shim-failure-reasons".into())
         .spawn(move || {
-            let pool=super::shared_diagnostics::Pool::configured("reasons");
+            let pool = super::shared_diagnostics::Pool::configured("reasons");
             let mut writer = match *DISK_BUDGET {
                 _ if shared => Ok(None),
                 Some(max_bytes) => directory
@@ -67,20 +67,55 @@ static QUEUE: LazyLock<mpsc::SyncSender<Value>> = LazyLock::new(|| {
                     Ok(value) => value,
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        if let Ok(Some(p))=&pool {if p.write(None).is_err(){ERRORS.fetch_add(1,Ordering::Relaxed);AVAILABLE.store(false,Ordering::Relaxed);}} else if let Ok(Some(writer)) = &mut writer {
-                            if writer.prune(files::now(), 0).is_err() {
+                        if let Ok(Some(p)) = &pool {
+                            if p.write(None).is_err() {
                                 ERRORS.fetch_add(1, Ordering::Relaxed);
                                 AVAILABLE.store(false, Ordering::Relaxed);
                             }
+                        } else if let Ok(Some(writer)) = &mut writer
+                            && writer.prune(files::now(), 0).is_err()
+                        {
+                            ERRORS.fetch_add(1, Ordering::Relaxed);
+                            AVAILABLE.store(false, Ordering::Relaxed);
                         }
                         continue;
                     }
                 };
+                if shared {
+                    let mut batch = super::shared_diagnostics::Batch::default();
+                    for item in std::iter::once(value).chain(receiver.try_iter()).take(32) {
+                        match serde_json::to_vec(&item) {
+                            Ok(mut line) => {
+                                line.push(b'\n');
+                                batch.push(line);
+                            }
+                            Err(_) => {
+                                ERRORS.fetch_add(1, Ordering::Relaxed);
+                                DROPPED.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        if batch.full() {
+                            break;
+                        }
+                    }
+                    let count = batch.len();
+                    let success = if let Ok(Some(p)) = &pool {
+                        batch.flush(p, &WRITTEN, &ERRORS)
+                    } else {
+                        ERRORS.fetch_add(count, Ordering::Relaxed);
+                        false
+                    };
+                    AVAILABLE.store(success, Ordering::Relaxed);
+                    if !success {
+                        DROPPED.fetch_add(count, Ordering::Relaxed);
+                    }
+                    continue;
+                }
                 let mut line = Vec::new();
                 let encoded = serde_json::to_writer(&mut line, &value);
                 line.push(b'\n');
                 let success = encoded.is_ok()
-                    && if shared {pool.as_ref().is_ok_and(|p|p.as_ref().is_some_and(|p|p.write(Some(&line)).is_ok()))} else {match &mut writer {
+                    && match &mut writer {
                         Ok(Some(writer)) => writer.append(&line, files::now()).is_ok(),
                         Ok(None) => {
                             let mut output = b"[shim failure] ".to_vec();
@@ -88,7 +123,7 @@ static QUEUE: LazyLock<mpsc::SyncSender<Value>> = LazyLock::new(|| {
                             std::io::stderr().lock().write_all(&output).is_ok()
                         }
                         Err(_) => false,
-                    }};
+                    };
                 AVAILABLE.store(success, Ordering::Relaxed);
                 if success {
                     WRITTEN.fetch_add(1, Ordering::Relaxed);
@@ -115,7 +150,11 @@ pub fn metrics() -> String {
         u8::from(PERSISTENT.load(Ordering::Relaxed)),
         u8::from(AVAILABLE.load(Ordering::Relaxed)),
         files::RETENTION_SECONDS,
-        if std::env::var_os("SHIM_SHARED_DIAGNOSTIC_DIR").is_some(){super::shared_diagnostics::CAP}else{DISK_BUDGET.unwrap_or(0)},
+        if std::env::var_os("SHIM_SHARED_DIAGNOSTIC_DIR").is_some() {
+            super::shared_diagnostics::CAP
+        } else {
+            DISK_BUDGET.unwrap_or(0)
+        },
     )
 }
 pub struct Context {

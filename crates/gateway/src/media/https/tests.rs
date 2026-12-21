@@ -114,6 +114,8 @@ async fn origin(req: Request) -> Response {
         "/test-video" => reply(200, &[("content-type", "video/mp4")],
             Body::from(std::fs::read(std::env::var("SHIM_TEST_MP4").unwrap()).unwrap())),
         "/png" => reply(200, &[("content-type", "image/x-png; marker=1")], png()),
+        "/opaque-png" => reply(200, &[("content-type", "application/octet-stream")], png()),
+        "/opaque-html" => reply(200, &[("content-type", "application/octet-stream")], Body::from("<html>")),
         "/cdn-webp-label" => reply(200, &[("content-type", "image/webp")], png()),
         "/needs-query" if req.uri().query() == Some("signed=fixture%2Btoken") => {
             reply(200, &[("content-type", "image/png")], png())
@@ -307,7 +309,7 @@ async fn tls_download_validates_every_redirect_and_rejects_unbounded_or_non_imag
         fixture: Some(fixture),
         ..Fetcher::new()
     };
-    for route in ["png", "cdn-webp-label", "redirect", "needs-query?signed=fixture%2Btoken"] {
+    for route in ["png", "opaque-png", "cdn-webp-label", "redirect", "needs-query?signed=fixture%2Btoken"] {
         let url = target(&format!("https://{HOST}/{route}"), None, "fixture").unwrap();
         let (mime, data) = fetcher.fetch(url, "fixture").await.unwrap();
         assert_eq!(mime, "image/png");
@@ -317,6 +319,7 @@ async fn tls_download_validates_every_redirect_and_rejects_unbounded_or_non_imag
         ("loop", "media_url_redirect_limit", 400),
         ("private", "media_url_not_supported", 400),
         ("bad-image", "invalid_media", 400),
+        ("opaque-html", "invalid_media", 400),
         ("downgrade", "media_url_not_supported", 400),
         ("userinfo", "media_url_not_supported", 400),
         ("missing-location", "media_url_fetch_failed", 502),
@@ -445,8 +448,8 @@ async fn deepseek_worker_result_limit_covers_declared_streamed_and_unchanged_byt
     };
     let exact = result("exact").await.unwrap();
     assert_eq!(exact.content_length(), None);
-    let (_, payload, changed) = adapter
-        .read_result(exact, PNG, 0, path, true, "image", "deepseek", None)
+    let (_, payload, changed, _) = adapter
+        .read_result(exact, PNG, 0, path, true, "image", "deepseek", None, None)
         .await
         .unwrap();
     assert!(changed);
@@ -463,9 +466,10 @@ async fn deepseek_worker_result_limit_covers_declared_streamed_and_unchanged_byt
         assert_eq!(res.content_length(), size);
         invalid(
             adapter
-                .read_result(res, PNG, 0, path, true, "image", "deepseek", None)
+                .read_result(res, PNG, 0, path, true, "image", "deepseek", None, None)
                 .await
-                .unwrap_err(),
+                .err()
+                .unwrap(),
         );
     }
 
@@ -485,18 +489,35 @@ async fn deepseek_worker_result_limit_covers_declared_streamed_and_unchanged_byt
                 "image",
                 "deepseek",
                 None,
+                None,
             )
             .await;
         if size == DEEPSEEK_IMAGE_RESULT {
-            let (_, output, changed) = actual.unwrap();
+            let (_, output, changed, _) = actual.unwrap();
             assert!(!changed);
             assert!(output == input);
         } else {
-            invalid(actual.unwrap_err());
+            invalid(actual.err().unwrap());
         }
     }
 
-    let (_, payload, _) = adapter
+    let budget = crate::transport::budget::Budget::new(512);
+    let denied = adapter
+        .read_result(
+            result("exact").await.unwrap(),
+            PNG,
+            0,
+            path,
+            true,
+            "image",
+            "kimi-live-v1",
+            None,
+            Some(budget.reservation()),
+        )
+        .await;
+    assert_eq!(denied.err().unwrap().code, "gateway_capacity_exceeded");
+    assert_eq!(budget.used(), 0);
+    let (_, payload, _, _) = adapter
         .read_result(
             result("streamed-large").await.unwrap(),
             PNG,
@@ -505,6 +526,7 @@ async fn deepseek_worker_result_limit_covers_declared_streamed_and_unchanged_byt
             true,
             "image",
             "kimi-live-v1",
+            None,
             None,
         )
         .await
@@ -1473,6 +1495,8 @@ async fn inline_wrong_raster_label_uses_worker_and_rewrites_unchanged_result() {
     for (declared, actual, data, ok) in [("image/png","image/jpeg","/9j/AQID",true),
         ("image/jpeg","image/png",PNG,true),("image/png","image/png",PNG,true),
         ("image/x-webp","image/png",PNG,true),
+        ("application/octet-stream","image/png",PNG,true),
+        ("application/octet-stream","image/jpeg","PGh0bWw+",false),
         ("image/png","image/jpeg","/9j/AA==",false),("image/gif","image/gif",PNG,false)] {
         let mut req = json!({"model":"deepseek-v4.1-flash-1017","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":format!("data:{declared};base64,{data}"),"detail":"high"}}]}]});
         let mut charge = Budget::new(128 * 1024 * 1024).reservation();

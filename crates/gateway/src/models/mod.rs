@@ -1,4 +1,6 @@
 //! Model profiles never select a Router/Dynamo or render an engine prompt.
+mod capabilities;
+pub use capabilities::{Adapter,Model};
 pub mod deepseek;
 pub(crate) mod deepseek_stateless;
 pub mod deepseek_controls;
@@ -21,15 +23,7 @@ impl Family {
             Some("deepseek") => Self::DeepSeek,
             Some("kimi") => Self::Kimi,
             Some("generic") => Self::Generic,
-            _ if model == "kimi-k3.1-pro" => Self::Kimi,
-            _ if matches!(
-                model,
-                "deepseek-v4.1-flash-1017" | "deepseek-v4.1-flash-1214" | "deepseek-v4.1-flash" | "deepseek-4.1-flash"
-            ) =>
-            {
-                Self::DeepSeek
-            }
-            _ => Self::Generic,
+            _ => Model::lookup(model).family(),
         }
     }
 }

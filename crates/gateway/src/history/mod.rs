@@ -1,5 +1,5 @@
 //! Tenant-scoped Responses history. Blocking workers handle disk access.
-use crate::error::ApiError;
+use crate::error::{ApiError, invalid};
 use fs2::FileExt;
 use hmac::{Hmac, Mac};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -46,44 +46,50 @@ pub fn limits() -> &'static HistoryLimits {
 }
 pub const PEER_PATH: &str = "/_shim/internal/response-history/v1";
 type Result<T> = std::result::Result<T, ApiError>;
-pub fn unavailable() -> ApiError {
-    ApiError {
-        status: 503,
-        code: "history_unavailable".into(),
-        message: "The response history owner is temporarily unavailable.".into(),
-        param: None,
+// Collapse opaque I/O, transport and serialization failures at the history boundary.
+// Classified errors (quota, conflict, missing IDs) retain their own status.
+trait HistoryResult<T> {
+    fn or_unavailable(self) -> Result<T>;
+}
+impl<T, E> HistoryResult<T> for std::result::Result<T, E> {
+    fn or_unavailable(self) -> Result<T> {
+        self.map_err(|_| unavailable())
     }
+}
+
+pub fn unavailable() -> ApiError {
+    ApiError::new(
+        503,
+        "history_unavailable",
+        "The response history owner is temporarily unavailable.",
+    )
 }
 pub fn missing() -> ApiError {
-    ApiError {
-        status: 404,
-        code: "response_not_found".into(),
-        message: "The previous response is unavailable. To start a new conversation, omit previous_response_id and send the full conversation in input, including any tool calls and results.".into(),
-        param: Some("previous_response_id".into()),
-    }
+    ApiError::new(404, "response_not_found", "The previous response is unavailable. To start a new conversation, omit previous_response_id and send the full conversation in input, including any tool calls and results.").at("previous_response_id")
 }
 pub fn too_large() -> ApiError {
-    ApiError {
-        status: 413,
-        code: "history_too_large".into(),
-        message: "The conversation exceeds the response history size limit.".into(),
-        param: Some("input".into()),
-    }
+    ApiError::new(
+        413,
+        "history_too_large",
+        "The conversation exceeds the response history size limit.",
+    )
+    .at("input")
 }
 fn full() -> ApiError {
-    ApiError {
-        status: 507,
-        code: "history_full".into(),
-        message: "The conversation storage shard is full.".into(),
-        param: None,
-    }
+    ApiError::new(
+        507,
+        "history_full",
+        "The conversation storage shard is full.",
+    )
 }
-fn db_error(e: rusqlite::Error) -> ApiError {
-    if matches!(e,rusqlite::Error::SqliteFailure(ref error,_) if error.code==rusqlite::ErrorCode::DiskFull)
-    {
-        full()
-    } else {
-        unavailable()
+impl From<rusqlite::Error> for ApiError {
+    fn from(error: rusqlite::Error) -> Self {
+        match error {
+            rusqlite::Error::SqliteFailure(e, _) if e.code == rusqlite::ErrorCode::DiskFull => {
+                full()
+            }
+            _ => unavailable(),
+        }
     }
 }
 fn now() -> f64 {
@@ -171,10 +177,10 @@ impl LocalHistory {
                 .recursive(true)
                 .mode(0o700)
                 .create(path)
-                .map_err(|_| unavailable())?;
+                .or_unavailable()?;
         }
         // The deployment owns mode 0700; refuse an existing shared/symlink directory.
-        let meta = std::fs::symlink_metadata(path).map_err(|_| unavailable())?;
+        let meta = std::fs::symlink_metadata(path).or_unavailable()?;
         if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
             return Err(unavailable());
         }
@@ -186,9 +192,9 @@ impl LocalHistory {
                 .mode(0o600)
                 .custom_flags(libc::O_NOFOLLOW | if exclusive { libc::O_NONBLOCK } else { 0 })
                 .open(path.join(name))
-                .map_err(|_| unavailable())?;
+                .or_unavailable()?;
             if exclusive {
-                let meta = file.metadata().map_err(|_| unavailable())?;
+                let meta = file.metadata().or_unavailable()?;
                 if !meta.is_file()
                     || meta.nlink() != 1
                     || meta.mode() & 0o077 != 0
@@ -201,19 +207,12 @@ impl LocalHistory {
         };
         let lock = open("responses.lock")?;
         if exclusive {
-            FileExt::try_lock_exclusive(&lock).map_err(|_| unavailable())?;
+            FileExt::try_lock_exclusive(&lock).or_unavailable()?;
         } else {
-            lock.lock_exclusive().map_err(|_| unavailable())?;
+            lock.lock_exclusive().or_unavailable()?;
         }
         let db_file = open("responses.sqlite3")?;
-        if db_file
-            .metadata()
-            .map_err(|_| unavailable())?
-            .permissions()
-            .mode()
-            & 0o077
-            != 0
-        {
+        if db_file.metadata().or_unavailable()?.permissions().mode() & 0o077 != 0 {
             return Err(unavailable());
         }
         let db = if exclusive {
@@ -223,51 +222,55 @@ impl LocalHistory {
             )
         } else {
             Connection::open(path.join("responses.sqlite3"))
-        }
-        .map_err(db_error)?;
+        }?;
         let pages = (capacity - capacity.saturating_div(8).min(1024 * 1024 * 1024)) / 4096;
         if pages < 16 {
             return Err(unavailable());
         }
-        db.execute_batch("PRAGMA page_size=4096; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;").map_err(db_error)?;
-        let actual: i64 = db
-            .query_row(&format!("PRAGMA max_page_count={pages}"), [], |r| r.get(0))
-            .map_err(db_error)?;
+        db.execute_batch("PRAGMA page_size=4096; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?;
+        let actual: i64 =
+            db.query_row(&format!("PRAGMA max_page_count={pages}"), [], |r| r.get(0))?;
         if actual != pages as i64 {
             return Err(unavailable());
         }
         if exclusive && !create {
             // Check the existing schema before serving IDs issued by an earlier process.
-            db.prepare("SELECT root,scope,model,expires,bytes FROM sessions WHERE 0")
-                .map_err(db_error)?;
-            db.prepare("SELECT id,root,parent,input,output FROM turns WHERE 0")
-                .map_err(db_error)?;
+            db.prepare("SELECT root,scope,model,expires,bytes FROM sessions WHERE 0")?;
+            db.prepare("SELECT id,root,parent,input,output FROM turns WHERE 0")?;
         }
         db.execute_batch("CREATE TABLE IF NOT EXISTS sessions(root TEXT PRIMARY KEY,scope TEXT NOT NULL,model TEXT NOT NULL,expires REAL NOT NULL,bytes INTEGER NOT NULL);
             CREATE INDEX IF NOT EXISTS session_expiry ON sessions(expires);
             CREATE TABLE IF NOT EXISTS turns(id TEXT PRIMARY KEY,root TEXT NOT NULL REFERENCES sessions(root) ON DELETE CASCADE,parent TEXT,input BLOB NOT NULL,output BLOB NOT NULL);
-            CREATE INDEX IF NOT EXISTS turns_root ON turns(root);").map_err(db_error)?;
+            CREATE INDEX IF NOT EXISTS turns_root ON turns(root);")?;
         if exclusive || cfg!(test) {
             conversations::init(&db)?;
             conversation_retry::init(&db)?;
         }
-        if !exclusive { FileExt::unlock(&lock).map_err(|_| unavailable())?; }
-        Ok(Self { db, lock, directory: path.to_owned(), ttl, exclusive })
+        if !exclusive {
+            FileExt::unlock(&lock).or_unavailable()?;
+        }
+        Ok(Self {
+            db,
+            lock,
+            directory: path.to_owned(),
+            ttl,
+            exclusive,
+        })
     }
     pub fn dispatch(&mut self, op: &str, args: &[Value]) -> Result<Value> {
         self.locked(|local| local.operation(op, args))
     }
     fn locked<T>(&mut self, run: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         if self.exclusive { return run(self); }
-        self.lock.lock_exclusive().map_err(|_| unavailable())?;
+        self.lock.lock_exclusive().or_unavailable()?;
         let result = run(self);
-        let unlock = FileExt::unlock(&self.lock).map_err(|_| unavailable());
+        let unlock = FileExt::unlock(&self.lock).or_unavailable();
         result.and_then(|v| unlock.map(|_| v))
     }
     fn operation(&mut self, op: &str, args: &[Value]) -> Result<Value> {
         if op == "cleanup" {
             let wall = now();
-            self.db.execute("DELETE FROM sessions WHERE root IN (SELECT root FROM sessions WHERE expires<=? LIMIT 8)",[wall]).map_err(db_error)?;
+            self.db.execute("DELETE FROM sessions WHERE root IN (SELECT root FROM sessions WHERE expires<=? LIMIT 8)",[wall])?;
             if self.exclusive || cfg!(test) { self.cleanup_conversations(wall)?; }
             return Ok(Value::Null);
         }
@@ -283,7 +286,7 @@ impl LocalHistory {
                 let query = |key: &str| {
                     self.db
                         .query_row(&format!("PRAGMA {key}"), [], |r| r.get::<_, i64>(0))
-                        .map_err(db_error)
+                        .map_err(ApiError::from)
                 };
                 let free = (query("max_page_count")? - query("page_count")?
                     + query("freelist_count")?)
@@ -298,8 +301,7 @@ impl LocalHistory {
                         params![root, scope, model, now()],
                         |r| r.get::<_, u8>(0),
                     )
-                    .optional()
-                    .map_err(db_error)?;
+                    .optional()?;
                 if found.is_none() {
                     return Err(missing());
                 }
@@ -320,8 +322,7 @@ impl LocalHistory {
                                 ))
                             },
                         )
-                        .optional()
-                        .map_err(db_error)?
+                        .optional()?
                         .ok_or_else(missing)?;
                     size += row.1.len() + row.2.len();
                     if size > limits().bytes || suffix.len() >= limits().turns {
@@ -333,10 +334,7 @@ impl LocalHistory {
                 let mut all = Vec::new();
                 for (input, output) in suffix.into_iter().rev() {
                     for part in [input, output] {
-                        all.extend(
-                            serde_json::from_slice::<Vec<Value>>(&part)
-                                .map_err(|_| unavailable())?,
-                        );
+                        all.extend(serde_json::from_slice::<Vec<Value>>(&part).or_unavailable()?);
                     }
                 }
                 Ok(Value::Array(all))
@@ -357,32 +355,29 @@ impl LocalHistory {
                 if size > limits().bytes {
                     return Err(too_large());
                 }
-                self.db.execute("DELETE FROM sessions WHERE root IN (SELECT root FROM sessions WHERE expires<=? LIMIT 8)",[now()]).map_err(db_error)?;
-                let tx = self.db.transaction().map_err(db_error)?;
+                self.db.execute("DELETE FROM sessions WHERE root IN (SELECT root FROM sessions WHERE expires<=? LIMIT 8)",[now()])?;
+                let tx = self.db.transaction()?;
                 let wall = now();
                 if let Some(parent) = parent {
-                    let bytes=tx.query_row("SELECT bytes FROM sessions JOIN turns USING(root) WHERE root=? AND scope=? AND model=? AND expires>? AND id=?",params![root,scope,model,wall,parent],|r|r.get::<_,i64>(0)).optional().map_err(db_error)?.ok_or_else(missing)?;
+                    let bytes=tx.query_row("SELECT bytes FROM sessions JOIN turns USING(root) WHERE root=? AND scope=? AND model=? AND expires>? AND id=?",params![root,scope,model,wall,parent],|r|r.get::<_,i64>(0)).optional()?.ok_or_else(missing)?;
                     if bytes + size as i64 > limits().bytes as i64 {
                         return Err(too_large());
                     }
                     tx.execute(
                         "UPDATE sessions SET expires=?,bytes=bytes+? WHERE root=?",
                         params![wall + self.ttl, size as i64, root],
-                    )
-                    .map_err(db_error)?;
+                    )?;
                 } else {
                     tx.execute(
                         "INSERT INTO sessions VALUES(?,?,?,?,?)",
                         params![root, scope, model, wall + self.ttl, size as i64],
-                    )
-                    .map_err(db_error)?;
+                    )?;
                 }
                 tx.execute(
                     "INSERT INTO turns VALUES(?,?,?,?,?)",
                     params![id, root, parent, input, output],
-                )
-                .map_err(db_error)?;
-                tx.commit().map_err(db_error)?;
+                )?;
+                tx.commit()?;
                 Ok(Value::Null)
             }
             _ => Err(unavailable()),
@@ -422,7 +417,7 @@ impl Cluster {
             return Err(unavailable());
         }
         if let Some(url) = peer_url {
-            let parsed = url::Url::parse(url).map_err(|_| unavailable())?;
+            let parsed = url::Url::parse(url).or_unavailable()?;
             let loopback = parsed
                 .host_str()
                 .and_then(|h| h.parse::<std::net::IpAddr>().ok())
@@ -474,7 +469,7 @@ impl Cluster {
         let local =
             tokio::task::spawn_blocking(move || LocalHistory::open(&directory, capacity, 86400.))
                 .await
-                .map_err(|_| unavailable())??;
+                .or_unavailable()??;
         Ok(Arc::new(Self {
             local: Storage::Inline(Arc::new(Mutex::new(local))),
             node,
@@ -529,17 +524,14 @@ impl Cluster {
         self
     }
     pub fn scope(&self, headers: &http::HeaderMap) -> Result<String> {
-        let denied = || ApiError {
-            status: 401,
-            code: "history_identity_required".into(),
-            message: "A verified tenant is required for response history.".into(),
-            param: None,
+        let denied = || {
+            ApiError::new(
+                401,
+                "history_identity_required",
+                "A verified tenant is required for response history.",
+            )
         };
-        let one = |name: &str| {
-            let mut all = headers.get_all(name).iter();
-            let v = all.next()?.to_str().ok()?;
-            if all.next().is_some() { None } else { Some(v) }
-        };
+        let one = |name: &str| crate::protocol::headers::single(headers, name);
         if let Some(key) = &self.identity_key {
             let tenant = one("x-shim-history-tenant").ok_or_else(denied)?;
             let proof = one("x-shim-history-proof").ok_or_else(denied)?;
@@ -571,9 +563,9 @@ impl Cluster {
             Storage::Inline(local) => local.clone(),
         };
         let op = op.to_owned();
-        tokio::task::spawn_blocking(move || {
-            local.lock().map_err(|_| unavailable())?.dispatch(&op, &args)
-        }).await.map_err(|_| unavailable())?
+        tokio::task::spawn_blocking(move || local.lock().or_unavailable()?.dispatch(&op, &args))
+            .await
+            .or_unavailable()?
     }
     #[cfg(test)]
     async fn with_local<T: Send + 'static>(
@@ -582,8 +574,9 @@ impl Cluster {
     ) -> Result<T> {
         let Storage::Inline(local) = &self.local else { return Err(unavailable()); };
         let local = local.clone();
-        tokio::task::spawn_blocking(move || local.lock().map_err(|_| unavailable())?.locked(run))
-            .await.map_err(|_| unavailable())?
+        tokio::task::spawn_blocking(move || local.lock().or_unavailable()?.locked(run))
+            .await
+            .or_unavailable()?
     }
     pub async fn call(&self, op: &str, args: Vec<Value>) -> Result<Value> {
         let id = args.first().and_then(Value::as_str).ok_or_else(missing)?;
@@ -617,7 +610,7 @@ impl Cluster {
             .body(payload)
             .send()
             .await
-            .map_err(|_| unavailable())?;
+            .or_unavailable()?;
         match res.status().as_u16() {
             200 => (),
             404 => return Err(missing()),
@@ -626,13 +619,13 @@ impl Cluster {
             _ => return Err(unavailable()),
         }
         let mut bytes = Vec::new();
-        while let Some(chunk) = res.chunk().await.map_err(|_| unavailable())? {
+        while let Some(chunk) = res.chunk().await.or_unavailable()? {
             if bytes.len() + chunk.len() > MAX_HISTORY + 8192 {
                 return Err(unavailable());
             }
             bytes.extend_from_slice(&chunk);
         }
-        serde_json::from_slice(&bytes).map_err(|_| unavailable())
+        serde_json::from_slice(&bytes).or_unavailable()
     }
     pub async fn allocate(
         &self,
@@ -700,11 +693,7 @@ impl Cluster {
         if self.peer_node.is_none() {
             return Err(missing());
         }
-        let one = |name: &str| {
-            let mut values = headers.get_all(name).iter();
-            let value = values.next()?.to_str().ok()?;
-            values.next().is_none().then_some(value)
-        };
+        let one = |name: &str| crate::protocol::headers::single(headers, name);
         let stamp = one("x-shim-history-time").unwrap_or("");
         let tag = one("x-shim-history-peer").unwrap_or("");
         if stamp.is_empty()
@@ -729,7 +718,7 @@ impl Cluster {
         let values: Vec<Value> = serde_json::from_slice(payload)
             .map_err(|_| ApiError::invalid("", "Invalid peer payload."))?;
         if values.len() < 4 {
-            return Err(ApiError::invalid("", "Invalid peer payload."));
+            return invalid("", "Invalid peer payload.");
         }
         let op = values[0].as_str().unwrap_or("");
         let id = values[1].as_str().unwrap_or("");
@@ -742,7 +731,7 @@ impl Cluster {
             || !(matches!(op, "room" | "read") && values.len() == 4
                 || op == "write" && values.len() == 7)
         {
-            return Err(ApiError::invalid("", "Invalid peer payload."));
+            return invalid("", "Invalid peer payload.");
         }
         if op == "write"
             && ((!values[4].is_null()
@@ -752,7 +741,7 @@ impl Cluster {
                 || !values[5].is_array()
                 || !values[6].is_array())
         {
-            return Err(ApiError::invalid("", "Invalid peer payload."));
+            return invalid("", "Invalid peer payload.");
         }
         self.local_call(op, values[1..].to_vec()).await
     }
@@ -785,7 +774,7 @@ fn request_items(body: &Value) -> Result<Vec<Value>> {
         None | Some(Value::Null) => Ok(vec![]),
         Some(Value::String(s)) => Ok(vec![json!({"role":"user","content":s})]),
         Some(Value::Array(a)) => Ok(a.clone()),
-        _ => Err(ApiError::invalid("input", "Expected a string or an array.")),
+        _ => invalid("input", "Expected a string or an array."),
     }
 }
 

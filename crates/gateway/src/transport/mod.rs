@@ -1,3 +1,4 @@
+use crate::error::invalid;
 pub mod bandwidth;
 pub mod budget;
 mod conversations;
@@ -11,10 +12,10 @@ pub mod maintenance_canary;
 pub mod metrics;
 mod moderation;
 mod plain_compat;
-#[cfg(feature = "wan-zstd")]
-mod wan_zstd;
 pub mod tls;
 pub mod tls_callers;
+#[cfg(feature = "wan-zstd")]
+mod wan_zstd;
 use crate::{
     backends,
     config::{Rules, Target},
@@ -83,73 +84,69 @@ pub struct App {
     pub bandwidth: Option<Arc<bandwidth::Bandwidth>>,
 }
 
-pub struct Inflight(InflightMode);
-
-enum InflightMode {
-    Limited { limit: usize, slots: Arc<Semaphore> },
-    Unlimited(Arc<AtomicUsize>),
+pub struct Inflight {
+    limit: usize,
+    active: Arc<AtomicUsize>,
 }
 
 impl Inflight {
     pub fn new(limit: usize) -> Self {
-        Self(if limit == 0 {
-            InflightMode::Unlimited(Arc::new(AtomicUsize::new(0)))
-        } else {
-            InflightMode::Limited {
-                limit,
-                slots: Arc::new(Semaphore::new(limit)),
-            }
-        })
+        Self {
+            limit,
+            active: Arc::default(),
+        }
     }
 
     fn limit(&self) -> usize {
-        match &self.0 {
-            InflightMode::Limited { limit, .. } => *limit,
-            InflightMode::Unlimited(_) => 0,
-        }
+        self.limit
     }
-
     fn active(&self) -> usize {
-        match &self.0 {
-            InflightMode::Limited { limit, slots } => limit - slots.available_permits(),
-            InflightMode::Unlimited(active) => active.load(Ordering::Relaxed),
-        }
+        self.active.load(Ordering::Relaxed)
     }
 
+    // Admission never waits. Zero disables the limit but still counts active streams.
     fn try_admit(&self) -> Option<InflightGuard> {
-        match &self.0 {
-            InflightMode::Limited { slots, .. } => {
-                let permit = slots.clone().try_acquire_owned().ok()?;
-                Some(InflightGuard::Limited { _permit: permit })
-            }
-            InflightMode::Unlimited(active) => {
-                active.fetch_add(1, Ordering::Relaxed);
-                Some(InflightGuard::Unlimited(active.clone()))
-            }
-        }
+        self.active
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                if self.limit == 0 || n < self.limit {
+                    n.checked_add(1)
+                } else {
+                    None
+                }
+            })
+            .ok()?;
+        Some(InflightGuard(self.active.clone()))
     }
 }
 
-enum InflightGuard {
-    Limited { _permit: OwnedSemaphorePermit },
-    Unlimited(Arc<AtomicUsize>),
-}
-
+struct InflightGuard(Arc<AtomicUsize>);
 impl Drop for InflightGuard {
     fn drop(&mut self) {
-        if let Self::Unlimited(active) = self {
-            active.fetch_sub(1, Ordering::Relaxed);
-        }
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+#[test]
+fn admission_releases_capacity_after_cancellation() {
+    for limit in [0, 4] {
+        let pool = Inflight::new(limit);
+        std::thread::scope(|scope| {
+            let attempts: Vec<_> = (0..16).map(|_| scope.spawn(|| pool.try_admit())).collect();
+            let mut held: Vec<_> = attempts
+                .into_iter()
+                .filter_map(|h| h.join().unwrap())
+                .collect();
+            assert_eq!(held.len(), if limit == 0 { 16 } else { limit });
+            assert_eq!(pool.active(), held.len());
+            drop(held.pop());
+            assert!(pool.try_admit().is_some());
+        });
+        assert_eq!(pool.active(), 0);
     }
 }
 
 fn timeout() -> ApiError {
-    ApiError {
-        status: 504,
-        code: "upstream_timeout".into(),
-        message: "The upstream service timed out.".into(),
-        param: None,
-    }
+    ApiError::new(504, "upstream_timeout", "The upstream service timed out.")
 }
 fn io_metadata(
     error: &(dyn std::error::Error + 'static),
@@ -180,15 +177,27 @@ fn transport(e: reqwest::Error, request_id: &str, stage: &'static str) -> ApiErr
         io.and_then(|v| v.1)
     );
     let timed_out = e.is_timeout();
-    let mut result = if timed_out { timeout() } else { ApiError::backend() };
+    let mut result = if timed_out {
+        timeout()
+    } else {
+        ApiError::backend()
+    };
     let (code, step) = if stage == "upstream_read" {
         ("upstream_read_failed", "reading the upstream response body")
     } else if e.is_connect() {
-        ("upstream_connect_failed", "establishing the upstream connection")
+        (
+            "upstream_connect_failed",
+            "establishing the upstream connection",
+        )
     } else {
-        ("upstream_send_failed", "sending the request or waiting for upstream response headers")
+        (
+            "upstream_send_failed",
+            "sending the request or waiting for upstream response headers",
+        )
     };
-    if !timed_out { result.code = code.into(); }
+    if !timed_out {
+        result.code = code.into();
+    }
     let failure = if timed_out { "timed out" } else { "failed" };
     result.message = format!("The gateway {failure} while {step}.");
     result
@@ -249,24 +258,6 @@ fn header(s: &str) -> HeaderValue {
     )
     .unwrap()
 }
-fn hop(name: &str) -> bool {
-    matches!(
-        name,
-        "connection"
-            | "keep-alive"
-            | "proxy-authenticate"
-            | "proxy-authorization"
-            | "te"
-            | "trailer"
-            | "trailers"
-            | "transfer-encoding"
-            | "upgrade"
-            | "host"
-            | "content-length"
-            | "server"
-            | "content-encoding"
-    )
-}
 // Build the HTTP entity once so the archive and caller see the same bytes.
 fn error_response(
     error: ApiError,
@@ -274,14 +265,27 @@ fn error_response(
     id: &str,
     record: Option<&mut failure_log::Record>,
 ) -> Response {
+    render_error(&error, api, id, record, false)
+}
+
+// Upstream validation errors carry the request ID in the JSON envelope too.
+fn render_error(
+    error: &ApiError,
+    api: Api,
+    id: &str,
+    record: Option<&mut failure_log::Record>,
+    upstream_validation: bool,
+) -> Response {
     let status = StatusCode::from_u16(error.status).unwrap_or(StatusCode::BAD_GATEWAY);
     let messages = matches!(api, Api::Messages | Api::CountTokens);
     let mut envelope = error.envelope(messages);
-    if api == Api::Messages && matches!(error.status, 400 | 422) {
-        envelope["error"]["request_id"] = json!(id);
-    }
-    if messages && status == StatusCode::BAD_REQUEST && error.param.is_some() {
+    if messages
+        && (upstream_validation || status == StatusCode::BAD_REQUEST && error.param.is_some())
+    {
         envelope["error"]["param"] = json!(error.param);
+    }
+    if upstream_validation || api == Api::Messages && matches!(error.status, 400 | 422) {
+        envelope["error"]["request_id"] = json!(id);
     }
     let data = json_bytes(envelope);
     let mut response =
@@ -290,16 +294,30 @@ fn error_response(
     response
         .headers_mut()
         .insert("x-tokmo-request-id", header(id));
-    if messages && status == StatusCode::BAD_REQUEST {
-        response.headers_mut().insert("x-tokmo-error-code", header(&error.code));
-    }
-    response
-        .headers_mut()
-        .insert("server", HeaderValue::from_static("tokmo"));
-    if error.status == 429 || (error.status == 503 && matches!(error.code.as_str(), "gateway_capacity_exceeded" | "history_unavailable" | "media_worker_unavailable" | "media_queue_full" | "media_queue_timeout")) {
+    if messages && (status == StatusCode::BAD_REQUEST || upstream_validation && error.status == 422) {
         response
             .headers_mut()
-            .insert("retry-after", HeaderValue::from_static("1"));
+            .insert("x-tokmo-error-code", header(&error.code));
+    }
+    if !upstream_validation {
+        response
+            .headers_mut()
+            .insert("server", HeaderValue::from_static("tokmo"));
+        if error.status == 429
+            || (error.status == 503
+                && matches!(
+                    error.code.as_str(),
+                    "gateway_capacity_exceeded"
+                        | "history_unavailable"
+                        | "media_worker_unavailable"
+                        | "media_queue_full"
+                        | "media_queue_timeout"
+                ))
+        {
+            response
+                .headers_mut()
+                .insert("retry-after", HeaderValue::from_static("1"));
+        }
     }
     capture_response(record, &response, &data);
     response
@@ -320,7 +338,85 @@ impl App {
             .filter(|_| listener == ingress::Listener::Tls)
     }
 }
+#[derive(Default, serde::Serialize)]
+struct FirstTimes {
+    upstream_byte: Option<u64>,
+    event: Option<u64>,
+    reasoning: Option<u64>,
+    text: Option<u64>,
+    tool: Option<u64>,
+}
+impl FirstTimes {
+    fn observe(&mut self, s: crate::protocol::stream::Signals, ms: u64) {
+        if s.event {
+            self.event.get_or_insert(ms);
+        }
+        if s.reasoning {
+            self.reasoning.get_or_insert(ms);
+        }
+        if s.text {
+            self.text.get_or_insert(ms);
+        }
+        if s.tool {
+            self.tool.get_or_insert(ms);
+        }
+    }
+}
+fn cancellation(complete: bool, headers: bool) -> &'static str {
+    if complete {
+        "upstream_499"
+    } else if headers {
+        "client_abort"
+    } else {
+        "client_gone"
+    }
+}
+fn accounting_labels(
+    measured: bool,
+    status: u16,
+    complete: bool,
+    http_status: Option<u16>,
+    error: Option<&str>,
+) -> (&'static str, Option<&str>) {
+    let src = if measured {
+        "upstream"
+    } else if status == 499 {
+        cancellation(complete, http_status.is_some())
+    } else if http_status == Some(200) && status != 200 {
+        "upstream_abort"
+    } else if status == 200 {
+        "missing"
+    } else {
+        "n/a"
+    };
+    let err = if status == 499 {
+        Some(cancellation(complete, http_status.is_some()))
+    } else {
+        error
+    };
+    (src, err)
+}
+#[test]
+fn cancellation_is_orthogonal_to_measured_usage() {
+    assert_eq!(
+        accounting_labels(true, 499, false, Some(200), None),
+        ("upstream", Some("client_abort"))
+    );
+    assert_eq!(
+        accounting_labels(false, 499, false, None, None),
+        ("client_gone", Some("client_gone"))
+    );
+    assert_eq!(
+        accounting_labels(true, 499, true, Some(499), None),
+        ("upstream", Some("upstream_499"))
+    );
+    assert_eq!(
+        accounting_labels(true, 502, true, Some(502), Some("invalid_tool")),
+        ("upstream", Some("invalid_tool"))
+    );
+}
 struct Observation {
+    first_ms: FirstTimes,
     tls_request: Option<tls_callers::Request>,
     tls_error: Option<&'static str>,
     diagnostic: failure_reason::Context,
@@ -397,48 +493,35 @@ impl Drop for Observation {
             );
         }
         if let (Some(ledger), Some(caller)) = (&self.ledger, &self.caller) {
-            let src = if self.usage.seen() {
-                "upstream"
-            } else if status == 499 {
-                if self.http_status.is_some() {
-                    "client_abort"
-                } else {
-                    "client_gone"
-                }
-            } else if self.http_status == Some(200) && status != 200 {
-                "upstream_abort"
-            } else if status == 200 {
-                "missing"
-            } else {
-                "n/a"
-            };
-            let err = if status == 499 {
-                Some(src)
-            } else {
-                self.error_code.as_deref()
-            };
+            let (src, err) = accounting_labels(
+                self.usage.seen(),
+                status,
+                self.complete,
+                self.http_status,
+                self.error_code.as_deref(),
+            );
             ledger.submit(json!({"v": 1, "ts":self.wall_start, "end":ledger::timestamp(), "node":self.node,
-                "rid": self.id,"caller":caller.name(),"auth":caller.auth,"listener":caller.listener.label(),"api":api,
+                "first_ms":self.first_ms,"http_status":self.http_status,"rid": self.id,"caller":caller.name(),"auth":caller.auth,"listener":caller.listener.label(),"api":api,
                 "model":self.model,"upstream":failure_log::safe_route(&self.upstream),"stream":self.stream,"stream_input":self.stream_input,"status":status,"err":err,
                 "prompt":self.usage.prompt.unwrap_or(0),"cached":self.usage.cached.unwrap_or(0),"cached_measured":self.usage.cached,"completion":self.usage.completion.unwrap_or(0),
                 "reasoning":self.usage.reasoning.unwrap_or(0),"usage_src":src,"up_id":self.usage.up_id,"inbytes":self.inbytes,"outbytes":self.outbytes}));
         }
-        if status != 200 {
-            if let Some((app, mut record)) = self.failure.take() {
-                record.put("model", json!(self.model));
-                record.put("upstream", json!(failure_log::safe_route(&self.upstream)));
-                record.put(
-                    "duration_ms",
-                    json!(self.start.elapsed().as_millis() as u64),
-                );
-                record.put("complete", json!(self.complete));
-                app.failure_log
-                    .as_ref()
-                    .unwrap()
-                    .submit(record, status, self.http_status);
-            }
+        if status != 200
+            && let Some((app, mut record)) = self.failure.take()
+        {
+            record.put("model", json!(self.model));
+            record.put("upstream", json!(failure_log::safe_route(&self.upstream)));
+            record.put(
+                "duration_ms",
+                json!(self.start.elapsed().as_millis() as u64),
+            );
+            record.put("complete", json!(self.complete));
+            app.failure_log
+                .as_ref()
+                .unwrap()
+                .submit(record, status, self.http_status);
         }
-        if status == 499 {
+        if !self.complete {
             self.stats.cancelled.fetch_add(1, Ordering::Relaxed);
         } else {
             self.stats.done.fetch_add(1, Ordering::Relaxed);
@@ -614,22 +697,16 @@ async fn tls_route_rejection(
             // routes have their own hidden fallback and never reach this arm.
             let method = if path == "/v1/models" { "GET" } else { "POST" };
             (
-                ApiError {
-                    status: 405,
-                    code: "method_not_allowed".into(),
-                    message: "Method is not allowed.".into(),
-                    param: None,
-                },
+                ApiError::new(405, "method_not_allowed", "Method is not allowed."),
                 Some(method),
             )
         }
         Ok(None) => (
-            ApiError {
-                status: 503,
-                code: "caller_config_unavailable".into(),
-                message: "Caller configuration is unavailable.".into(),
-                param: None,
-            },
+            ApiError::new(
+                503,
+                "caller_config_unavailable",
+                "Caller configuration is unavailable.",
+            ),
             None,
         ),
     };
@@ -681,15 +758,11 @@ fn routing_rejection(
 ) -> Response {
     let id = uuid::Uuid::new_v4().simple().to_string();
     let path = routing_label(&request);
-    let error = ApiError {
-        status: status.as_u16(),
-        code: code.into(),
-        message: status
-            .canonical_reason()
-            .unwrap_or("Request rejected")
-            .into(),
-        param: None,
-    };
+    let error = ApiError::new(
+        status.as_u16(),
+        code,
+        status.canonical_reason().unwrap_or("Request rejected"),
+    );
     let mut response = status.into_response();
     response.headers_mut().insert("x-request-id", header(&id));
     response
@@ -749,19 +822,32 @@ fn authorized(
         if let Some(m) = app.caller_metrics(listener) {
             m.reject(caller.name(), "path_not_allowed");
         }
-        return Err(ApiError {
-            status: 404,
-            code: "path_not_allowed".into(),
-            message: "Path is not allowed.".into(),
-            param: None,
-        });
+        return Err(ApiError::path_not_allowed());
     }
     Ok(Some(caller))
 }
 async fn health(State(app): State<Arc<App>>) -> Json<Value> {
     let rules = app.rules.load();
+    let policies: std::collections::BTreeMap<_, _> = rules
+        .backend_bindings
+        .iter()
+        .map(|(name, b)| {
+            (
+                name,
+                json!({
+                    "parameter_policy":b.parameter_policy,
+                    "profile":b.profile,
+                    "model_family":b.model_family,
+                    "default_temperature":b.default_temperature,
+                    "default_thinking_off":b.default_thinking_off,
+                    "deepseek_stateless_compat":b.deepseek_stateless_compat,
+                    "sampling_canary":b.sampling_canary.is_some(),
+                }),
+            )
+        })
+        .collect();
     Json(
-        json!({"ok":true,"runtime":"rust","pid":std::process::id(),"workers":app.workers,"model_routes":rules.model_routes,"hot_backend_generation":rules.hot_backend_origins.as_ref().map(|h| h.generation),"max_inflight":app.inflight.limit(),"inflight":app.inflight.active(),"request_memory_bytes":app.body_budget.used(),"stream_memory_bytes":app.stream_budget.used()}),
+        json!({"ok":true,"runtime":"rust","pid":std::process::id(),"workers":app.workers,"model_routes":rules.model_routes,"model_policies":policies,"hot_backend_generation":rules.hot_backend_origins.as_ref().map(|h| h.generation),"max_inflight":app.inflight.limit(),"inflight":app.inflight.active(),"request_memory_bytes":app.body_budget.used(),"stream_memory_bytes":app.stream_budget.used()}),
     )
 }
 async fn metrics(State(app): State<Arc<App>>) -> String {
@@ -778,6 +864,7 @@ async fn metrics(State(app): State<Arc<App>>) -> String {
     #[cfg(feature = "wan-zstd")]
     text.push_str(&wan_zstd::metrics());
     text.push_str(&failure_reason::metrics());
+    text.push_str(&shared_diagnostics::metrics());
     if let Some(ledger) = &app.ledger {
         text.push_str(&ledger.metrics());
     }
@@ -831,12 +918,10 @@ async fn models(
     names.sort();
     names.dedup();
     names.retain(|m| {
-        caller
-            .as_ref()
-            .is_none_or(|c| match rules.forwarding(m) {
-                Some((public, _)) => c.model_allowed(public),
-                None => c.model_allowed(&rules.resolve(m)),
-            })
+        caller.as_ref().is_none_or(|c| match rules.forwarding(m) {
+            Some((public, _)) => c.model_allowed(public),
+            None => c.model_allowed(&rules.resolve(m)),
+        })
     });
     let mut response = Json(
         json!({"object":"list","data":names.into_iter().map(|id|json!({"id":id,"object":"model","created":0,"owned_by":"tokmo"})).collect::<Vec<_>>()}),
@@ -862,12 +947,7 @@ async fn handle(
         if let Some(canary) = request.extensions().get::<maintenance_canary::Canary>()
             && !canary.allowed_caller(caller.as_ref())
         {
-            return Err(ApiError {
-                status: 404,
-                code: "model_not_found".into(),
-                message: "The requested model is not available.".into(),
-                param: None,
-            });
+            return Err(ApiError::model_not_found());
         }
         Ok(caller)
     });
@@ -887,27 +967,33 @@ async fn handle(
             &request,
         )
     });
+    let reject = |error: ApiError,
+                  stage,
+                  mut record: Option<failure_log::Record>,
+                  mut context: failure_reason::Context| {
+        if let Some(record) = &mut record {
+            record.stage(stage);
+            record.error(&error);
+        }
+        let status = error.status;
+        let response = error_response(error.clone(), api, &id, record.as_mut());
+        submit_rejection(&app, record, status);
+        context.http_status = Some(status);
+        context.local(&error);
+        context.emit(
+            &id,
+            request.uri().path(),
+            "-",
+            status,
+            start.elapsed().as_millis(),
+        );
+        response
+    };
     let caller = match authorization {
         Ok(caller) => caller,
         Err(error) => {
             diagnostic.stage = "authentication";
-            let status = error.status;
-            if let Some(record) = &mut failure {
-                record.stage("authentication");
-                record.error(&error);
-            }
-            let response = error_response(error.clone(), api, &id, failure.as_mut());
-            submit_rejection(&app, failure.take(), status);
-            diagnostic.http_status = Some(status);
-            diagnostic.local(&error);
-            diagnostic.emit(
-                &id,
-                request.uri().path(),
-                "-",
-                error.status,
-                start.elapsed().as_millis(),
-            );
-            return response;
+            return reject(error, "authentication", failure, diagnostic);
         }
     };
     let monitor = app.caller_metrics(listener);
@@ -925,26 +1011,10 @@ async fn handle(
     {
         Ok(p) => p.flatten(),
         Err(error) => {
-            let status = error.status;
             if let (Some(m), Some(c)) = (monitor, &caller) {
                 m.reject(c.name(), tls_callers::reason(&error, "admission"));
             }
-            if let Some(record) = &mut failure {
-                record.stage("admission");
-                record.error(&error);
-            }
-            let response = error_response(error.clone(), api, &id, failure.as_mut());
-            submit_rejection(&app, failure.take(), status);
-            diagnostic.http_status = Some(status);
-            diagnostic.local(&error);
-            diagnostic.emit(
-                &id,
-                request.uri().path(),
-                "-",
-                error.status,
-                start.elapsed().as_millis(),
-            );
-            return response;
+            return reject(error, "admission", failure, diagnostic);
         }
     };
     if let (Some(caller), Some(record)) = (&caller, &mut failure) {
@@ -959,27 +1029,12 @@ async fn handle(
             if let (Some(m), Some(c)) = (monitor, &caller) {
                 m.reject(c.name(), "gateway_capacity_exceeded");
             }
-            let status = error.status;
-            if let Some(record) = &mut failure {
-                record.stage("admission");
-                record.error(&error);
-            }
-            let response = error_response(error.clone(), api, &id, failure.as_mut());
-            submit_rejection(&app, failure.take(), status);
-            diagnostic.http_status = Some(status);
-            diagnostic.local(&error);
-            diagnostic.emit(
-                &id,
-                request.uri().path(),
-                "-",
-                error.status,
-                start.elapsed().as_millis(),
-            );
-            return response;
+            return reject(error, "admission", failure, diagnostic);
         }
     };
     app.metrics.started.fetch_add(1, Ordering::Relaxed);
     let observation = Observation {
+        first_ms: Default::default(),
         tls_request: monitor.zip(caller.as_ref()).map(|(m, c)| m.admit(c.name())),
         tls_error: None,
         diagnostic,
@@ -1060,12 +1115,7 @@ where
     .map_err(|_| ApiError::backend())?
 }
 fn body_too_large() -> ApiError {
-    ApiError {
-        status: 413,
-        code: "request_too_large".into(),
-        message: "Request body is too large.".into(),
-        param: None,
-    }
+    ApiError::new(413, "request_too_large", "Request body is too large.")
 }
 fn content_length(headers: &http::HeaderMap) -> Option<u64> {
     headers.get("content-length")?.to_str().ok()?.parse().ok()
@@ -1087,7 +1137,9 @@ async fn read_request(
         if let Some(tx) = tx.as_deref_mut() {
             tx.read_bytes(len)?;
         }
-        reservation.resize_wait(len.saturating_mul(8) + 65536).await?;
+        reservation
+            .resize_wait(len.saturating_mul(8) + 65536)
+            .await?;
         bytes.extend_from_slice(&part);
     }
     Ok(())
@@ -1109,8 +1161,13 @@ async fn process(app: Arc<App>, request: Request, api: Api, mut obs: Observation
         Err(mut error) => {
             if error.code == "upstream_timeout" {
                 match obs.diagnostic.stage {
-                    "upstream_send" => error.message = "The request timed out before the model service returned response headers.".into(),
-                    "upstream_read" => error.message = "The request timed out while reading the model response.".into(),
+                    "upstream_send" => error.message =
+                        "The request timed out before the model service returned response headers."
+                            .into(),
+                    "upstream_read" => {
+                        error.message =
+                            "The request timed out while reading the model response.".into()
+                    }
                     _ => {}
                 }
             }
@@ -1130,155 +1187,85 @@ struct StreamState {
     upstream: reqwest::Response,
     projector: Projector,
     tools: Option<ToolStream>,
-    history: Option<history::events::Events>,
     reservation: Reservation,
     deadline: Option<Instant>,
     idle: Option<Duration>,
 }
+fn force_usage(body: &mut Value, api: Api, caller: &ingress::VerifiedCaller) {
+    if api == Api::Chat && body["stream"] == true && caller.include_usage() {
+        if !body["stream_options"].is_object() {
+            body["stream_options"] = json!({});
+        }
+        body["stream_options"]["include_usage"] = json!(true);
+    }
+}
+
 async fn process_inner(
     app: Arc<App>,
     request: Request,
     api: Api,
     obs: &mut Observation,
 ) -> Result<(Response, Option<StreamState>)> {
-    let (parts, body) = request.into_parts();
     let rules = app.rules.load_full();
-    let mut reservation = app.body_budget.reservation();
-    obs.diagnostic.stage = "request_read";
-    obs.stage("read_request");
+    let ParsedRequest {
+        parts,
+        mut body,
+        mut reservation,
+    } = parse_request(&app, request, &rules, obs).await?;
     let caller = obs.caller.clone();
     let canary = parts.extensions.get::<maintenance_canary::Canary>();
-    let cap = caller
-        .as_ref()
-        .map_or(256 * 1024 * 1024, ingress::VerifiedCaller::body_limit)
-        .min(rules.media_limits.map_or(usize::MAX, |l| l.body_mib << 20))
-        .min(if canary.is_some() { maintenance_canary::BODY_CAP } else { usize::MAX });
-    if let Some(n) = content_length(&parts.headers) {
-        if n > cap as u64 {
-            return Err(body_too_large());
-        }
-        if let Some(tx) = &mut obs.tls_request {
-            tx.read_bytes(n as usize)?;
-        }
-    }
-    let listener_upload_seconds = caller.as_ref().map_or(900, ingress::VerifiedCaller::upload_seconds);
-    #[cfg(feature = "wan-zstd")]
-    let frame = wan_zstd::classify(&parts.headers, &obs.source, caller.as_ref(), cap)?;
-    let mut read = Vec::new();
-    let received = wait(
-        Some(obs.start + Duration::from_secs(listener_upload_seconds)),
-        read_request(
-            body,
-            &mut reservation,
-            cap,
-            &mut read,
-            obs.tls_request.as_mut(),
-        ),
-    )
-    .await;
-    let upload_time = obs.start.elapsed();
-    let raw = Bytes::from(read);
-    #[cfg(feature = "wan-zstd")]
-    let (raw, reservation) = if let Some(frame) = frame {
-        // Never send partial compressed data to the JSON diagnostics pipeline.
-        if let Err(error) = &received {
-            return Err(error.clone());
-        }
-        let start = Instant::now();
-        let len = frame.expanded_bytes(&raw, cap)?;
-        if let Some(tx) = &mut obs.tls_request {
-            tx.read_bytes(len)?;
-        }
-        frame.reserve(&mut reservation, len).await?;
-        let decoded = cpu(&app, move || frame.unpack(raw, reservation, len)).await?;
-        wan_zstd::observe_decode(start.elapsed());
-        decoded
-    } else {
-        (raw, reservation)
-    };
-    obs.inbytes = raw.len();
-    if let Some((_, record)) = &mut obs.failure {
-        if received.is_ok() || !raw.is_empty() {
-            record.request_body(&raw, received.is_err());
-        }
-    }
-    received?;
-    app.metrics
-        .input_bytes
-        .fetch_add(raw.len() as u64, Ordering::Relaxed);
-    app.metrics.observe(0, upload_time);
-    obs.diagnostic.stage = "json_parse";
-    obs.stage("validate_request");
-    let (mut body, mut reservation) = cpu(&app, move || {
-        let body: Value = serde_json::from_slice(&raw).map_err(|_| {
-            ApiError::bad_request(
-                "invalid_json",
-                None,
-                "Send a valid JSON request body within the supported nesting depth.",
-            )
-        })?;
-        Ok((body, reservation))
-    })
-    .await?;
-    obs.diagnostic.stage = "request_validation";
-    if !body.is_object() {
-        return Err(ApiError::invalid("", "Request body must be an object."));
-    }
-    // Validation or media admission can finish the request before a wire body exists.
-    // Retain the client flag on those paths. Successful preparation still pins the wire mode.
-    // Capture before any compatibility rewrite. Never log arbitrary field values.
-    obs.stream_input = match body.get("stream") {
-        None => "missing",
-        Some(Value::Null) => "null",
-        Some(Value::Bool(true)) => "true",
-        Some(Value::Bool(false)) => "false",
-        Some(_) => "invalid",
-    };
-    obs.stream = body["stream"] == true;
     let client_fields = errors::ClientFields::capture(&body);
     if let Some(canary) = canary {
         canary.check(&mut body, &parts.uri)?;
     }
     let managed_conversation = api == Api::Responses && !body["conversation"].is_null();
     let conversation_retry = if managed_conversation {
-        let authorized = caller.as_ref().is_some_and(|c| c.listener == ingress::Listener::Tls
-            && c.auth == "key" && !c.ephemeral() && !c.legacy_binding_cache()
-            && c.history_channel().is_none() && c.path_allowed(conversations::COLLECTION_PATH));
-        if !authorized { return Err(history::missing()); }
-        if parts.uri.query().is_some() { return Err(ApiError::invalid("conversation", "Query parameters are not supported.")); }
+        let authorized = caller.as_ref().is_some_and(|c| {
+            c.listener == ingress::Listener::Tls
+                && c.auth == "key"
+                && !c.ephemeral()
+                && !c.legacy_binding_cache()
+                && c.history_channel().is_none()
+                && c.path_allowed(conversations::COLLECTION_PATH)
+        });
+        if !authorized {
+            return Err(history::missing());
+        }
+        if parts.uri.query().is_some() {
+            return invalid("conversation", "Query parameters are not supported.");
+        }
         conversations::validate_turn(&mut body, obs.inbytes)?;
         history::conversation_retry::tokmo_key(&parts.headers, true)?
-    } else { None };
+    } else {
+        None
+    };
     let anonymous = caller
         .as_ref()
         .is_some_and(ingress::VerifiedCaller::ephemeral);
 
-    let requested = body["model"].as_str().ok_or_else(|| ApiError::invalid("model", "Expected a model name."))?;
+    let requested = body["model"]
+        .as_str()
+        .ok_or_else(|| ApiError::invalid("model", "Expected a model name."))?;
     let forward = rules.forwarding(requested);
-    let model = forward.map_or_else(|| rules.resolve(requested), |(_, entry)| entry.upstream_model.clone());
+    let model = forward.map_or_else(
+        || rules.resolve(requested),
+        |(_, entry)| entry.upstream_model.clone(),
+    );
     let grant = forward.map_or(model.as_str(), |(public, _)| public);
     obs.model = model.clone();
     if caller.as_ref().is_some_and(|c| !c.model_allowed(grant)) {
-        return Err(ApiError {
-            status: 404,
-            code: "model_not_found".into(),
-            message: "The requested model is not available.".into(),
-            param: Some("model".into()),
-        });
+        return Err(ApiError::model_not_found().at("model"));
     }
-    let binding = rules.backend_bindings.get(&model).ok_or_else(|| ApiError {
-        status: 404,
-        code: "model_not_found".into(),
-        message: "The requested model is not available.".into(),
-        param: Some("model".into()),
-    })?;
+    let binding = rules
+        .backend_bindings
+        .get(&model)
+        .ok_or_else(|| ApiError::model_not_found().at("model"))?;
     if !binding.endpoints.iter().any(|e| e == api.endpoint()) {
-        return Err(ApiError {
-            status: 404,
-            code: "invalid_value".into(),
-            message: "This endpoint is not enabled for this model.".into(),
-            param: None,
-        });
+        return Err(ApiError::new(
+            404,
+            "invalid_value",
+            "This endpoint is not enabled for this model.",
+        ));
     }
     if managed_conversation && binding.history_owner(&model) != "shim" {
         return Err(history::unavailable());
@@ -1295,33 +1282,38 @@ async fn process_inner(
             .path_and_query()
             .map_or(parts.uri.path(), |v| v.as_str())
     };
-    let family = Family::resolve(&model, binding.model_family.as_deref());
+    let family = binding.family(&model);
     let beta_chat = parts.uri.path() == DEEPSEEK_BETA_CHAT;
     if beta_chat && (family != Family::DeepSeek || binding.target != Target::Dynamo) {
-        return Err(ApiError {
-            status: 404,
-            code: "invalid_value".into(),
-            message: "The beta Chat endpoint is unavailable for this model.".into(),
-            param: None,
-        });
+        return Err(ApiError::new(
+            404,
+            "invalid_value",
+            "The beta Chat endpoint is unavailable for this model.",
+        ));
     }
-    if binding.deepseek_stateless_compat && api == Api::Responses {
-        crate::models::deepseek_stateless::responses(&mut body, rules.responses_prompt_registry.is_empty())?;
+    let mut inline_labels = Vec::new();
+    if api == Api::Responses
+        && (binding.deepseek_stateless_compat || binding.parameter_policy.inline_enabled())
+    {
+        crate::models::deepseek_stateless::responses(
+            &mut body,
+            rules.responses_prompt_registry.is_empty(),
+            &binding.parameter_policy,
+            binding.deepseek_stateless_compat,
+            &mut inline_labels,
+        )?;
     }
     let echo_controls = binding.protocol_compat()
-        && binding.responses_echo_controls.unwrap_or(binding.target == Target::Dynamo);
+        && binding
+            .responses_echo_controls
+            .unwrap_or(binding.target == Target::Dynamo);
     let mut response_echo = (api == Api::Responses && echo_controls)
         .then(|| crate::protocol::responses::ResponseEcho::capture(&body));
     let wg_channel = caller
         .as_ref()
         .and_then(|c| c.history_channel())
         .filter(|_| {
-            api == Api::Responses
-                && matches!(
-                    (model.as_str(), binding.target),
-                    ("deepseek-v4.1-flash-1017" | "deepseek-v4.1-flash-1214", Target::Dynamo)
-                        | ("kimi-k3.1-pro", Target::Router)
-                )
+            api == Api::Responses && binding.contract(&model).wg_history(binding.target)
         });
     let anonymous_response = anonymous && api == Api::Responses && wg_channel.is_none();
     if wg_channel.is_some() && binding.history_owner(&model) != "shim" {
@@ -1340,7 +1332,7 @@ async fn process_inner(
     let legacy_cache = caller
         .as_ref()
         .is_some_and(ingress::VerifiedCaller::legacy_binding_cache)
-        && backends::LegacyBindingCache::supports(&model, binding.target);
+        && binding.contract(&model).prefix_cache(binding.target);
     let chat_store_noop = anonymous
         && api == Api::Chat
         && plain_compat::normalize_chat_store(&mut body, &model, binding);
@@ -1353,93 +1345,57 @@ async fn process_inner(
         plain_compat::stateless_input(&mut body)?;
     } else if anonymous && api == Api::Chat && body.get("store").is_some_and(|v| v != false) {
         // Chat backends need not support store. Validate it only when supplied.
-        return Err(ApiError::invalid(
-            "store",
-            "Anonymous Chat requests cannot request storage.",
-        ));
+        return invalid("store", "Anonymous Chat requests cannot request storage.");
     }
     obs.diagnostic
         .received(&body, api, binding.target == Target::Router);
     let ds41_responses =
         api == Api::Responses && backends::prepare::ds41_dynamo_options(&model, binding);
-    // Apply the hot policy after resolving aliases. No channel grant is added:
-    // ordinary ingress authorization and inline-only checks still apply.
-    if api == Api::Responses && binding.responses_encrypted_reasoning == Some(false)
-        && (reasoning_tokens::requested(&body) || reasoning_tokens::has_input(&body))
+    let public_tls = caller
+        .as_ref()
+        .is_some_and(|c| c.listener == ingress::Listener::Tls);
+    let route = RequestRoute {
+        app: &app,
+        model: &model,
+        binding,
+        caller: caller.as_ref(),
+        parts: &parts,
+        api,
+        managed_conversation,
+        anonymous_response,
+        wg_channel,
+        public_tls,
+        family,
+        grant,
+    };
+    let private = stages::PrivateResponses::validate(
+        route,
+        &rules,
+        ds41_responses,
+        &mut body,
+        &mut reservation,
+    )?;
+    let stored_prompt = private.stored_prompt;
+    if family == Family::Kimi
+        && obs.inbytes > crate::models::kimi::MAX_BODY_BYTES
+        && binding
+            .media_inputs
+            .get(api.endpoint())
+            .and_then(|p| p.limits)
+            .is_none()
     {
-        return Err(ApiError::invalid("reasoning.encrypted_content",
-            "Encrypted reasoning is disabled on this model."));
-    }
-    let encrypted_reasoning = api == Api::Responses
-        && binding.responses_encrypted_reasoning.unwrap_or(ds41_responses || app.reasoning_keys.is_some());
-    let restore_reasoning = encrypted_reasoning && reasoning_tokens::has_input(&body);
-    if api == Api::Responses && !encrypted_reasoning && reasoning_tokens::has_shim_input(&body) {
-        return Err(ApiError::invalid(
-            "input.encrypted_content",
-            "This encrypted reasoning token is not valid on the selected binding.",
+        return Err(ApiError::new(
+            413,
+            "request_too_large",
+            "Request body exceeds the 150 MB limit.",
         ));
-    }
-    if restore_reasoning && (body["store"] != false || !body["previous_response_id"].is_null()) {
-        return Err(ApiError::invalid(
-            "input.encrypted_content",
-            "Send encrypted reasoning as complete inline history with store:false and no previous_response_id.",
-        ));
-    }
-    let stored_prompt = ds41_responses && !body["prompt"].is_null();
-    if ds41_responses {
-        rules.responses_prompt_registry.apply(
-            &mut body,
-            || {
-                use crate::protocol::prompt_registry::{Tenant, TenantKind};
-                if let Some(caller) = caller.as_ref() {
-                    // A stored prompt requires a caller registry credential.
-                    return (!caller.ephemeral() && caller.auth == "key")
-                        .then(|| Tenant(TenantKind::IngressCaller, caller.name()));
-                }
-                app.prompt_edge_identity.as_ref()?.tenant(&parts.headers)
-            },
-            &mut reservation,
-        )?;
-    }
-    if stored_prompt || restore_reasoning || (encrypted_reasoning && reasoning_tokens::requested(&body)) {
-        // Private features only accept fully inline, synchronous input on every listener.
-        plain_compat::reject_backend_references(&body["input"])?;
-        if !body["prompt"].is_null() {
-            return Err(ApiError::invalid("prompt", "A private Responses request cannot use an upstream stored prompt."));
-        }
-        if body.get("background").is_some_and(|v| !v.is_null() && v != false) {
-            return Err(ApiError::invalid("background", "Private Responses features require a synchronous request."));
-        }
-        if body.get("store").is_some_and(|v| v != false)
-            || [
-                "previous_response_id",
-                "conversation",
-                "previous_input_messages",
-            ]
-            .iter()
-            .any(|k| !body[*k].is_null())
-        {
-            return Err(ApiError::invalid(
-                "store",
-                "Use store:false and inline input with this feature.",
-            ));
-        }
-        body["store"] = json!(false);
-    }
-    if family == Family::Kimi && obs.inbytes > crate::models::kimi::MAX_BODY_BYTES
-        && binding.media_inputs.get(api.endpoint()).and_then(|p| p.limits).is_none() {
-        return Err(ApiError {
-            status: 413,
-            code: "request_too_large".into(),
-            message: "Request body exceeds the 150 MB limit.".into(),
-            param: None,
-        });
     }
     let tenant = caller.as_ref().map(|c| c.tenant(&app.tenant, &app.key));
     let tenant = tenant.as_deref().unwrap_or(&app.tenant);
     if let Some(c) = &caller {
         if obs.inbytes > c.non_media_body_limit()
-            && (family != Family::DeepSeek || !media::has_large_inline_image(&body, api, ds41_responses))
+            && (family != Family::DeepSeek
+                || !media::inline_for(binding.contract(&model), &body, api, ds41_responses))
         {
             return Err(body_too_large());
         }
@@ -1454,34 +1410,10 @@ async fn process_inner(
         if let Some(tx) = &mut obs.tls_request {
             tx.running();
         }
-        if api == Api::Chat && body["stream"] == true && c.include_usage() {
-            if !body["stream_options"].is_object() {
-                body["stream_options"] = json!({});
-            }
-            if let Some(options) = body["stream_options"].as_object_mut() {
-                options.insert("include_usage".into(), json!(true));
-            }
-        }
+        force_usage(&mut body, api, c);
     }
-    let mut deadline = binding
-        .timeout_seconds
-        .map(|t| obs.start + Duration::from_secs_f64(t));
-    if managed_conversation {
-        let limits = history::limits();
-        let seconds = if body["stream"] == true { limits.stream } else { limits.nonstream };
-        let limit = obs.start + Duration::from_secs(seconds);
-        deadline = Some(deadline.map_or(limit, |d| d.min(limit)));
-    }
-    let idle = (family == Family::Kimi).then(|| Duration::from_secs(900));
-    let mut preparation_deadline = match (deadline, idle) {
-        (Some(d), Some(idle)) => Some(d.min(obs.start + idle)),
-        (None, Some(idle)) => Some(obs.start + idle),
-        (d, _) => d,
-    };
-    if managed_conversation {
-        let limit = obs.start + Duration::from_secs(history::limits().prepare);
-        preparation_deadline = Some(preparation_deadline.map_or(limit, |d| d.min(limit)));
-    }
+    let deadlines = Deadlines::new(binding, family, managed_conversation, obs.stream, obs.start);
+    let preparation_deadline = deadlines.prepare;
     let mut scope = backends::BindingScope::new(tenant, &app.key);
     if caller.is_some() && !anonymous {
         scope.deployment_cache_tenant = Some(&app.tenant);
@@ -1490,10 +1422,19 @@ async fn process_inner(
         scope.legacy_cache = Some(app.legacy_cache.as_ref().ok_or_else(ApiError::backend)?);
     }
     let low_temperature = binding.sampling_canary.as_ref().is_some_and(|policy| {
-        let plain_deployment = caller.as_ref()
+        let plain_deployment = caller
+            .as_ref()
             .filter(|c| c.ephemeral())
             .map(|_| app.tenant.as_str());
-        policy.select(&body, obs.inbytes, api, &parts.headers, scope, binding, plain_deployment)
+        policy.select(
+            &body,
+            obs.inbytes,
+            api,
+            &parts.headers,
+            scope,
+            binding,
+            plain_deployment,
+        )
     });
     let mut bound = backends::bind_scoped(binding, &model, scope, &obs.id, &parts.headers)?;
     if anonymous
@@ -1513,9 +1454,6 @@ async fn process_inner(
             .insert("x-dynamo-session-id", header(&session));
         bound.session = Some(session);
     }
-    let public_tls = caller
-        .as_ref()
-        .is_some_and(|c| c.listener == ingress::Listener::Tls);
     if public_tls || anonymous {
         // Unverified source clients also get only these known protocol headers.
         // bind has already rebuilt upstream auth and the scoped identity headers.
@@ -1534,46 +1472,18 @@ async fn process_inner(
         });
     }
     obs.diagnostic.stage = "request_prepare";
-    let mut reasoning_session =
-        if encrypted_reasoning && (reasoning_tokens::requested(&body) || restore_reasoning) {
-            let counters = &app.metrics.reasoning;
-            // Pin one immutable keyring for the entire request, including SSE completion.
-            let keys = app.reasoning_keys.as_ref().ok_or_else(|| {
-                counters.unavailable.fetch_add(1, Ordering::Relaxed);
-                reasoning_tokens::unavailable()
-            })?.load_full();
-            let caller_id = match caller.as_ref() {
-                // Registered ingress sources already passed listener, peer, path and
-                // model ACLs. Model-scoped inline tokens grant no stored history access.
-                Some(c) if keys.model_scope() || (public_tls && c.auth == "key" && !c.ephemeral()) => {
-                    format!("ingress-caller:{}", c.name())
-                }
-                None => {
-                    let tenant = app
-                        .prompt_edge_identity
-                        .as_ref()
-                        .and_then(|identity| identity.tenant(&parts.headers))
-                        .ok_or_else(|| counters.denied())?;
-                    format!("signed-edge:{}", tenant.1)
-                }
-                _ => return Err(counters.denied()),
-            };
-            Some(keys.session(
-                &caller_id,
-                &model,
-                &bound.scope,
-                reasoning_tokens::requested(&body),
-                counters.clone(),
-            )?)
-        } else {
-            None
-        };
+    let reasoning_session = private.session(route, &bound.scope, &body)?;
     let check = if api == Api::Chat {
         moderation::take(rules.moderation_routes.get(grant), &mut body)?
-    } else { None };
+    } else {
+        None
+    };
     let prepared = wait(preparation_deadline, async {
-        let optional_hosted_text = ds41_responses && binding.responses_optional_hosted_text
-            && !managed_conversation && !stored_prompt && tools::optional_hosted::apply(&mut body);
+        let optional_hosted_text = ds41_responses
+            && binding.responses_optional_hosted_text
+            && !managed_conversation
+            && !stored_prompt
+            && tools::optional_hosted::apply(&mut body);
         let beta_prefix = beta_chat && crate::models::deepseek::prepare_beta_prefix(&mut body)?;
         let legacy_functions = api == Api::Chat
             && binding.target == Target::Dynamo
@@ -1582,120 +1492,14 @@ async fn process_inner(
         // Media type is known only after JSON parsing. Charge its received payload
         // before processing, then pace its outgoing body; never throttle text-only input.
         // Aggregate request memory admission bounds uploads waiting for this budget.
-        let mut has_media = media::has_payload(&body, api, ds41_responses);
-        if has_media {
-            if let Some(bandwidth) = &app.bandwidth {
+        let detect = |v:&Value| app.bandwidth.is_some() && media::has_payload(binding.contract(&model),v,api,ds41_responses);
+        let mut has_media=detect(&body);
+        if has_media && let Some(bandwidth) = &app.bandwidth {
                 bandwidth.take(obs.inbytes).await;
             }
-        }
-        let mut turn = None;
-        if managed_conversation {
-            let caller = caller.as_ref().ok_or_else(history::unavailable)?;
-            let cluster = app.history.as_ref().filter(|c| c.supports_conversations()
-                && (app.history_models.contains("*") || app.history_models.contains(&model.to_lowercase())))
-                .ok_or_else(history::unavailable)?;
-            let owner = conversations::owner(&app, caller, cluster)?;
-            let scope = cluster.contract_scope(&bound.scope);
-            bound.headers.remove("idempotency-key");
-            turn = Turn::prepare_managed(cluster.clone(), &mut body, &model, &owner, &scope, Some(app.body_budget.reservation()),conversation_retry).await?;
-        } else if api == Api::Responses && !anonymous_response {
-            // Native backends may use a shared history. Only public Shim-owned
-            // history has a verified per-channel authorization boundary.
-            if caller.is_some() && binding.history_owner(&model) == "backend" {
-                if !body["previous_response_id"].is_null()
-                    || !body["conversation"].is_null()
-                    || !body["previous_input_messages"].is_null()
-                {
-                    return Err(history::missing());
-                }
-                body["store"] = json!(false);
-            }
-            if body["previous_response_id"]
-                .as_str()
-                .is_some_and(|s| s.starts_with("resp_shim_"))
-                && binding.history_owner(&model) != "shim"
-            {
-                return Err(history::missing());
-            }
-            if binding.history_owner(&model) == "shim" {
-                for key in ["conversation", "previous_input_messages"] {
-                    if !body[key].is_null() {
-                        return Err(ApiError::invalid(
-                            key,
-                            "This history parameter is not supported by the selected binding.",
-                        ));
-                    }
-                }
-                if let Some(cluster) = app.history.as_ref().filter(|_| {
-                    app.history_models.contains("*")
-                        || app.history_models.contains(&model.to_lowercase())
-                }) {
-                    // Unified ingress already includes its authenticated caller
-                    // in bound.scope; legacy delegation supplies a signed proof.
-                    let scope = if let Some(channel) = wg_channel {
-                        if body
-                            .get("previous_response_id")
-                            .and_then(Value::as_str)
-                            .is_some_and(|id| {
-                                history::parse_id(id).is_none_or(|(owner, _)| owner != cluster.node)
-                            })
-                        {
-                            return Err(history::missing());
-                        }
-                        let mut parts = vec![app.tenant.as_str()];
-                        let purpose = match channel {
-                            ingress::HistoryChannel::PythonCredential(digest) => {
-                                parts.push(digest);
-                                "wg-python-credential-history/v1"
-                            }
-                            ingress::HistoryChannel::PythonPeer(peer) => {
-                                parts.push(peer);
-                                "wg-python-peer-history/v1"
-                            }
-                            ingress::HistoryChannel::Local(label) => {
-                                // Preserve the original row-local partition byte for byte.
-                                parts.extend([caller.as_ref().unwrap().name(), label.as_str()]);
-                                "wg-local-history/v1"
-                            }
-                            ingress::HistoryChannel::Shared(label) => {
-                                parts.push(label);
-                                "wg-shared-history/v1"
-                            }
-                        };
-                        parts.extend([
-                            model.as_str(),
-                            &binding.namespace,
-                            &binding.profile,
-                            &binding.version,
-                            binding.id.as_deref().unwrap_or(&model),
-                        ]);
-                        let partition = backends::opaque_id(&app.key, purpose, &parts);
-                        cluster.contract_scope(&partition)
-                    } else if binding.history_require_identity
-                        && caller.is_none()
-                        && (body["store"] != false || !body["previous_response_id"].is_null())
-                    {
-                        cluster.signed_contract_scope(&bound.scope, &parts.headers)?
-                    } else {
-                        cluster.contract_scope(&bound.scope)
-                    };
-                    turn = Turn::prepare(
-                        cluster.clone(),
-                        &mut body,
-                        &model,
-                        &parts.headers,
-                        Some(&scope),
-                    )
-                    .await?;
-                } else if body["store"] != false || !body["previous_response_id"].is_null() {
-                    return Err(history::unavailable());
-                }
-                body.as_object_mut().unwrap().remove("previous_response_id");
-                body.as_object_mut()
-                    .unwrap()
-                    .remove("previous_input_messages");
-            }
-        }
+        let turn = route
+            .prepare_history(&mut body, &mut bound, conversation_retry)
+            .await?;
         // Shim-owned history has already been authorized and expanded. A shared prefix
         // never authorizes a native backend to resolve stored items, prompts or async jobs.
         if legacy_cache && public_tls && api == Api::Responses {
@@ -1705,14 +1509,14 @@ async fn process_inner(
                     .get(field)
                     .is_some_and(|v| !v.is_null() && (field != "background" || v != false))
                 {
-                    return Err(ApiError::invalid(
+                    return invalid(
                         field,
                         "Backend stored prompts and background jobs are not enabled.",
-                    ));
+                    );
                 }
             }
         }
-        has_media |= media::has_payload(&body, api, ds41_responses);
+        if api==Api::Responses && !has_media && turn.is_some() { has_media=detect(&body); }
         let mut labels = backends::prepare::request_scoped(
             &mut body,
             &model,
@@ -1724,6 +1528,7 @@ async fn process_inner(
             &mut reservation,
         )
         .await?;
+        labels.extend(inline_labels);
         if low_temperature {
             backends::sampling::apply(&mut body, &mut labels);
             if let Some(echo) = response_echo.as_mut() {
@@ -1743,7 +1548,7 @@ async fn process_inner(
             // The operator must verify the native backend consumes this salt,
             // or disable shared prefix caching before opening this binding.
             let salt = if !anonymous
-                && crate::models::glm::supports(&model)
+                && binding.contract(&model).glm()
                 && let Some(client) = body["cache_salt"].as_str().filter(|s| !s.is_empty())
             {
                 // Preserve a narrower string partition inside the authenticated channel.
@@ -1758,15 +1563,16 @@ async fn process_inner(
             body["cache_salt"] = json!(salt);
         }
         let restore = if api == Api::Responses && binding.responses_tools_compat.unwrap_or(true) {
-            let history = if !binding.protocol_compat() || binding.responses_search_history == Some(false) {
-                tools::HistorySupport::None
-            } else if ds41_responses {
-                tools::HistorySupport::SearchAndComputer
-            } else if binding.responses_search_history == Some(true) {
-                tools::HistorySupport::Search
-            } else {
-                tools::HistorySupport::None
-            };
+            let history =
+                if !binding.protocol_compat() || binding.responses_search_history == Some(false) {
+                    tools::HistorySupport::None
+                } else if ds41_responses {
+                    tools::HistorySupport::SearchAndComputer
+                } else if binding.responses_search_history == Some(true) {
+                    tools::HistorySupport::Search
+                } else {
+                    tools::HistorySupport::None
+                };
             let (r, tool_labels) = tools::prepare_with_history(&mut body, history)?;
             labels.extend(tool_labels);
             r
@@ -1784,16 +1590,20 @@ async fn process_inner(
                 (!legacy_cache).then_some(tenant),
             );
         }
-        let up = forward.map_or_else(
-            || rules.route(&model, bound.session.as_deref().unwrap_or(""), ""),
-            |(_, entry)| entry.origin.as_str(),
-        ).to_owned();
+        let up = forward
+            .map_or_else(
+                || rules.route(&model, bound.session.as_deref().unwrap_or(""), ""),
+                |(_, entry)| entry.origin.as_str(),
+            )
+            .to_owned();
         Ok((body, labels, restore, turn, up, legacy_functions, has_media))
     })
     .await?;
     let (mut body, labels, restore, turn, up, legacy_functions, has_media) = prepared;
     obs.stream = body["stream"] == true;
-    let forced_tool_intro = obs.stream && api == Api::Messages && binding.deepseek_stateless_compat
+    let forced_tool_intro = obs.stream
+        && api == Api::Messages
+        && binding.deepseek_stateless_compat
         && body["tool_choice"]["type"] == "any";
     let kimi_summary = api == Api::Responses
         && family == Family::Kimi
@@ -1803,16 +1613,8 @@ async fn process_inner(
         .find_map(|k| body.get(k).filter(|v| !v.is_null()))
         .map_or("-".into(), Value::to_string);
     obs.upstream = up.clone();
-    if api == Api::Chat
-        && obs.stream
-        && caller
-            .as_ref()
-            .is_some_and(ingress::VerifiedCaller::include_usage)
-    {
-        if !body["stream_options"].is_object() {
-            body["stream_options"] = json!({});
-        }
-        body["stream_options"]["include_usage"] = json!(true);
+    if let Some(caller) = &caller {
+        force_usage(&mut body, api, caller);
     }
     obs.diagnostic
         .prepared(&body, api, binding.target == Target::Router);
@@ -1827,387 +1629,77 @@ async fn process_inner(
             obs.usage.observe(&value, api);
             let data = moderation::encode(&value, obs.stream, include)?;
             obs.outbytes = data.len();
-            app.metrics.output_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+            app.metrics
+                .output_bytes
+                .fetch_add(data.len() as u64, Ordering::Relaxed);
             let response = Response::builder()
                 .header("x-request-id", header(&obs.id))
                 .header("x-tokmo-request-id", header(&obs.id))
-                .header("content-type", if obs.stream { "text/event-stream" } else { "application/json" })
-                .body(Body::from(data)).map_err(|_| ApiError::backend())?;
+                .header(
+                    "content-type",
+                    if obs.stream {
+                        "text/event-stream"
+                    } else {
+                        "application/json"
+                    },
+                )
+                .body(Body::from(data))
+                .map_err(|_| ApiError::backend())?;
             return Ok((response, None));
         }
         // Request a complete message upstream, even for an SSE client.
         obs.upstream = up.clone();
         body["stream"] = json!(false);
         body.as_object_mut().unwrap().remove("stream_options");
-        bound.headers.insert("accept", HeaderValue::from_static("application/json"));
+        bound
+            .headers
+            .insert("accept", HeaderValue::from_static("application/json"));
     }
-    let has_media = has_media || media::has_payload(&body, api, ds41_responses);
-    let replay_guard = turn.as_ref().and_then(Turn::serialization_guard);
-    let payload = cpu(&app, move || {
-        let _replay_guard = replay_guard;
-        budget::serialize_request(body, reservation)
-    }).await?;
-    app.metrics.observe(2, obs.start.elapsed());
-    let sent = Instant::now();
-    let upstream = up.trim_end_matches('/');
-    let url = if beta_chat {
-        // Keep the listener's existing query policy: verified channels strip
-        // it, and direct LAN requests only keep it after query validation.
-        let suffix = path
-            .strip_prefix(DEEPSEEK_BETA_CHAT)
-            .ok_or_else(ApiError::backend)?;
-        format!("{upstream}/v1/chat/completions{suffix}")
-    } else {
-        format!("{upstream}{path}")
-    };
-    let length = payload.len();
-    if let Some(tx) = &mut obs.tls_request {
-        tx.prepared_bytes(length);
+    let has_media = has_media || (app.bandwidth.is_some() && api==Api::Responses && media::has_payload(binding.contract(&model),&body,api,ds41_responses));
+    let upstream = Dispatch {
+        up: &up,
+        path,
+        beta_chat,
+        has_media,
+        check_origin: rules.hot_backend_origins.is_some(),
+        preparation_deadline,
     }
-    let payload = if let Some(bandwidth) = app.bandwidth.clone().filter(|_| has_media) {
-        let stream = async_stream::stream! {for offset in (0..payload.len()).step_by(16384){let end=(offset+16384).min(payload.len());bandwidth.take(end-offset).await;yield Ok::<Bytes,std::io::Error>(payload.slice(offset..end));}};
-        reqwest::Body::wrap_stream(stream)
-    } else {
-        reqwest::Body::from(payload)
-    };
-    obs.diagnostic.stage = "upstream_send";
-    obs.stage("upstream_send");
-    if let Some(tx) = &mut obs.tls_request {
-        tx.upstream();
-    }
-    let mut upstream = wait(preparation_deadline, async {
-        if rules.hot_backend_origins.is_some() {
-            // Consult the request's snapshot even if a reload has removed this origin.
-            let verify = app.selected_origin_check.as_ref().ok_or_else(ApiError::backend)?;
-            verify(&up).map_err(|error| {
-                eprintln!("hot backend dispatch refused: {error}");
-                ApiError::backend()
-            })?;
-        }
-        app.client
-            .post(url)
-            .headers(bound.headers)
-            .header("content-type", "application/json")
-            .header("content-length", length)
-            .body(payload)
-            .send()
-            .await
-            .map_err(|e| transport(e, &obs.id, "upstream_send"))
-    })
+    .send(&app, obs, body, reservation, turn.as_ref(), bound.headers)
     .await?;
-    app.metrics.observe(3, sent.elapsed());
-    let status = upstream.status();
-    if let Some(tx) = &mut obs.tls_request {
-        tx.response_status(status.as_u16());
+    ResponsePlan {
+        route,
+        include,
+        forced_tool_intro,
+        kimi_summary,
+        legacy_functions,
+        restore,
+        turn,
+        reasoning_session,
+        response_echo,
+        check,
+        client_fields,
+        deadlines,
     }
-    obs.diagnostic
-        .upstream_headers(status.as_u16(), upstream.headers());
-    obs.usage.up_id = upstream
-        .headers()
-        .get("x-request-id")
-        .and_then(|v| v.to_str().ok())
-        .filter(|s| {
-            s.len() <= 256
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
-        })
-        .map(str::to_owned);
-    obs.stage("upstream_response");
-    if let Some((_, record)) = &mut obs.failure {
-        record.upstream_headers(upstream.headers());
-        record.put("upstream_status", json!(status.as_u16()));
-        for name in ["x-request-id", "x-tokmo-request-id"] {
-            if let Some(v) = upstream.headers().get(name).and_then(|v| v.to_str().ok()) {
-                record.put("upstream_request_id", json!(clean(v)));
-                break;
-            }
-        }
-    }
-    let mut response = Response::builder().status(status);
-    let headers = response.headers_mut().unwrap();
-    let nominated: Vec<_> = upstream
-        .headers()
-        .get_all("connection")
-        .iter()
-        .filter_map(|h| h.to_str().ok())
-        .flat_map(|s| s.split(','))
-        .map(|s| s.trim().to_ascii_lowercase())
-        .collect();
-    for (name, value) in upstream.headers() {
-        if !hop(name.as_str())
-            && !nominated.iter().any(|s| s == name.as_str())
-            && !(public_tls && name.as_str().replace('_', "-").starts_with("x-shim-"))
-        {
-            headers.append(name, value.clone());
-        }
-    }
-    headers.insert("x-request-id", header(&obs.id));
-    headers.insert("x-tokmo-request-id", header(&obs.id));
-    if !public_tls {
-        headers.insert("x-shim-applied", header(&labels.join(",")));
-    }
-    headers.insert("server", HeaderValue::from_static("tokmo"));
-    if caller.is_none()
-        && obs
-            .source
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| match ip {
-                std::net::IpAddr::V4(v) => v.is_private() || v.is_loopback(),
-                std::net::IpAddr::V6(v) => v.is_loopback() || v.is_unique_local(),
-            })
-    {
-        headers.insert("x-shim-route", header(&up));
-    }
-    if !status.is_success() {
-        if managed_conversation && matches!(status, StatusCode::NOT_FOUND | StatusCode::CONFLICT) {
-            // Only the authority may report missing conversations or turn conflicts.
-            return Err(history::unavailable());
-        }
-        obs.diagnostic.stage = "upstream_http_error";
-        let (raw, clipped) = read_response(
-            &mut upstream,
-            &obs.id,
-            65536,
-            deadline.or(Some(Instant::now() + Duration::from_secs(10))),
-            idle,
-            None,
-        )
-        .await?;
-        let raw = Bytes::from(raw);
-        obs.diagnostic.upstream_body(&raw, api);
-        let mut error = errors::from_http_with_fields(status.as_u16(), &raw, api, clipped, &client_fields).error;
-        // Keep the official 422 parameter-error status on the Flash Messages binding.
-        if status == 422 && error.status == 400 && api == Api::Messages
-            && model == "deepseek-v4.1-flash-1214"
-            && backends::prepare::ds41_dynamo_options(&model, binding)
-        {
-            error.status = 422;
-        }
-        obs.error_code = Some(error.code.clone());
-        if let Some((_, record)) = &mut obs.failure {
-            record.stage("upstream_http");
-            record.error(&error);
-            record.upstream_body(&raw, clipped);
-        }
-        if status == 400 || status == 422 && matches!(error.status, 400 | 422) {
-            let messages = matches!(api, Api::Messages | Api::CountTokens);
-            let mut envelope = error.envelope(messages);
-            if messages {
-                envelope["error"]["param"] = json!(error.param);
-            }
-            envelope["error"]["request_id"] = json!(obs.id);
-            let data = json_bytes(envelope);
-            let mut output = (
-                StatusCode::from_u16(error.status).unwrap(),
-                [("content-type", "application/json")],
-                data.clone(),
-            )
-                .into_response();
-            output.headers_mut().insert("x-request-id", header(&obs.id));
-            output
-                .headers_mut()
-                .insert("x-tokmo-request-id", header(&obs.id));
-            if messages && matches!(error.status, 400 | 422) {
-                output
-                    .headers_mut()
-                    .insert("x-tokmo-error-code", header(&error.code));
-            }
-            capture_response(obs.failure.as_mut().map(|(_, r)| r), &output, &data);
-            return Ok((output, None));
-        }
-        return Ok((
-            error_response(error, api, &obs.id, obs.failure.as_mut().map(|(_, r)| r)),
-            None,
-        ));
-    }
-    let cache_writes = if family == Family::Kimi && api == Api::Chat {
-        crate::protocol::cache_usage::CacheWrites::from_headers(upstream.headers())
-    } else {
-        None
-    };
-    let sse = upstream
-        .headers()
-        .get("content-type")
-        .and_then(|s| s.to_str().ok())
-        .is_some_and(|s| s.to_ascii_lowercase().starts_with("text/event-stream"));
-    if managed_conversation {
-        let mime = upstream.headers().get("content-type").and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(';').next()).unwrap_or("").trim();
-        let expected = if obs.stream { "text/event-stream" } else { "application/json" };
-        if status != StatusCode::OK || !mime.eq_ignore_ascii_case(expected) { return Err(ApiError::backend()); }
-    }
-    if check.is_some() && (sse || status != StatusCode::OK) { return Err(ApiError::backend()); }
-    let kimi_stateless = api == Api::Responses
-        && family == Family::Kimi
-        && binding.history_owner(&model) == "stateless";
-    let kimi_router_chat =
-        api == Api::Chat && family == Family::Kimi && binding.target == Target::Router;
-    if sse {
-        if api == Api::CountTokens {
-            return Err(ApiError::backend());
-        }
-        let mut reservation = app.stream_budget.reservation();
-        reservation.resize(65536)?;
-        let mut projector = Projector::new(
-            api,
-            binding.target != Target::Dynamo,
-            family == Family::DeepSeek,
-            include,
-        );
-        projector.kimi_router_chat = kimi_router_chat;
-        if forced_tool_intro { projector.enable_forced_tool_intro(); }
-        projector.kimi_summary = kimi_summary;
-        projector.cache_writes = cache_writes;
-        if kimi_stateless {
-            projector.response_metadata = crate::models::kimi::stateless_response_metadata();
-        }
-        if anonymous_response {
-            plain_compat::stateless_metadata(&mut projector.response_metadata);
-        }
-        projector.reasoning_session = reasoning_session;
-        projector.response_echo = response_echo;
-        projector.legacy_chat = legacy_functions.then(legacy_chat::LegacyChatStream::default);
-        return Ok((
-            response
-                .body(Body::empty())
-                .map_err(|_| ApiError::backend())?,
-            Some(StreamState {
-                upstream,
-                projector,
-                tools: restore.map(ToolStream::new),
-                history: turn.map(history::events::Events::new),
-                reservation,
-                deadline,
-                idle,
-            }),
-        ));
-    }
-    let mut reservation = app.stream_budget.reservation();
-    obs.diagnostic.stage = "upstream_read";
-    let (raw, _) = read_response(
-        &mut upstream,
-        &obs.id,
-        (if managed_conversation { 16 } else { 64 }) * 1024 * 1024,
-        deadline,
-        idle,
-        Some(&mut reservation),
-    )
-    .await?;
-    let raw = Bytes::from(raw);
-    if let Some((_, record)) = &mut obs.failure {
-        record.upstream_body(&raw, false);
-    }
-    let dynamo = binding.target == Target::Dynamo;
-    let shim_history = binding.history_owner(&model) == "shim";
-    obs.diagnostic.stage = "response_projection";
-    let (mut value, measured) = cpu(&app, move || {
-        let mut value: Value = serde_json::from_slice(&raw).map_err(|_| ApiError::backend())?;
-        let mut measured = ledger::Usage::default();
-        measured.observe(&value, api);
-        if dynamo {
-            project_response(&mut value, api, family == Family::DeepSeek)
-                .map_err(|_| ApiError::backend())?;
-        } else if kimi_router_chat {
-            crate::protocol::stream::kimi_chat_cache(&mut value);
-        }
-        if api == Api::Responses {
-            crate::protocol::stream::responses_usage(&mut value);
-        }
-        if let Some(writes) = cache_writes {
-            writes.project_chat(&mut value);
-        }
-        if let Some(adapter) = restore {
-            adapter.restore_response(&mut value)?;
-        }
-        if let Some(session) = &mut reasoning_session {
-            session.response(&mut value, true)?;
-        }
-        if kimi_summary {
-            crate::protocol::kimi_summary::response(&mut value);
-        }
-        if let Some(echo) = response_echo {
-            echo.project(&mut value);
-        }
-        if legacy_functions {
-            legacy_chat::restore_response(&mut value)?;
-        }
-        if kimi_stateless {
-            value
-                .as_object_mut()
-                .ok_or_else(ApiError::backend)?
-                .extend(crate::models::kimi::stateless_response_metadata());
-        }
-        if anonymous_response {
-            plain_compat::stateless_metadata(value.as_object_mut().ok_or_else(ApiError::backend)?);
-        }
-        Ok((value, measured))
-    })
-    .await?;
-    let old_id = obs.usage.up_id.take();
-    obs.usage = measured;
-    obs.usage.up_id = obs.usage.up_id.take().or(old_id);
-    if let Some(turn) = turn.as_ref() {
-        turn.project(&mut value)?;
-        if !managed_conversation {
-            wait(deadline, turn.persist(&value)).await?;
-        }
-    } else if api == Api::Responses && shim_history {
-        value["store"] = json!(false);
-        value["previous_response_id"] = Value::Null;
-    }
-    let moderated_sse = check.is_some() && obs.stream;
-    let data = if let Some(check) = check {
-        obs.diagnostic.stage = "moderation_output";
-        obs.stage("moderation_output");
-        let doc = moderation::output(&value)?;
-        if wait(deadline, check.blocked(&app, &doc)).await? {
-            value = moderation::refusal(grant, Some(value["usage"].take()));
-        }
-        moderation::encode(&value, obs.stream, include)?
-    } else if managed_conversation {
-        if !matches!(value["status"].as_str(), Some("completed" | "incomplete")) {
-            return Err(ApiError::backend());
-        }
-        let (data, value) = cpu(&app, move || {
-            let data = serde_json::to_vec(&value).map_err(|_| ApiError::backend())?;
-            if data.len() > 16 * 1024 * 1024 { return Err(ApiError::backend()); }
-            Ok((data, value))
-        }).await?;
-        wait(deadline, turn.as_ref().ok_or_else(ApiError::backend)?.persist(&value)).await?;
-        data
-    } else {
-        cpu(&app, move || serde_json::to_vec(&value).map_err(|_| ApiError::backend())).await?
-    };
-    response
-        .headers_mut()
-        .unwrap()
-        .insert("content-type", HeaderValue::from_static(if moderated_sse { "text/event-stream" } else { "application/json" }));
-    app.metrics
-        .output_bytes
-        .fetch_add(data.len() as u64, Ordering::Relaxed);
-    obs.outbytes = data.len();
-    // Hold the response reservation until Hyper consumes or drops the payload.
-    let data = Bytes::from(data);
-    let payload = data.clone();
-    let stream = async_stream::stream! {let _reservation=reservation;yield Ok::<Bytes,std::io::Error>(payload);};
-    let response = response
-        .body(Body::from_stream(stream))
-        .map_err(|_| ApiError::backend())?;
-    if status != StatusCode::OK {
-        capture_response(obs.failure.as_mut().map(|(_, r)| r), &response, &data);
-    }
-    Ok((response, None))
+    .project(obs, upstream, &up, labels)
+    .await
 }
+mod stages;
+use stages::{Deadlines, Dispatch, ParsedRequest, RequestRoute, ResponsePlan, parse_request};
 async fn read_response(
     up: &mut reqwest::Response,
-    request_id: &str,
+    obs: &mut Observation,
     limit: usize,
     deadline: Option<Instant>,
     idle: Option<Duration>,
     mut reservation: Option<&mut Reservation>,
 ) -> Result<(Vec<u8>, bool)> {
     let mut out = Vec::new();
-    while let Some(chunk) = next_chunk(up, request_id, deadline, idle).await? {
+    while let Some(chunk) = next_chunk(up, &obs.id, deadline, idle).await? {
+        if !chunk.is_empty() {
+            obs.first_ms
+                .upstream_byte
+                .get_or_insert_with(|| obs.start.elapsed().as_millis() as u64);
+        }
         if out.len() + chunk.len() > limit {
             if limit == 65536 {
                 out.extend_from_slice(&chunk[..limit - out.len()]);
@@ -2241,75 +1733,8 @@ async fn next_chunk(
     })
     .await
 }
-fn stream_response(
-    mut response: Response,
-    mut state: StreamState,
-    mut obs: Observation,
-) -> Response {
-    obs.diagnostic.stage = "stream";
-    if let Some(tx) = &mut obs.tls_request {
-        tx.streaming();
-    }
-    let http_status = response.status().as_u16();
-    obs.http_status = Some(http_status);
-    response
-        .headers_mut()
-        .insert("cache-control", HeaderValue::from_static("no-cache"));
-    response
-        .headers_mut()
-        .insert("x-accel-buffering", HeaderValue::from_static("no"));
-    if let Some((_, record)) = &mut obs.failure {
-        record.response_headers(response.headers());
-        record.response_body(&Bytes::new());
-        record.upstream_body(&Bytes::new(), false);
-    }
-    let stream = async_stream::stream! {
-        obs.stage("stream");
-        let mut first_byte=false;let mut content=false;let mut failure=None;
-        loop {
-            let chunk=match next_chunk(&mut state.upstream,&obs.id,state.deadline,state.idle).await {Ok(v)=>v,Err(e)=>{failure=Some(e);break}};
-            let final_chunk=chunk.is_none();let chunk=chunk.unwrap_or_default();
-            if let Some((_, record)) = &mut obs.failure { record.upstream_body(&chunk, false); }
-            if !first_byte&&!chunk.is_empty(){first_byte=true;obs.stats.observe(4,obs.start.elapsed());}
-            let process=(||->Result<Vec<u8>>{
-                let buffered=state.projector.buffered()+state.tools.as_ref().map_or(0,ToolStream::buffered)+state.history.as_ref().map_or(0,history::events::Events::buffered);
-                state.reservation.resize((buffered+chunk.len()).saturating_mul(8)+65536)?;
-                let data=if let Some(tools)=&mut state.tools{tools.feed(&chunk,final_chunk)?}else{chunk.to_vec()};
-                let result=state.projector.feed(&data,final_chunk).map_err(|error|{ obs.diagnostic.reason=Some(json!({"code":"stream_protocol_error","message":error.0})); ApiError::backend() });
-                let mut measured = state.projector.accounting.clone();
-                measured.up_id = measured.up_id.or_else(|| obs.usage.up_id.clone());
-                obs.usage = measured;
-                let data = result?;
-                let data=if let Some(history)=&mut state.history{history.feed(&data)?}else{data};
-                let buffered=state.projector.buffered()+state.tools.as_ref().map_or(0,ToolStream::buffered)+state.history.as_ref().map_or(0,history::events::Events::buffered);
-                state.reservation.resize((buffered+data.len()).saturating_mul(8)+65536)?;Ok(data)
-            })();
-            let data=match process {Ok(v)=>v,Err(e)=>{failure=Some(e);break}};
-            if !data.is_empty(){if !content&&state.projector.has_content{content=true;obs.stats.observe(5,obs.start.elapsed());}obs.outbytes += data.len();obs.stats.output_bytes.fetch_add(data.len()as u64,Ordering::Relaxed);let data=Bytes::from(data); if let Some((_,record))=&mut obs.failure {record.response_body(&data);} yield Ok::<Bytes,std::io::Error>(data);}
-            if final_chunk{
-                if let Some(history)=&mut state.history{match wait(state.deadline,history.finish()).await{Ok(tail)=>{if !tail.is_empty(){obs.outbytes += tail.len();let tail=Bytes::from(tail);if let Some((_,record))=&mut obs.failure {record.response_body(&tail);}yield Ok(tail);}},Err(e)=>failure=Some(e)}}
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        if let Some(error)=failure {
-            if obs.diagnostic.reason.is_none(){obs.diagnostic.local(&error);}
-            obs.status=error.status;obs.failure_error(&error);obs.complete=true;
-            let api = state.projector.api;
-            let code = obs.diagnostic.reason.as_ref().and_then(|r| r["code"].as_str()).unwrap_or(&error.code);
-            let event = errors::stream_failure(api, code);
-            let data = Bytes::from(crate::protocol::stream::encode_event(if api==Api::Chat{""}else{"error"}, &event));
-            if let Some((_,record))=&mut obs.failure {record.response_body(&data);}yield Ok(data);
-        }else if state.projector.failed {
-            obs.diagnostic.reason=state.projector.failure_reason.take();
-            obs.status=502;obs.stage("upstream_sse_error");obs.failure_error(&ApiError::backend());
-        }else{obs.status=http_status;}
-        obs.complete=true;
-        drop(obs);
-    };
-    *response.body_mut() = Body::from_stream(stream);
-    response
-}
+mod streaming;
+use streaming::stream_response;
 pub fn peer_router(app: Arc<App>) -> Router {
     Router::new()
         .route(history::PEER_PATH, post(peer))

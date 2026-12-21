@@ -1,6 +1,6 @@
 //! Explicit private TLS endpoint for a single stateless Chat cohort.
 use super::{App, handle, ingress, listener};
-use crate::error::ApiError;
+use crate::error::{ApiError, invalid};
 use axum::{
     Extension, Router,
     extract::{ConnectInfo, Request, State},
@@ -54,7 +54,10 @@ impl Canary {
                 })
             });
         if !valid {
-            return Err(ApiError::invalid("", "Maintenance canary accepts bounded text-only Chat with no stored state."));
+            return invalid(
+                "",
+                "Maintenance canary accepts bounded text-only Chat with no stored state.",
+            );
         }
         // No backend storage. Request feature fields cannot select a different route.
         body["store"] = Value::Bool(false);

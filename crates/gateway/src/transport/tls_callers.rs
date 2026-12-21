@@ -231,12 +231,11 @@ impl Request {
         let mut s = self.metrics.state.lock().unwrap();
         let total = s.reserved - self.reserved + n;
         if enforce && self.metrics.limit != 0 && total > self.metrics.limit {
-            return Err(ApiError {
-                status: 429,
-                code: "body_budget".into(),
-                message: "Request body budget is full.".into(),
-                param: None,
-            });
+            return Err(ApiError::new(
+                429,
+                "body_budget",
+                "Request body budget is full.",
+            ));
         }
         s.reserved = total;
         s.peak = total.max(s.peak);

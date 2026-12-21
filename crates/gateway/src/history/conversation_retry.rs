@@ -1,8 +1,8 @@
 //! The authority consumes the turn key before dispatch and records the
 //! committed revision in the same transaction as the append.
 
-use super::{Result, db_error, digest, is_hex, unavailable};
-use crate::error::ApiError;
+use super::{Result, digest, is_hex, unavailable};
+use crate::error::{ApiError, invalid};
 use http::HeaderMap;
 use rusqlite::{Connection, Transaction, params};
 use sha2::{Digest, Sha256};
@@ -19,11 +19,9 @@ pub(super) fn init(db: &Connection) -> Result<()> {
             committed_revision INTEGER,
             PRIMARY KEY(conversation_id, digest)
         ) WITHOUT ROWID;",
-    )
-    .map_err(db_error)?;
+    )?;
     // Reject an experimental candidate schema before advertising capability.
-    db.prepare("SELECT committed_revision FROM conversation_retries WHERE 0")
-        .map_err(db_error)?;
+    db.prepare("SELECT committed_revision FROM conversation_retries WHERE 0")?;
     Ok(())
 }
 
@@ -39,10 +37,10 @@ pub(crate) fn parse(headers: &HeaderMap) -> Result<Option<String>> {
         || !(1..=MAX_KEY).contains(&value.len())
         || !value.iter().all(|&b| b.is_ascii_graphic() && b != b',')
     {
-        return Err(ApiError::invalid(
+        return invalid(
             PARAM,
             "Expected one Idempotency-Key with 1–255 visible ASCII characters and no commas.",
-        ));
+        );
     }
     let mut hash = Sha256::new();
     hash.update(b"conversation-retry-header/v1\0");
@@ -56,7 +54,12 @@ pub(crate) fn tokmo_key(headers: &HeaderMap, required: bool) -> Result<Option<St
             .all(|&b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
         None => !required,
     };
-    if !valid { return Err(ApiError::invalid(PARAM, "Expected one 64-character lowercase hexadecimal Idempotency-Key.")); }
+    if !valid {
+        return invalid(
+            PARAM,
+            "Expected one 64-character lowercase hexadecimal Idempotency-Key.",
+        );
+    }
     parse(headers)
 }
 
@@ -70,8 +73,7 @@ fn scoped_digest(tx: &Transaction<'_>, id: &str, fingerprint: &str) -> Result<St
     let owner: String = tx
         .query_row("SELECT owner FROM conversations WHERE id=?", [id], |row| {
             row.get(0)
-        })
-        .map_err(db_error)?;
+        })?;
     let mut message = Vec::with_capacity(id.len() + fingerprint.len());
     message.extend_from_slice(id.as_bytes());
     message.extend_from_slice(fingerprint.as_bytes());
@@ -83,13 +85,12 @@ fn scoped_digest(tx: &Transaction<'_>, id: &str, fingerprint: &str) -> Result<St
 }
 
 pub(super) fn already_committed() -> ApiError {
-    ApiError {
-        status: 409,
-        code: "idempotency_conflict".into(),
-        message: "This Idempotency-Key has already been used for a conversation operation."
-            .into(),
-        param: Some(PARAM.into()),
-    }
+    ApiError::new(
+        409,
+        "idempotency_conflict",
+        "This Idempotency-Key has already been used for a conversation operation.",
+    )
+    .at(PARAM)
 }
 
 pub(super) fn check(tx: &Transaction<'_>, id: &str, fingerprint: Option<&str>) -> Result<()> {
@@ -104,7 +105,7 @@ pub(super) fn check(tx: &Transaction<'_>, id: &str, fingerprint: Option<&str>) -
             params![id, digest],
             |row| row.get::<_, Option<i64>>(0),
         )
-        .optional().map_err(db_error)?;
+        .optional()?;
     if let Some(revision) = revision {
         let mut error = already_committed();
         error.message = if revision.is_some() {
@@ -121,7 +122,7 @@ pub(super) fn commit(tx: &Transaction<'_>, id: &str, fingerprint: Option<&str>, 
     let Some(fingerprint) = fingerprint else { return Err(unavailable()); };
     let digest = scoped_digest(tx, id, fingerprint)?;
     if tx.execute("UPDATE conversation_retries SET committed_revision=? WHERE conversation_id=? AND digest=? AND committed_revision IS NULL",
-                  params![revision,id,digest]).map_err(db_error)? != 1 {
+                  params![revision,id,digest])? != 1 {
         return Err(unavailable());
     }
     Ok(())
@@ -136,9 +137,8 @@ pub(super) fn record(tx: &Transaction<'_>, id: &str, fingerprint: Option<&str>) 
         .execute(
             "INSERT INTO conversation_retries(conversation_id,digest) VALUES(?,?)
              ON CONFLICT(conversation_id,digest) DO NOTHING",
-            params![id, digest],
-        )
-        .map_err(db_error)?;
+        params![id, digest],
+    )?;
     if inserted == 0 {
         return Err(already_committed());
     }

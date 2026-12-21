@@ -3,9 +3,9 @@ import json
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
-from shim import shim
-from test_rust_http import RustClient
-from test_rust_runtime import binding, rust_environment
+
+from gateway_testkit import RustClient, binding
+
 
 @pytest.mark.parametrize('thinking', [None, {'type':'disabled'}, {'type':'enabled','budget_tokens':1024}])
 @pytest.mark.parametrize('stream', [False,True])
@@ -28,8 +28,7 @@ def test_messages_schema_reaches_backend(rust_environment, monkeypatch, thinking
         async with TestServer(app) as upstream:
             rules={'model_routes':{'kimi-k3.1-pro':str(upstream.make_url('/')).rstrip('/')},
                 'backend_bindings':{'kimi-k3.1-pro':{**binding(),'profile':'official-first-v1'}}}
-            monkeypatch.setattr(shim,'rules',lambda:rules)
-            async with RustClient({}) as client:
+            async with RustClient(rules) as client:
                 body={'model':'kimi-k3.1-pro','messages':[{'role':'user','content':'Answer 42.'}],'max_tokens':2048,
                     'stream':stream,'output_config':{'format':output_format}}
                 if thinking is not None:body['thinking']=thinking

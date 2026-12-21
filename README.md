@@ -1,12 +1,12 @@
 # inference-gateway · 推理网关
 
-Rust 网关接收 HTTP/TLS 请求，处理 Chat、Responses 和 Messages 协议，管理工具调用、用量和会话历史，并按模型绑定转发到 Router 或 Dynamo。图片和视频由独立的 Python Worker 处理。
+Rust 网关接收 HTTP/TLS 请求，处理 Chat、Responses 和 Messages 协议，管理工具调用、用量和会话历史，并按模型绑定转发到 Router 或 Dynamo。图片和视频由独立的 Rust Worker 处理。
 
 | 目录 | 内容 |
 |---|---|
 | crates/gateway/src/ | Rust 核心；config、models、backends、protocol、transport、history、media 分别负责配置、模型策略、后端、协议、传输、历史和媒体客户端 |
-| src/shim/ | 仅用于协议测试的 Python 参考实现，不随 wheel 发布 |
-| src/shim_media/ | 独立媒体 Worker，部署目录示例：`/opt/shim-media` |
+| tests/conformance/ | 固定协议样本，供 Rust 回归使用 |
+| crates/gateway/src/bin/media_worker/ | 独立媒体 Worker，部署目录示例：`/opt/shim-media` |
 | configs/ | 安全起步配置和参数预设示例 |
 | deploy/systemd/、scripts/ | llm-shim.service、llm-shim-canary.service 和 shim-media.service 的独立启动入口 |
 | tests/ | 网关单测、本地 HTTP/媒体测试、可选后端联调 |
@@ -14,10 +14,12 @@ Rust 网关接收 HTTP/TLS 请求，处理 Chat、Responses 和 Messages 协议�
 
 ## 构建与测试
 
-    cargo build --release --locked --bin tokmo-gateway
+    cargo build --locked --bins
     cargo test --workspace --locked
     python -m pip install -e '.[media,test]'
-    python -m pytest -q
+    RUST_SHIM_BINARY="$PWD/target/debug/tokmo-gateway" python -m pytest -q
+
+网关测试直接启动编译好的 Rust 进程。Python 用于离线测试和发布工具。编解码程序依赖及灰度流程见[媒体发布验证](docs/media-worker-release-smoke.md)。需要指定版本 Dynamo / Router 的联调用例见[后端对接](docs/backend-contract.md)。发布构建使用 cargo build --release --locked。
 
 ## 代码与部署配置
 
@@ -29,7 +31,7 @@ Rust 网关接收 HTTP/TLS 请求，处理 Chat、Responses 和 Messages 协议�
 
 使用 `scripts/start-shim` 启动 Rust 网关。默认启用[统一入口](docs/unified-ingress.md)，主备模式使用 `--primary-standby`。启动前移除旧版实现选择变量，回滚时使用上一版 Rust 制品。
 
-为每条 `model_routes` 配置对应的 `backend_bindings`，分别选择模型策略和后端协议。缺少绑定时启动失败；热加载验证失败时，正在运行的进程继续使用上一份完整配置。
+新配置使用[模型注册表](configs/model-registry.example.json)与模板继承；旧规则为每条 `model_routes` 配置对应的 `backend_bindings`，分别选择模型策略和后端协议。缺少绑定时启动失败；热加载验证失败时，正在运行的进程继续使用上一份完整配置。采样、思考档位和内联请求的兼容策略见[按模型热更新参数](docs/model-parameter-policy.md)。
 
 - 统一入口使用 Shim 持久历史时，设置 `history_store=shared` 和 `SHIM_HISTORY_PLACEMENT=strict-local`。同机升级时保留同一个[历史写入服务](docs/history/rolling-upgrade.md)。
 - 已隔离的固定租户可用 `--binding-only` 做[本机联调](configs/backend-bindings.loopback.json)。进程内 `history_store=local` 只适合单进程联调。旧分片模式按 ID 续接，见 [Responses 会话存储](docs/response-history.md)。

@@ -1,24 +1,17 @@
 import asyncio
 import json
-from copy import deepcopy
 
 import pytest
 from aiohttp import web
-from aiohttp.test_utils import TestClient, TestServer
-from shim import kimi_policy, shim
-from test_rust_http import RustClient
-from test_rust_runtime import binding, rust_environment
+from aiohttp.test_utils import TestServer
+
+from gateway_testkit import RustClient, binding
+
 
 TOOLS = [{'type': 'function', 'function': {'name': name, 'description': 'Original schema',
           'parameters': {'type': 'object', 'properties': {'city': {'type': 'string'}}}}}
          for name in ['ping', 'weather']]
 
-@pytest.mark.parametrize('mode', ['auto', 'required'])
-def test_python_allowed_tools_subset(mode):
-    body = {'tools': deepcopy(TOOLS), 'tool_choice': {'type': 'allowed_tools', 'allowed_tools': {
-        'mode': mode, 'tools': [{'type': 'function', 'function': {'name': 'weather'}}]}}}
-    kimi_policy.apply(body, 'chat/completions', None)
-    assert body['tools'] == [TOOLS[1]] and body['tool_choice'] == mode
 
 @pytest.mark.parametrize('mode', ['auto', 'required'])
 @pytest.mark.parametrize('stream', [False, True])
@@ -38,8 +31,7 @@ def test_allowed_tools_real_http(rust_environment, monkeypatch, mode, stream):
         async with TestServer(app) as upstream:
             rules = {'model_routes': {'kimi-k3.1-pro': str(upstream.make_url('/')).rstrip('/')},
                      'backend_bindings': {'kimi-k3.1-pro': {**binding(), 'profile': 'official-first-v1'}}}
-            monkeypatch.setattr(shim, 'rules', lambda: rules)
-            async with RustClient({}) as client:
+            async with RustClient(rules) as client:
                 response = await client.post('/v1/chat/completions', json={'model':'kimi-k3.1-pro',
                     'messages':[{'role':'user','content':'Call weather.'}], 'tools':TOOLS, 'stream':stream,
                     'tool_choice':{'type':'allowed_tools','allowed_tools':{'mode':mode,'tools':[{'type':'function','function':{'name':'weather'}}]}}})

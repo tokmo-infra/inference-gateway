@@ -4,7 +4,7 @@
 
 ## 协议和回归
 
-- 22,045 条 Python 参考策略、响应 wire 和工具差分用例；另有 300 条公开错误字段路径用例。生成脚本、固定 fixture 与参考源哈希在 `tests/conformance`。
+- 22,045 条 Python 参考策略、响应 wire 和工具差分用例；另有 300 条公开错误字段路径用例。固定 fixture 与历史参考源哈希在 `tests/conformance`。
 - 151 项真实 Rust HTTP 入口测试通过，连接固定版本的 Dynamo frontend / Router 与脚本引擎；覆盖三协议、DS/K31 参数、reasoning、工具与 schema、usage、终态、错误、取消、图片视频、追加截图后的旧图稳定性与 Worker 重启。
 - 4 项实际 Rust 进程测试通过，覆盖共享连接池和跨模型作用域、无效热加载保留原配置、过载与取消资源释放、历史模型名单、合成容量探针。
 - SQLite 本地与跨节点测试覆盖作用域、分支、重启、过期、成功终态前提交、本机优先新建与原 owner 续接。

@@ -41,7 +41,7 @@
 ~~~sh
 # 在含本提交及 legacy_binding_cache runtime 的整合 checkout 中
 cargo build --offline --locked --bin tokmo-gateway
-export RUST_SHIM_BINARY="$PWD/target/debug/tokmo-gateway" PYTHONPATH="$PWD/src"
+export RUST_SHIM_BINARY="$PWD/target/debug/tokmo-gateway"
 export OLD_RUST_SHIM_BINARY=/path/to/historical-local-gateway
 export SHIM_GLM_EDGE_SNAPSHOT=/path/to/pinned-snapshot   # 内含 shim、shim-tls 源文件
 export GLM_CACHE_KEY_FIXTURE=/path/to/pinned-worker-keys

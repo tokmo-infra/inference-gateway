@@ -6,10 +6,9 @@ import json
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
-from shim import shim
 from test_dynamo_http import events
-from test_rust_http import RustClient
-from test_rust_runtime import binding, rust_environment
+
+from gateway_testkit import RustClient, binding
 
 
 @pytest.mark.parametrize('summary', ['auto', 'concise', 'detailed', None])
@@ -63,9 +62,9 @@ def test_summary_wire_and_history(rust_environment, monkeypatch, summary, stream
         app.router.add_post('/v1/responses', backend)
         async with TestServer(app) as upstream:
             config = {**binding(), 'profile': 'official-first-v1', 'responses_history': 'shim', 'history_store': 'shared'}
-            monkeypatch.setattr(shim, 'rules', lambda: {'model_routes': {model: str(upstream.make_url('/')).rstrip('/')},
-                                                       'backend_bindings': {model: config}})
-            async with RustClient({}) as client:
+            rules = {'model_routes': {model: str(upstream.make_url('/')).rstrip('/')},
+                                                       'backend_bindings': {model: config}}
+            async with RustClient(rules) as client:
                 body = {'model': model, 'input': 'Compute.', 'stream': stream, 'store': True}
                 if summary is not None:
                     body['reasoning'] = {'summary': summary}

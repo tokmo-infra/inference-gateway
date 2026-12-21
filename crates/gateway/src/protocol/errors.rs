@@ -7,18 +7,19 @@ use std::sync::LazyLock;
 
 pub(super) const CONTEXT: &str = "prompt is too long: the input plus max_tokens exceeds this model's maximum context length. Shorten the input or lower max_tokens.";
 const GENERIC: &str = "The upstream service returned an error. Please retry.";
-static CTX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)context length|context window|maximum context|too many tokens|prompt is too long|input is too long|maximum allowed length").unwrap()
-});
-static GRAMMAR: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)grammar|json[_ ]schema").unwrap());
-static MEDIA: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)decoded media exceeds VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES").unwrap()
-});
-static MEDIA_BUDGET: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES=(\d{1,20})\s*\((\d{1,20}) bytes\)")
-        .unwrap()
-});
+pattern!(
+    CTX,
+    r"(?i)context length|context window|maximum context|too many tokens|prompt is too long|input is too long|maximum allowed length"
+);
+pattern!(GRAMMAR, r"(?i)grammar|json[_ ]schema");
+pattern!(
+    MEDIA,
+    r"(?i)decoded media exceeds VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES"
+);
+pattern!(
+    MEDIA_BUDGET,
+    r"(?i)VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES=(\d{1,20})\s*\((\d{1,20}) bytes\)"
+);
 static PARAMS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     [
         r"\('body', '([A-Za-z_]{1,40})'",
@@ -360,9 +361,7 @@ fn response_code(class: &str) -> &'static str {
         _ => "server_error",
     }
 }
-fn field<'a>(value: &'a Value, key: &str) -> &'a Value {
-    value.get(key).unwrap_or(&Value::Null)
-}
+
 
 pub fn sanitize_event(value: &mut Value) {
     sanitize_api_event(value, Api::Chat);
@@ -372,19 +371,18 @@ pub(super) fn sanitize_api_event(value: &mut Value, api: Api) {
     if !value.is_object() {
         return;
     }
-    let e = field(value, "error");
+    let e = &value["error"];
     if e.is_object() || e.as_str().is_some_and(|s| !s.is_empty()) {
         let message = if e.is_string() {
             string(e)
         } else {
             e.get("message").map(string).unwrap_or_default()
         };
-        if value.get("type").and_then(Value::as_str) == Some("error") {
-            let status = code(&[field(e, "code")]).or_else(|| {
-                (field(e, "type") == "timeout_error").then_some(504)
-            });
-            let c = stream_class(api, status, &[field(e, "type"), field(e, "code")], &message, value);
-            let (kind, message) = if field(e, "type")
+        if value["type"].as_str() == Some("error") {
+            let status =
+                code(&[&e["code"]]).or_else(|| (e["type"] == "timeout_error").then_some(504));
+            let c = stream_class(api, status, &[&e["type"], &e["code"]], &message, value);
+            let (kind, message) = if e["type"]
                 .as_str()
                 .is_some_and(|s| s.eq_ignore_ascii_case("overloaded_error"))
                 || c.class == "unavailable"
@@ -400,33 +398,36 @@ pub(super) fn sanitize_api_event(value: &mut Value, api: Api) {
             value["error"] = json!({"type":kind,"message":message});
         } else {
             let c = stream_class(
-                api, code(&[field(e, "code"), field(value, "code")]),
-                &[field(e, "type"), field(e, "code")],
+                api,
+                code(&[&e["code"], &value["code"]]),
+                &[&e["type"], &e["code"]],
                 &message,
                 value,
             );
             value["error"] = c.error.envelope(false)["error"].take();
-            if value.get("object").and_then(Value::as_str) == Some("error") {
+            if value["object"].as_str() == Some("error") {
                 for k in ["object", "message", "code", "param", "type"] {
                     value.as_object_mut().unwrap().remove(k);
                 }
             }
         }
-    } else if value.get("object").and_then(Value::as_str) == Some("error") {
+    } else if value["object"].as_str() == Some("error") {
         let c = stream_class(
-            api, code(&[field(value, "code")]),
-            &[field(value, "type"), field(value, "code")],
-            &field(value, "message").as_str().unwrap_or_default(),
+            api,
+            code(&[&value["code"]]),
+            &[&value["type"], &value["code"]],
+            &value["message"].as_str().unwrap_or_default(),
             value,
         );
         *value = c.error.envelope(false);
-    } else if field(value, "type") == "error"
+    } else if value["type"] == "error"
         && (value.get("message").is_some() || value.get("code").is_some())
     {
         let c = stream_class(
-            api, code(&[field(value, "code")]),
-            &[field(value, "code")],
-            field(value, "message").as_str().unwrap_or_default(),
+            api,
+            code(&[&value["code"]]),
+            &[&value["code"]],
+            value["message"].as_str().unwrap_or_default(),
             value,
         );
         value["code"] = json!(response_code(c.class));
@@ -436,14 +437,14 @@ pub(super) fn sanitize_api_event(value: &mut Value, api: Api) {
     } else if value
         .get("response")
         .is_some_and(|r| r.get("error").is_some_and(|e| e.is_object() && truthy(e)))
-        && (field(value, "type") == "response.failed"
-            || field(&value["response"], "status") == "failed")
+        && (value["type"] == "response.failed" || value["response"]["status"] == "failed")
     {
         let e = &value["response"]["error"];
         let c = stream_class(
-            api, code(&[field(e, "code")]),
-            &[field(e, "code")],
-            field(e, "message").as_str().unwrap_or_default(),
+            api,
+            code(&[&e["code"]]),
+            &[&e["code"]],
+            e["message"].as_str().unwrap_or_default(),
             &value["response"],
         );
         value["response"]["error"] =

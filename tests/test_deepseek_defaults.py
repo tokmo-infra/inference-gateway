@@ -3,9 +3,9 @@ import asyncio
 import json
 
 import pytest
-from aiohttp.test_utils import TestClient, TestServer
-from shim import deepseek_controls, shim as server
 from test_dynamo_http import PATHS, configure, payload
+
+from gateway_testkit import RustClient
 
 
 def controls(path, variant):
@@ -31,10 +31,10 @@ def controls(path, variant):
 @pytest.mark.parametrize('path', PATHS)
 @pytest.mark.parametrize('variant', ('omitted', 'low_temperature', 'zero', 'null', 'top_p_only', 'top_p_high', 'off_zero', 'off_high', 'ignored_penalties', 'effort_alias', 'effort_null', 'top_p_zero'))
 def test_effective_default_or_explicit(dynamo_http, tmp_path, monkeypatch, path, variant):
-    configure(tmp_path, monkeypatch, dynamo_http, profile=deepseek_controls.PROFILE)
+    configure(tmp_path, monkeypatch, dynamo_http, profile='performance-default-v1')
     (dynamo_http['root'] / 'case.json').write_text('{}')
     async def run():
-        async with TestClient(TestServer(server.create_app())) as client:
+        async with RustClient() as client:
             body = payload(path)
             body.pop('temperature')
             extra, temperature, top_p = controls(path, variant)
@@ -63,11 +63,11 @@ def test_effective_default_or_explicit(dynamo_http, tmp_path, monkeypatch, path,
 @pytest.mark.parametrize('path', PATHS)
 @pytest.mark.parametrize('extra', ({'top_p': -.1}, {'top_p': True}, {'temperature': 2.1}, {'temperature': '0'}, {'thinking': {'type': 'bad'}}, {'chat_template_kwargs': []}))
 def test_invalid_controls_never_reach_engine(dynamo_http, tmp_path, monkeypatch, path, extra):
-    configure(tmp_path, monkeypatch, dynamo_http, profile=deepseek_controls.PROFILE)
+    configure(tmp_path, monkeypatch, dynamo_http, profile='performance-default-v1')
     async def run():
         capture = dynamo_http['root'] / 'requests.jsonl'
         before = capture.stat().st_size if capture.exists() else 0
-        async with TestClient(TestServer(server.create_app())) as client:
+        async with RustClient() as client:
             reply = await client.post('/v1/' + path, json={**payload(path), **extra})
             assert reply.status == 400, await reply.text()
         assert (capture.stat().st_size if capture.exists() else 0) == before
@@ -75,10 +75,10 @@ def test_invalid_controls_never_reach_engine(dynamo_http, tmp_path, monkeypatch,
 
 
 def test_messages_ignores_budget_and_top_k(dynamo_http, tmp_path, monkeypatch):
-    configure(tmp_path, monkeypatch, dynamo_http, profile=deepseek_controls.PROFILE)
+    configure(tmp_path, monkeypatch, dynamo_http, profile='performance-default-v1')
     (dynamo_http['root'] / 'case.json').write_text('{}')
     async def run():
-        async with TestClient(TestServer(server.create_app())) as client:
+        async with RustClient() as client:
             body = payload('messages')
             body.update(thinking={'type': 'enabled', 'budget_tokens': 50000}, top_k=5)
             reply = await client.post('/v1/messages', json=body)
@@ -91,28 +91,13 @@ def test_messages_ignores_budget_and_top_k(dynamo_http, tmp_path, monkeypatch):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('path', PATHS)
-def test_format_and_tools_do_not_opt_out_of_defaults(path):
-    body = payload(path); body.pop('temperature')
-    body.update(tools=[{'type':'function', 'function':{'name':'ping', 'parameters':{'type':'object'}}}])
-    if path == 'responses':
-        body['reasoning'] = {'summary':'auto'}
-    if path == 'messages':
-        body['output_config'] = {'format': {'type':'json_schema', 'schema':{'type':'object'}}}
-    body['model'] = 'deepseek-v4.1-flash-1017'
-    seen, labels = deepseek_controls.apply(body, path)
-    assert seen['temperature'] == .1 and seen['top_p'] == 1
-    assert seen['tools'] == body['tools']
-    assert labels == ['deepseek-performance-default']
-
-
 @pytest.mark.parametrize('path', ('chat/completions', 'responses'))
 @pytest.mark.parametrize('conflict', (False, True))
 def test_template_alias_cannot_bypass_controls(dynamo_http, tmp_path, monkeypatch, path, conflict):
-    configure(tmp_path, monkeypatch, dynamo_http, profile=deepseek_controls.PROFILE)
+    configure(tmp_path, monkeypatch, dynamo_http, profile='performance-default-v1')
     (dynamo_http['root'] / 'case.json').write_text('{}')
     async def run():
-        async with TestClient(TestServer(server.create_app())) as client:
+        async with RustClient() as client:
             body = payload(path); body.pop('temperature')
             body['chat_template_args'] = {'thinking': False}
             if conflict:

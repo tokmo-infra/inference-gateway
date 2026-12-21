@@ -239,12 +239,7 @@ pub struct VerifiedCaller {
     history_channel: Option<HistoryChannel>,
 }
 fn error(status: u16, code: &str, message: &str) -> ApiError {
-    ApiError {
-        status,
-        code: code.into(),
-        message: message.into(),
-        param: None,
-    }
+    ApiError::new(status, code, message)
 }
 fn deny(status: u16, code: &str) -> ApiError {
     error(

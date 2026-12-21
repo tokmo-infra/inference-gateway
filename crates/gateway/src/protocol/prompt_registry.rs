@@ -1,4 +1,5 @@
 //! Local, tenant-scoped registry for the Responses prompt reference.
+use crate::error::invalid;
 use crate::{error::ApiError, transport::budget::Reservation};
 use hmac::{Hmac, Mac};
 use http::HeaderMap;
@@ -54,11 +55,7 @@ impl EdgeIdentity {
     }
 
     pub(crate) fn tenant<'a>(&self, headers: &'a HeaderMap) -> Option<Tenant<'a>> {
-        let one = |name: &str| {
-            let mut values = headers.get_all(name).iter();
-            let value = values.next()?.to_str().ok()?;
-            values.next().is_none().then_some(value)
-        };
+        let one = |name: &str| crate::protocol::headers::single(headers, name);
         let tenant = one("x-shim-history-tenant").filter(|value| identifier(value))?;
         let proof = one("x-shim-history-proof")?;
         let mut signature = [0; 32];
@@ -222,19 +219,19 @@ impl Template {
             Value::Null => None,
             Value::Object(map) if map.len() <= MAX_VARIABLES => Some(map),
             _ => {
-                return Err(ApiError::invalid(
+                return invalid(
                     "prompt.variables",
                     "Expected an object with at most 32 text variables.",
-                ));
+                );
             }
         };
         let mut values = BTreeMap::new();
         for (name, value) in supplied.into_iter().flatten() {
             if !self.variables.contains(name.as_str()) {
-                return Err(ApiError::invalid(
+                return invalid(
                     "prompt.variables",
                     "An undeclared template variable was supplied.",
-                ));
+                );
             }
             let text = match value {
                 Value::String(text) => Some(text.as_str()),
@@ -256,10 +253,10 @@ impl Template {
             values.insert(name.as_str(), text);
         }
         if values.len() != self.variables.len() {
-            return Err(ApiError::invalid(
+            return invalid(
                 "prompt.variables",
                 "A required template variable is missing.",
-            ));
+            );
         }
         let size: usize = self
             .parts
@@ -267,10 +264,7 @@ impl Template {
             .map(|part| part.resolve(&values).len())
             .sum();
         if size > MAX_RENDERED {
-            return Err(ApiError::invalid(
-                "prompt.variables",
-                "Rendered instructions exceed 64 KiB.",
-            ));
+            return invalid("prompt.variables", "Rendered instructions exceed 64 KiB.");
         }
         reservation.grow(size)?;
         let mut rendered = String::with_capacity(size);
@@ -355,10 +349,10 @@ impl Registry {
             .get("instructions")
             .is_some_and(|value| !value.is_null())
         {
-            return Err(ApiError::invalid(
+            return invalid(
                 "instructions",
                 "Inline instructions cannot be combined with a stored prompt.",
-            ));
+            );
         }
         let rendered =
             template.render(prompt.get("variables").unwrap_or(&Value::Null), reservation)?;

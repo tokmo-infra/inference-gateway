@@ -1,6 +1,6 @@
 # Shim / Worker 与 Router、Dynamo 的 HTTP 对接
 
-Rust 网关在启动和热加载时校验每条模型路由的 `backend_bindings`。请求按绑定应用一次兼容策略，再交给同协议后端。上游报错时保留原模型和目标。旧版 Python `shim.create_app()` 还允许未迁移的显式路由走旧路径，以下联调记录会注明使用的实现。
+Rust 网关在启动和热加载时校验每条模型路由的 `backend_bindings`。请求按绑定应用一次兼容策略，再交给同协议后端。上游报错时保留原模型和目标。联调用例直接启动编译好的 Rust 网关。
 
 | 目标 | 联调固定提交 | Shim 负责 | 后端负责 |
 |---|---|---|---|
@@ -75,7 +75,7 @@ K31 的 `official-first-v1` 在网关内做以下处理：
 - 思考与工具：常用 effort 为 low、high、max，默认 max。工具选择按协议校验。历史联调细节见 [K31 对齐记录](k31-alignment-20261204.md)。
 - 请求大小：未启用 `media_limits` 时，Kimi 请求体最多 150,000,000 字节。启用后按接口的统一媒体额度校验，入口和调用方的更小限额仍生效。合规的原生内嵌图片保留原字节。
 
-K31 的 stop / stop_sequences 在 Shim 协议层最多 5 个字符串，每个最多 1024 个 UTF-8 字节。生产 Router 实测接受 4 个、拒绝 5 个，使用更严格的 binding 上限。动图 GIF / WebP 按[官方视觉格式](https://platform.kimi.com/docs/guide/use-kimi-vision-model)转换为视频；Worker 未显式配置 FFmpeg 时使用随包程序，部署条件见[构建说明](build.md)。
+K31 的 stop / stop_sequences 在 Shim 协议层最多 5 个字符串，每个最多 1024 个 UTF-8 字节。生产 Router 实测接受 4 个、拒绝 5 个，使用更严格的 binding 上限。K31 Chat 启用原生视频后，动态 GIF / WebP 转换为视频。其他路径见[图片输出策略](media-worker-release-smoke.md#图片输出策略)。FFmpeg 使用指定的程序路径或 PATH，部署条件见[构建说明](build.md)。
 
 Binding 可用 `max_stop_sequences` 声明更小的后端能力上限，Shim 在调度前校验。2026-12-05 的 K31 生产迁移按用户决定保留引擎 4 个停止词限制，binding 显式设为 4；该配置下传入第 5 个停止词时，Shim 会在转发前拒绝请求。
 
@@ -90,6 +90,8 @@ DeepSeek Messages 的 output_config.format JSON Schema 扩展、effort 和 think
 安装依赖和构建方式见 [构建指南](build.md)。默认 Python 测试不需要 GPU；未提供后端源码/二进制时，后端测试会明确跳过。
 
 ```sh
+cargo build --locked --bin tokmo-gateway
+export RUST_SHIM_BINARY="$PWD/target/debug/tokmo-gateway"
 python -B -m pytest -q
 DYNAMO_SOURCE=/path/to/dynamo python -B -m pytest -q tests/test_dynamo_http.py
 # 用同一固定提交构建 Router 和提供模拟 P/D；这些构建的版本号均为 0.1.16，请按提交号区分。
@@ -99,7 +101,7 @@ git -C /path/to/router worktree add --detach "$router_tmp/src" 621b7304a5b5454d6
 export VLLM_ROUTER_SOURCE="$router_tmp/src" VLLM_ROUTER_BINARY="$router_tmp/build/debug/vllm-router"
 python -B -m pytest -q tests/test_router_http.py tests/test_router_branch.py
 # Rust 入口的 Kimi、Router 媒体和跨轮用例（先构建本机 tokmo-gateway）
-RUST_SHIM_BINARY="$PWD/target/debug/tokmo-gateway" python -B -m pytest -q tests/test_rust_http.py -k 'kimi or (media_images and router) or media_prefix_stability'
+python -B -m pytest -q tests/test_rust_http.py tests/test_http_media.py
 # 同时提供上述三个变量后可运行全部测试，包括媒体和历史 owner 联调。
 ```
 

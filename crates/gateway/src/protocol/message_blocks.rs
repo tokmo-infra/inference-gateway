@@ -30,10 +30,7 @@ impl MessageBlocks {
         metadata: String,
         limit: usize,
     ) -> Result<Vec<Event>, ProtocolFailure> {
-        let kind = value
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
+        let kind = value["type"].as_str().unwrap_or_default();
         if kind == "error" || value.get("error").is_some_and(|e| !e.is_null()) {
             self.blocks.clear();
             self.bytes = 0;
@@ -51,9 +48,8 @@ impl MessageBlocks {
             }
             return Ok(vec![(name.into(), value, metadata)]);
         }
-        let index = value
-            .get("index")
-            .and_then(Value::as_u64)
+        let index = value["index"]
+            .as_u64()
             .ok_or(ProtocolFailure("invalid content block index"))?;
         if kind == "content_block_start" {
             self.seen_start = true;

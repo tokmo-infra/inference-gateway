@@ -3,6 +3,7 @@
 //! A prepared turn holds its own conversation lock across inference; the
 //! shared SQLite lock is released before inference.
 
+use crate::error::invalid;
 use super::*;
 use std::io::{self, Write};
 
@@ -31,26 +32,20 @@ pub(super) fn init(db: &Connection) -> Result<()> {
             PRIMARY KEY(owner, fingerprint)
         ) WITHOUT ROWID;",
     )
-    .map_err(db_error)
+    .map_err(ApiError::from)
 }
 
 pub(super) fn not_found() -> ApiError {
-    ApiError {
-        status: 404,
-        code: "conversation_not_found".into(),
-        message: "Conversation not found.".into(),
-        param: None,
-    }
+    ApiError::new(404, "conversation_not_found", "Conversation not found.")
 }
 
 fn conflict() -> ApiError {
-    ApiError {
-        status: 409,
-        code: "conversation_busy".into(),
-        message: "The conversation has an active turn or has changed. Retry with the same conversation ID."
-            .into(),
-        param: Some("conversation".into()),
-    }
+    ApiError::new(
+        409,
+        "conversation_busy",
+        "The conversation has an active turn or has changed. Retry with the same conversation ID.",
+    )
+    .at("conversation")
 }
 
 pub(super) fn valid_id(id: &str) -> bool {
@@ -88,16 +83,16 @@ fn serialize(value: &impl serde::Serialize, limit: usize) -> Result<Vec<u8>> {
 }
 
 fn remaining(bytes: i64) -> Result<usize> {
-    let bytes = usize::try_from(bytes).map_err(|_| unavailable())?;
+    let bytes = usize::try_from(bytes).or_unavailable()?;
     super::limits().bytes.checked_sub(bytes).ok_or_else(too_large)
 }
 
 fn validate_inline_items(items: &[Value], field: &str) -> Result<()> {
     if !items.iter().all(inline_item) {
-        return Err(ApiError::invalid(
+        return invalid(
             field,
             "Conversation items must be inline text messages or complete function calls and results.",
-        ));
+        );
     }
     Ok(())
 }
@@ -215,7 +210,9 @@ impl Access {
                 AND (binding_scope IS NULL OR (binding_scope=? AND model=?))",
             params![self.id, self.owner, now(), self.scope, self.model],
             |row| Ok((row.get(0)?, row.get(1)?)),
-        ).optional().map_err(db_error)?.ok_or_else(not_found)
+        )
+        .optional()?
+        .ok_or_else(not_found)
     }
 }
 
@@ -255,7 +252,7 @@ impl Cluster {
     ) -> Result<Value> {
         self.check_conversation_owner(owner)?;
         if !metadata.is_object() {
-            return Err(ApiError::invalid("metadata", "Expected a JSON object."));
+            return invalid("metadata", "Expected a JSON object.");
         }
         validate_inline_items(&items, "items")?;
         #[cfg(test)]
@@ -417,7 +414,7 @@ impl Turn {
 
 impl LocalHistory {
     pub(super) fn check_conversation_conflict(&mut self, access: &Access, fingerprint: &str) -> Result<()> {
-        let tx = self.db.transaction().map_err(db_error)?;
+        let tx = self.db.transaction()?;
         access.revision(&tx)?;
         conversation_retry::check(&tx, &access.id, Some(fingerprint))?;
         let _lease = open_lease(&self.directory, &access.id, false)?;
@@ -431,12 +428,9 @@ impl LocalHistory {
                     "DELETE FROM conversations WHERE id IN
                     (SELECT id FROM conversations WHERE expires<=? ORDER BY expires LIMIT 8)
                     RETURNING id",
-                )
-                .map_err(db_error)?;
-            stmt.query_map([wall], |row| row.get::<_, String>(0))
-                .map_err(db_error)?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(db_error)?
+            )?;
+            stmt.query_map([wall], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
         };
         // Both acquisition and cleanup hold responses.lock. After the row is
         // gone no new holder can open its lock file. A late append still checks
@@ -466,17 +460,19 @@ impl LocalHistory {
         let input = serialize(&items, super::limits().bytes - meta.len() - EMPTY.len())?;
         self.cleanup_conversations(now())?;
         let id = format!("{ID_PREFIX}{}", uuid::Uuid::new_v4().simple());
-        let tx = self.db.transaction().map_err(db_error)?;
+        let tx = self.db.transaction()?;
         let wall = now();
         if let Some(key) = fingerprint {
             let existing: Option<(String, i64, Vec<u8>, f64)> = tx.query_row(
                 "SELECT c.id,c.created_at,c.metadata,c.expires FROM conversation_creates k
                  JOIN conversations c ON c.id=k.id WHERE k.owner=? AND k.fingerprint=?",
-                params![owner,key], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))
-            ).optional().map_err(db_error)?;
+                    params![owner, key],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
             if let Some((id, created, original, expires)) = existing {
                 if expires <= wall { return Err(not_found()); }
-                let original: Value = serde_json::from_slice(&original).map_err(|_| unavailable())?;
+                let original: Value = serde_json::from_slice(&original).or_unavailable()?;
                 if original != metadata { return Err(conversation_retry::already_committed()); }
                 return Ok(summary(&id, created, metadata));
             }
@@ -487,22 +483,23 @@ impl LocalHistory {
             "INSERT INTO conversations(id,owner,metadata,created_at,expires,revision,bytes)
                 VALUES(?,?,?,?,?,0,?)",
             params![id, owner, meta, created_at, wall + TTL, bytes as i64],
-        )
-        .map_err(db_error)?;
+        )?;
         tx.execute(
             "INSERT INTO conversation_entries VALUES(?,0,?,?)",
             params![id, input, EMPTY],
-        )
-        .map_err(db_error)?;
+        )?;
         if let Some(key) = fingerprint {
-            tx.execute("INSERT INTO conversation_creates VALUES(?,?,?)", params![owner,key,id]).map_err(db_error)?;
+            tx.execute(
+                "INSERT INTO conversation_creates VALUES(?,?,?)",
+                params![owner, key, id],
+            )?;
         }
-        tx.commit().map_err(db_error)?;
+        tx.commit()?;
         Ok(summary(&id, created_at, metadata))
     }
 
     pub(super) fn conversation_summary(&mut self, id: &str, owner: &str) -> Result<Value> {
-        let tx = self.db.transaction().map_err(db_error)?;
+        let tx = self.db.transaction()?;
         let wall = now();
         let (created_at, metadata): (i64, Vec<u8>) = tx
             .query_row(
@@ -511,11 +508,10 @@ impl LocalHistory {
                 params![wall + TTL, id, owner, wall],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .optional()
-            .map_err(db_error)?
+            .optional()?
             .ok_or_else(not_found)?;
-        let metadata = serde_json::from_slice(&metadata).map_err(|_| unavailable())?;
-        tx.commit().map_err(db_error)?;
+        let metadata = serde_json::from_slice(&metadata).or_unavailable()?;
+        tx.commit()?;
         Ok(summary(id, created_at, metadata))
     }
 
@@ -527,7 +523,7 @@ impl LocalHistory {
         retry: Option<String>,
     ) -> Result<(PendingTurn, Vec<Value>)> {
         let id = &access.id;
-        let tx = self.db.transaction().map_err(db_error)?;
+        let tx = self.db.transaction()?;
         let (revision, bytes) = access.revision(&tx)?;
         conversation_retry::check(&tx, id, retry.as_deref())?;
         let lease = open_lease(&self.directory, id, true)?.ok_or_else(unavailable)?;
@@ -554,30 +550,21 @@ impl LocalHistory {
         {
             let mut stmt = tx.prepare(
                 "SELECT input,output FROM conversation_entries WHERE conversation_id=? ORDER BY revision",
-            ).map_err(db_error)?;
-            let mut rows = stmt.query([id]).map_err(db_error)?;
-            while let Some(row) = rows.next().map_err(db_error)? {
+            )?;
+            let mut rows = stmt.query([id])?;
+            while let Some(row) = rows.next()? {
                 for column in [0, 1] {
-                    let part = row
-                        .get_ref(column)
-                        .map_err(db_error)?
-                        .as_blob()
-                        .map_err(|_| unavailable())?;
-                    replay.extend(
-                        serde_json::from_slice::<Vec<Value>>(part).map_err(|_| unavailable())?,
-                    );
+                    let part = row.get_ref(column)?.as_blob().or_unavailable()?;
+                    replay.extend(serde_json::from_slice::<Vec<Value>>(part).or_unavailable()?);
                 }
             }
         }
         replay.extend(items);
         let wall = now();
-        if tx
-            .execute(
-                "UPDATE conversations SET expires=? WHERE id=? AND expires>?",
-                params![wall + TTL, id, wall],
-            )
-            .map_err(db_error)?
-            != 1
+        if tx.execute(
+            "UPDATE conversations SET expires=? WHERE id=? AND expires>?",
+            params![wall + TTL, id, wall],
+        )? != 1
         {
             return Err(not_found());
         }
@@ -586,7 +573,7 @@ impl LocalHistory {
             // ambiguous disconnect never permits the same key to dispatch again.
             conversation_retry::record(&tx, id, retry.as_deref())?;
         }
-        tx.commit().map_err(db_error)?;
+        tx.commit()?;
         Ok((
             PendingTurn {
                 access,
@@ -608,7 +595,7 @@ impl LocalHistory {
             scope,
             model,
         } = &pending.access;
-        let tx = self.db.transaction().map_err(db_error)?;
+        let tx = self.db.transaction()?;
         let (revision, bytes): (i64, i64) = tx
             .query_row(
                 "SELECT revision,bytes FROM conversations WHERE id=? AND owner=? AND expires>?
@@ -616,8 +603,7 @@ impl LocalHistory {
                 params![id, owner, now(), scope, model],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .optional()
-            .map_err(db_error)?
+            .optional()?
             .ok_or_else(not_found)?;
         if self.exclusive {
             conversation_retry::commit(&tx, id, pending.retry.as_deref(), revision + 1)?;
@@ -641,16 +627,15 @@ impl LocalHistory {
             "UPDATE conversations SET revision=revision+1,bytes=bytes+?,expires=?,binding_scope=?,model=?
                 WHERE id=? AND revision=? AND expires>?",
             params![size as i64, wall + TTL, scope, model, id, revision, wall],
-        ).map_err(db_error)? != 1 {
+        )? != 1 {
             // The lock spans the read and CAS. Only expiry can change here.
             return Err(not_found());
         }
         tx.execute(
             "INSERT INTO conversation_entries VALUES(?,?,?,?)",
             params![id, revision + 1, pending.input, output],
-        )
-        .map_err(db_error)?;
-        tx.commit().map_err(db_error)
+        )?;
+        tx.commit().map_err(ApiError::from)
     }
 }
 

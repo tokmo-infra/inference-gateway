@@ -95,3 +95,12 @@ fn responses_media_preserves_tool_output_and_deepseek_history_roots() {
     body["model"] = json!("other");
     assert_eq!(locations(&body, Api::Responses), found[..1]);
 }
+
+#[test]
+fn video_cache_key_checks_decoded_size_even_for_equal_wire_lengths() {
+    let key = |data| media::inline_key("video", "kimi-live-v1", "test", "video/mp4", data, 1);
+    assert!(key("YQ==").is_ok());
+    let err = key("YWE=").unwrap_err();
+    assert_eq!(err.status, 413);
+    assert_eq!(err.code, "media_too_large");
+}

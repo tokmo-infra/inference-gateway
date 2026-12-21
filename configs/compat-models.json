@@ -1,0 +1,50 @@
+{
+  "deepseek-v4.1-flash-1017": {
+    "adapter": "deepseek",
+    "target": "dynamo-contract",
+    "profile": "performance-default-v1",
+    "store_version": "20261205-t01",
+    "option_versions": [
+      "20261205-t01",
+      "20261205"
+    ],
+    "wg_history": true
+  },
+  "deepseek-v4.1-flash-1214": {
+    "adapter": "deepseek",
+    "target": "dynamo-contract",
+    "profile": "performance-default-v1",
+    "store_version": "20261214-t01",
+    "option_versions": [
+      "20261214-t01"
+    ],
+    "wg_history": true,
+    "messages_compat": true
+  },
+  "deepseek-v4.1-flash": {
+    "adapter": "deepseek"
+  },
+  "deepseek-4.1-flash": {
+    "adapter": "deepseek"
+  },
+  "kimi-k3.1-pro": {
+    "adapter": "kimi",
+    "target": "router-contract",
+    "profile": "official-first-v1",
+    "store_version": "621b730-72c0214",
+    "wg_history": true
+  },
+  "glm-5.3": {
+    "adapter": "glm_text",
+    "target": "legacy"
+  },
+  "glm-5.3-flash": {
+    "adapter": "glm_vision",
+    "target": "legacy",
+    "profile": "official-first-v1",
+    "store_version": "72c0214"
+  },
+  "kimi-k3": {
+    "adapter": "legacy_chat"
+  }
+}

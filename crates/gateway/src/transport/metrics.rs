@@ -27,6 +27,7 @@ const NAMES: [&str; 9] = [
     "http_accept_dispatch",
     "http_accept_first_request",
 ];
+#[derive(Default)]
 pub struct Metrics {
     pub reasoning: std::sync::Arc<crate::protocol::reasoning_tokens::Counters>,
     counts: [[AtomicU64; 12]; 9],
@@ -44,28 +45,6 @@ pub struct Metrics {
     pub failed: AtomicU64,
     pub input_bytes: AtomicU64,
     pub output_bytes: AtomicU64,
-}
-impl Default for Metrics {
-    fn default() -> Self {
-        Self {
-            reasoning: Default::default(),
-            counts: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
-            sum: std::array::from_fn(|_| AtomicU64::new(0)),
-            http_accepted: AtomicU64::new(0),
-            http_pending: AtomicU64::new(0),
-            http_rejected: AtomicU64::new(0),
-            http_task_failed: AtomicU64::new(0),
-            http_socket_failed: AtomicU64::new(0),
-            http_accept_errors: std::array::from_fn(|_| AtomicU64::new(0)),
-            started: AtomicU64::new(0),
-            done: AtomicU64::new(0),
-            rejected: AtomicU64::new(0),
-            cancelled: AtomicU64::new(0),
-            failed: AtomicU64::new(0),
-            input_bytes: AtomicU64::new(0),
-            output_bytes: AtomicU64::new(0),
-        }
-    }
 }
 impl Metrics {
     pub fn observe(&self, phase: usize, duration: Duration) {

@@ -3,6 +3,7 @@ pub mod backends;
 pub mod config;
 pub mod error;
 pub mod history;
+pub mod image_policy;
 pub mod media;
 pub mod models;
 pub mod protocol;

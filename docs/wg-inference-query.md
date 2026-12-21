@@ -22,7 +22,7 @@
 
 ~~~sh
 cargo build --locked --offline --bin tokmo-gateway
-export RUST_SHIM_BINARY="$PWD/target/debug/tokmo-gateway" PYTHONPATH="$PWD/src"
+export RUST_SHIM_BINARY="$PWD/target/debug/tokmo-gateway"
 export SHIM_GLM_EDGE_SNAPSHOT=/private/tmp/wg-shim-release.neaTkf/k3ref
 export OLD_RUST_SHIM_BINARY=/private/tmp/plain-wire.lo1p4A/old-gateway
 python -m pytest -q tests/test_wg_inference_query.py

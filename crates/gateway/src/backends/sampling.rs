@@ -37,12 +37,12 @@ enum Cohort {
 
 impl SamplingCanary {
     pub fn validate(&self, model: &str, b: &Binding) -> Result<(), String> {
-        let family = Family::resolve(model, b.model_family.as_deref());
-        let kimi = model == "kimi-k3.1-pro"
+        let family = b.family(model);
+        let kimi = b.contract(model).kimi()
             && family == Family::Kimi
             && b.target == Target::Router
             && b.profile == "official-first-v1"
-            && b.version == "621b730-72c0214"
+            && b.contract(model).chat_store_noop(b)
             && !b.responses_echo_controls.unwrap_or(false);
         let ds = super::prepare::ds41_dynamo_options(model, b)
             && family == Family::DeepSeek

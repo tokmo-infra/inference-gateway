@@ -13,10 +13,8 @@ impl CacheWrites {
     /// Preserve missing measurements so callers can distinguish them from measured zeros.
     pub fn from_headers(headers: &HeaderMap) -> Option<Self> {
         fn count(headers: &HeaderMap, name: &str) -> Option<u64> {
-            let values = headers.get_all(name);
-            let mut values = values.iter();
-            let value = values.next()?.to_str().ok()?;
-            if values.next().is_some() || value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+            let value = super::headers::single(headers, name)?;
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
             value.parse().ok()
@@ -31,7 +29,7 @@ impl CacheWrites {
     /// writes. Never add these tokens to prompt/total counts or content chunks.
     /// Native Messages already carries the standard cache_creation object.
     pub fn project_chat(self, value: &mut Value) {
-        if value.get("error").is_some() || value.get("object").and_then(Value::as_str) == Some("error") {
+        if value.get("error").is_some() || value["object"].as_str() == Some("error") {
             return;
         }
         let Some(usage) = value.get_mut("usage").and_then(Value::as_object_mut) else { return };

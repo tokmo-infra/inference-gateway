@@ -4,11 +4,11 @@ import json
 
 import pytest
 
-from aiohttp import DummyCookieJar, web
-from aiohttp.test_utils import TestClient, TestServer
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 
-from shim import shim
-from shim.transport import UPSTREAM
+from gateway_testkit import RustClient
+
 
 DS = "deepseek-v4.1-flash-1017"
 KIMI = "kimi-k3.1-pro"
@@ -20,6 +20,8 @@ def configure(tmp_path, monkeypatch, url):
     key.write_bytes(b"test-only-shared-key-for-binding!!")
     rules = tmp_path / "rules.json"
     rules.write_text(json.dumps({"model_routes": {m: url for m in MODELS}, "backend_bindings": {
+        "legacy-model": {"target": "legacy", "namespace": "legacy", "profile": "compat-v1",
+                         "version": "1", "endpoints": ["chat/completions", "responses", "messages"]},
         DS: {"target": "dynamo-contract", "namespace": "ds", "profile": "compat-v1",
              "version": "1", "endpoints": ["chat/completions", "responses", "messages"],
              "measured_usage": True, "responses_history": "shim", "session_affinity_header": "X-Session-ID"},
@@ -28,8 +30,7 @@ def configure(tmp_path, monkeypatch, url):
                "router_media_disabled": True, "responses_history": "shim"}}}))
     monkeypatch.setenv("SHIM_BINDING_TENANT", "test-tenant")
     monkeypatch.setenv("SHIM_BINDING_KEY_FILE", str(key))
-    monkeypatch.setattr(shim, "RULES_PATH", str(rules))
-    monkeypatch.setattr(shim, "_rc", {"mtime": 0.0, "rules": {}})
+    monkeypatch.setenv("SHIM_RULES_PATH", str(rules))
     return rules, key
 
 
@@ -56,8 +57,7 @@ def test_one_pool_reuses_connections_without_cookie_or_auth_leak(tmp_path, monke
         async with TestServer(app) as backend:
             # localhost allows a normal CookieJar to accept the test cookie.
             configure(tmp_path, monkeypatch, f'http://localhost:{backend.port}')
-            async with TestClient(TestServer(shim.create_app()), cookie_jar=DummyCookieJar()) as client:
-                pool = client.server.app[UPSTREAM]
+            async with RustClient() as client:
                 for i, model in enumerate(MODELS * 2):
                     reply = await client.post('/v1/chat/completions', json={
                         'model': model, 'messages': [{'role': 'user', 'content': 'hello'}]},
@@ -66,10 +66,7 @@ def test_one_pool_reuses_connections_without_cookie_or_auth_leak(tmp_path, monke
                     await reply.read()
                 assert len({id(t) for t, _, _ in seen}) == 1
                 assert all('Cookie' not in headers for _, headers, _ in seen)
-                assert [h.get('Authorization') for _, h, m in seen if m == 'legacy-model'] == [
-                    'Bearer caller-2', 'Bearer caller-5']
-                assert all('Authorization' not in h for _, h, m in seen if m != 'legacy-model')
-            assert pool.closed
+                assert all('Authorization' not in h for _, h, _ in seen)
     asyncio.run(run())
 
 
@@ -117,8 +114,7 @@ def test_more_than_100_streams_receive_first_content_before_any_terminal(tmp_pat
         app.router.add_post('/v1/' + path, upstream)
         async with TestServer(app) as backend:
             configure(tmp_path, monkeypatch, str(backend.make_url('/')).rstrip('/'))
-            from aiohttp import TCPConnector
-            async with TestClient(TestServer(shim.create_app()), connector=TCPConnector(limit=0)) as client:
+            async with RustClient(connections=0) as client:
                 async def first(i):
                     body = {'model': MODELS[i % 3], 'stream': True, 'max_tokens': 16}
                     if path == 'responses':

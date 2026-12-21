@@ -7,10 +7,10 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 import pytest
 
-from shim import shim
 from test_dynamo_http import events
-from test_rust_http import RustClient
-from test_rust_runtime import binding, rust_environment  # noqa: F401
+
+from gateway_testkit import RustClient, binding
+
 
 MODEL = 'kimi-k3.1-pro'
 PUBLIC_USAGE = {
@@ -67,8 +67,7 @@ def test_responses_usage_wire(rust_environment, monkeypatch, target, stream, sta
             config.update(profile='official-first-v1', responses_history='shim', history_store='shared')
             rules = {'model_routes': {MODEL: str(upstream.make_url('/')).rstrip('/')},
                      'backend_bindings': {MODEL: config}}
-            monkeypatch.setattr(shim, 'rules', lambda: rules)
-            async with RustClient({}) as client:
+            async with RustClient(rules) as client:
                 # Omit only empty placeholders. Populated statistics (including
                 # GLM per-turn counts) and other existing values remain intact.
                 for internal in [[], [10, 3], None, 0, 'absent']:

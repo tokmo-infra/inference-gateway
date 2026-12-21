@@ -26,12 +26,11 @@ pub struct Reservation {
     waited: std::time::Duration,
 }
 pub fn overloaded() -> ApiError {
-    ApiError {
-        status: 503,
-        code: "gateway_capacity_exceeded".into(),
-        message: "The gateway is at capacity; retry later.".into(),
-        param: None,
-    }
+    ApiError::new(
+        503,
+        "gateway_capacity_exceeded",
+        "The gateway is at capacity; retry later.",
+    )
 }
 impl Budget {
     pub fn new(limit: usize) -> Arc<Self> {
@@ -55,6 +54,13 @@ impl Budget {
     }
 }
 impl Reservation {
+    pub(crate) fn sibling(&self) -> Self {
+        self.budget.reservation()
+    }
+    pub(crate) fn absorb(&mut self, mut other: Self) {
+        assert!(Arc::ptr_eq(&self.budget, &other.budget));
+        self.size += std::mem::take(&mut other.size);
+    }
     pub(crate) fn grow(&mut self, extra: usize) -> Result<(), ApiError> {
         self.resize(self.size.checked_add(extra).ok_or_else(overloaded)?)
     }
@@ -108,7 +114,11 @@ impl Reservation {
                 self.waited += start.elapsed();
                 return Ok(());
             }
-            if start.elapsed() >= left || tokio::time::timeout_at(start + left, signal).await.is_err() { return Err(error); }
+            if start.elapsed() >= left
+                || tokio::time::timeout_at(start + left, signal).await.is_err()
+            {
+                return Err(error);
+            }
         }
     }
     pub fn resize(&mut self, size: usize) -> Result<(), ApiError> {
@@ -121,7 +131,9 @@ impl Reservation {
                 })
                 .map_err(|_| overloaded())?;
         } else if size < self.size {
-            self.budget.used.fetch_sub(self.size - size, Ordering::Release);
+            self.budget
+                .used
+                .fetch_sub(self.size - size, Ordering::Release);
             self.budget.freed.notify_waiters();
         }
         self.size = size;
@@ -139,7 +151,10 @@ impl Drop for Reservation {
 
 // Measure the exact JSON size, including escaping, without a payload buffer.
 // Keep the preparation charge while both the Value and wire buffer are live.
-pub(crate) fn serialize_request(body: Value, mut reservation: Reservation) -> Result<Bytes, ApiError> {
+pub(crate) fn serialize_request(
+    body: Value,
+    mut reservation: Reservation,
+) -> Result<Bytes, ApiError> {
     let mut size = JsonSize(0);
     serde_json::to_writer(&mut size, &body).map_err(|_| ApiError::backend())?;
     let charge = size
@@ -204,7 +219,10 @@ mod tests {
         });
         r.unwrap();
         assert_eq!(b.used(), 50);
-        assert_eq!(b.reservation().resize_wait(100).await.unwrap_err().status, 503);
+        assert_eq!(
+            b.reservation().resize_wait(100).await.unwrap_err().status,
+            503
+        );
         drop(next);
         assert_eq!(b.used(), 0);
     }

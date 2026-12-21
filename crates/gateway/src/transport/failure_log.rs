@@ -232,22 +232,25 @@ impl FailureLog {
         }
         let pool = super::shared_diagnostics::Pool::configured("raw")?;
         let shared = pool.is_some();
-        let lock = if shared {None} else {
-        let meta = fs::symlink_metadata(&dir)?;
-        if !meta.is_dir()
-            || meta.permissions().mode() & 0o777 != 0o700
-            || meta.uid() != unsafe { libc::geteuid() }
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "failure log directory must be owned by the service and mode 0700",
-            ));
-        }
-        let lock = private_file(&dir.join("failures.lock"))?;
-        FileExt::try_lock_exclusive(&lock)?;
-        check_segments(&dir, max_file, backups)?;
-        private_file(&dir.join("failures.jsonl"))?;
-Some(lock)};
+        let lock = if shared {
+            None
+        } else {
+            let meta = fs::symlink_metadata(&dir)?;
+            if !meta.is_dir()
+                || meta.permissions().mode() & 0o777 != 0o700
+                || meta.uid() != unsafe { libc::geteuid() }
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "failure log directory must be owned by the service and mode 0700",
+                ));
+            }
+            let lock = private_file(&dir.join("failures.lock"))?;
+            FileExt::try_lock_exclusive(&lock)?;
+            check_segments(&dir, max_file, backups)?;
+            private_file(&dir.join("failures.jsonl"))?;
+            Some(lock)
+        };
         let counters = Arc::new(Counters::default());
         let worker = counters.clone();
         let (sender, receiver) = mpsc::sync_channel::<Record>(64);
@@ -255,7 +258,10 @@ Some(lock)};
             .name("shim-failure-log".into())
             .spawn(move || {
                 let _lock = lock;
-                let maintenance = || match &pool { Some(p) => p.write(None),None=>expire(&dir,backups,SystemTime::now()) };
+                let maintenance = || match &pool {
+                    Some(p) => p.write(None),
+                    None => expire(&dir, backups, SystemTime::now()),
+                };
                 if maintenance().is_err() {
                     worker.errors.fetch_add(1, Ordering::Relaxed);
                 }
@@ -270,21 +276,51 @@ Some(lock)};
                             continue;
                         }
                     };
-                    record.put("node", json!(node));
-                    for body in &record.bodies {
-                        if !matches!(body.state, "captured" | "not_read") {
-                            worker.omitted.fetch_add(1, Ordering::Relaxed);
+                    let prepare = |record: &mut Record| {
+                        record.put("node", json!(node));
+                        for body in &record.bodies {
+                            if !matches!(body.state, "captured" | "not_read") {
+                                worker.omitted.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
+                        record.materialize();
+                    };
+                    if let Some(pool) = &pool {
+                        use super::shared_diagnostics::Batch;
+                        let mut batch = Batch::default();
+                        for mut item in std::iter::once(record).chain(receiver.try_iter()).take(32)
+                        {
+                            prepare(&mut item);
+                            match encode(max_file, &mut item.metadata) {
+                                Ok((line, omitted)) => {
+                                    if omitted {
+                                        worker.omitted.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    if Batch::large(&line) {
+                                        batch.flush(pool, &worker.written, &worker.errors);
+                                    }
+                                    batch.push(line);
+                                    if batch.full() {
+                                        break;
+                                    }
+                                }
+                                Err(_) => {
+                                    worker.errors.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                        batch.flush(pool, &worker.written, &worker.errors);
+                        continue;
                     }
-                    record.materialize();
-                    match if let Some(p)=&pool { encode(max_file,&mut record.metadata).and_then(|(line,omitted)|p.write(Some(&line)).map(|_| omitted)) }else{ maintenance().and_then(|_|append(&dir,max_file,backups,&mut record.metadata)) }
+                    prepare(&mut record);
+                    match maintenance()
+                        .and_then(|_| append(&dir, max_file, backups, &mut record.metadata))
                     {
-                        Ok(false) => {
+                        Ok(omitted) => {
                             worker.written.fetch_add(1, Ordering::Relaxed);
-                        }
-                        Ok(true) => {
-                            worker.written.fetch_add(1, Ordering::Relaxed);
-                            worker.omitted.fetch_add(1, Ordering::Relaxed);
+                            if omitted {
+                                worker.omitted.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                         Err(_) => {
                             worker.errors.fetch_add(1, Ordering::Relaxed);
@@ -297,7 +333,11 @@ Some(lock)};
             counters,
             budget: Budget::new(max_memory),
             max_body,
-            disk_budget: if shared {super::shared_diagnostics::CAP} else {max_file * (backups as u64 + 1)},
+            disk_budget: if shared {
+                super::shared_diagnostics::CAP
+            } else {
+                max_file * (backups as u64 + 1)
+            },
         })
     }
     pub fn record(
@@ -419,7 +459,7 @@ fn expire(dir: &Path, backups: usize, now: SystemTime) -> io::Result<()> {
 }
 
 fn append(dir: &Path, max: u64, backups: usize, record: &mut Value) -> io::Result<bool> {
-    let (encoded, omitted) = encode(max,record)?;
+    let (encoded, omitted) = encode(max, record)?;
     let path = dir.join("failures.jsonl");
     let numbered = |i| dir.join(format!("failures.jsonl.{i}"));
     let mut file = private_file(&path)?;
@@ -537,7 +577,7 @@ mod tests {
     }
 }
 
-fn encode(max:u64,record:&mut Value)->io::Result<(Vec<u8>,bool)>{
+fn encode(max: u64, record: &mut Value) -> io::Result<(Vec<u8>, bool)> {
     let mut encoded = serde_json::to_vec(record)?;
     let omitted = encoded.len() as u64 >= max;
     if omitted {
@@ -557,5 +597,5 @@ fn encode(max:u64,record:&mut Value)->io::Result<(Vec<u8>,bool)>{
         }
     }
     encoded.push(b'\n');
-    Ok((encoded,omitted))
+    Ok((encoded, omitted))
 }

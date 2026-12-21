@@ -820,20 +820,14 @@ impl PrivateResponses {
             && binding
                 .responses_encrypted_reasoning
                 .unwrap_or(ds41_responses || app.reasoning_keys.is_some());
-        let restore_reasoning = encrypted_reasoning && reasoning_tokens::has_input(body);
         if api == Api::Responses && !encrypted_reasoning && reasoning_tokens::has_shim_input(body) {
             return invalid(
                 "input.encrypted_content",
                 "This encrypted reasoning token is not valid on the selected binding.",
             );
         }
-        if restore_reasoning && (body["store"] != false || !body["previous_response_id"].is_null())
-        {
-            return invalid(
-                "input.encrypted_content",
-                "Send encrypted reasoning as complete inline history with store:false and no previous_response_id.",
-            );
-        }
+        let encrypted = encrypted_reasoning
+            && (reasoning_tokens::requested(body) || reasoning_tokens::has_input(body));
         let stored_prompt = ds41_responses && !body["prompt"].is_null();
         if ds41_responses {
             rules.responses_prompt_registry.apply(
@@ -850,10 +844,7 @@ impl PrivateResponses {
                 reservation,
             )?;
         }
-        if stored_prompt
-            || restore_reasoning
-            || (encrypted_reasoning && reasoning_tokens::requested(body))
-        {
+        if stored_prompt || encrypted {
             // Private features only accept fully inline, synchronous input on every listener.
             plain_compat::reject_backend_references(&body["input"])?;
             if !body["prompt"].is_null() {
@@ -871,26 +862,24 @@ impl PrivateResponses {
                     "Private Responses features require a synchronous request.",
                 );
             }
-            if body.get("store").is_some_and(|v| v != false)
-                || [
-                    "previous_response_id",
-                    "conversation",
-                    "previous_input_messages",
-                ]
-                .iter()
-                .any(|k| !body[*k].is_null())
-            {
+            // Issuance and replay both default to stateless before history preparation.
+            if body.get("store").is_some_and(|v| v != false) {
                 return invalid(
                     "store",
                     "Use store:false and inline input with this feature.",
                 );
             }
+            if let Some(field) = ["previous_response_id", "conversation", "previous_input_messages"]
+                .into_iter()
+                .find(|key| !body[*key].is_null())
+            {
+                return invalid(field, "Omit this field and send the full history in input.");
+            }
             body["store"] = json!(false);
         }
         Ok(Self {
             stored_prompt,
-            encrypted: encrypted_reasoning
-                && (reasoning_tokens::requested(body) || restore_reasoning),
+            encrypted,
         })
     }
     pub(super) fn session(

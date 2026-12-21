@@ -7,7 +7,7 @@
 | 017–020 | Dynamo Chat 按请求是否使用旧函数格式决定双向转换，JSON 和 SSE 都恢复调用方格式。后续模型策略仍可拒绝指定函数；Router 和原生入口继续按自己的协议处理。诊断标签改为 `chat-legacy-functions`。 |
 | 021–030 | Dynamo Chat 统一校验 `prompt_cache_retention` 和 `verbosity`。合法值（包括 null）在普通绑定原样传递。原有已核对的 DS 绑定仍移除这些字段；不是缓存 TTL 或生成详细程度的实现。 |
 | 046–072 | `responses_echo_controls` 按绑定控制公开 JSON 和 SSE response 对象对显式 temperature、top_p、受理的 reasoning.effort 的投影。缺省或 null 不补值。在 Dynamo Responses 上默认启用；可用该字段或 protocol_compat 显式关闭。其他后端保持原行为，必须显式启用回显。回显记录调用方选择的选项，实际采样值需在引擎侧核对；OpenAI 的字段定义也不能作为强制回显改写值的依据。 |
-| 073–076 | `responses_encrypted_reasoning` 允许有证据的其他绑定启用 Shim 密文；要求能返回 reasoning_text、消费恢复后的 inline history，且历史由 Shim 管理或无状态。默认保留原 DS 绑定，可显式关闭。签发和恢复仍需 keyring、获准的已认证调用方、store:false 和内联历史。密文绑定调用方、模型、绑定与 item ID；各模型名独立启用，密文仅限签发时的模型名使用。只有已验证的 DS 渲染器收到原来的保留思考控制。其他绑定的原生密文不因这个能力的存在而自动与 Shim 密文互通。 |
+| 073–076 | `responses_encrypted_reasoning` 允许有证据的其他绑定启用 Shim 密文；要求能返回 reasoning_text、消费恢复后的 inline history，且历史由 Shim 管理或无状态。默认保留原 DS 绑定，可显式关闭。签发和恢复使用[加密推理规则](responses-encrypted-reasoning.md#request-contract)：请求使用内联历史，缺省 `store` 补 `false`，显式 `true` 返回 400。密文按解析后的模型和 item ID 校验，严格模式额外绑定调用方与绑定作用域。只有已验证的 DS 渲染器收到原来的保留思考控制。其他绑定的原生密文不因这个能力的存在而自动与 Shim 密文互通。 |
 | 077–079 | `responses_rejects_max_tool_calls` 在 Dynamo Responses 上默认启用；需要原样传递时将该字段设为 false。只有非空且全为顶层客户端 function 的列表才移除上限；有搜索输出、未展开引用、混合或托管工具等保留给后端。保持已有正 u32 校验，不把上限解释为客户端函数调用上限。 |
 | 120–125（非媒体） | `responses_search_history` 仅用于已验证能校验搜索历史、配对客户端搜索结果并处理发现函数的 Dynamo Responses 绑定，要求启用工具兼容。可传历史 web/tool search 项；这不声明或执行托管工具。computer 历史仍使用原有边界。普通绑定缺省不开启；原 DS 绑定保留兼容。 |
 

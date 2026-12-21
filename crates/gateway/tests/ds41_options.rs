@@ -610,9 +610,12 @@ async fn encrypted_reasoning_round_trips_without_storing_the_turn() {
         let token = item["encrypted_content"].as_str().unwrap();
         assert!(token.starts_with("shim-r1."));
         assert!(!token.contains("fixture thinking"));
-        let mut next = json!({"model":model, "store":false, "input":[
+        let mut next = json!({"model":model, "input":[
             {"type":"reasoning", "id":item["id"], "summary":[], "encrypted_content":token},
             {"role":"user", "content":"next turn"}]});
+        if stream {
+            next["store"] = json!(false);
+        }
         assert_eq!(
             post("beta", next.clone()).send().await.unwrap().status(),
             400
@@ -629,6 +632,22 @@ async fn encrypted_reasoning_round_trips_without_storing_the_turn() {
             400
         );
         next["input"][0]["id"] = item["id"].clone();
+        if !stream {
+            for (field, value) in [
+                ("store", json!(true)),
+                ("store", Value::Null),
+                ("store", json!("false")),
+                ("background", json!(true)),
+                ("previous_response_id", json!("resp_other")),
+                ("previous_input_messages", json!([])),
+            ] {
+                let mut invalid = next.clone();
+                invalid[field] = value;
+                let reply = post("alpha", invalid).send().await.unwrap();
+                assert_eq!(reply.status(), 400, "{field}");
+                assert_eq!(reply.json::<Value>().await.unwrap()["error"]["param"], field);
+            }
+        }
         assert!(upstream.try_recv().is_err());
         let second: Value = post("alpha", next)
             .send()
@@ -640,6 +659,7 @@ async fn encrypted_reasoning_round_trips_without_storing_the_turn() {
             .await
             .unwrap();
         let second_wire = upstream.try_recv().unwrap();
+        assert_eq!(second_wire["store"], false);
         assert_eq!(second_wire["input"][0]["content"], item["content"]);
         assert!(second_wire["input"][0].get("encrypted_content").is_none());
         if model == "ported" {

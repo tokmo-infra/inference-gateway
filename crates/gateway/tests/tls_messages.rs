@@ -1060,6 +1060,7 @@ async fn reasoning_keyring_rotation_survives_bad_updates_and_keeps_metrics() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let mock = Router::new().route(RESPONSES, axum::routing::post(|Json(body): Json<Value>| async move {
+        assert_eq!(body["store"], false);
         if body["input"].is_array() {
             assert_eq!(body["input"][0]["content"][0]["text"], "fixture");
         }
@@ -1098,7 +1099,7 @@ async fn reasoning_keyring_rotation_survives_bad_updates_and_keeps_metrics() {
         }
     }).await.unwrap();
     assert!(token().await.starts_with("shim-r1.next."));
-    let mut resume = json!({"model":DS,"store":false,"input":[
+    let mut resume = json!({"model":DS,"input":[
         {"type":"reasoning","id":"rs_test","encrypted_content":old,"summary":[]},
         {"role":"user","content":"continue"}]});
     assert_eq!(send(&client, &tls, RESPONSES, "responses", &resume).await.status(), 200);

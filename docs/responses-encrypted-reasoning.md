@@ -2,7 +2,20 @@
 
 With a keyring mounted, all authorized Responses bindings support inline reasoning by default. To block issuance and restore on a model, set responses_encrypted_reasoning=false on its resolved backend binding in the hot rules file. Remove the field to restore access. Aliases share this policy; ordinary requests do not change. Encrypted requests never use backend history. Only include: ["reasoning.encrypted_content"] requests a new token, and only if the backend produces reasoning text. This adds an opaque continuation field, not end-to-end encryption or redaction of other output fields. JSON and SSE tokens last 24 hours.
 
-Send the original reasoning item ID and encrypted_content in inline input with store:false and no previous_response_id or conversation. With no callers field in the keyring, an authorized ingress request can use a token on the same resolved model, even after switching channel or gateway. Treat the token plus item ID as a bearer secret. Listener, source, path and model checks still apply; this grants no access to stored history. Only use source-based access over a protected network. Binding-only listeners still require signed edge identity.
+## Request contract
+
+For a binding handling encrypted reasoning, the same policy applies to issuance (`include: ["reasoning.encrypted_content"]`), replay (a `reasoning` item with `encrypted_content` in `input`), and both together. Forward the original fields to the gateway. Keep the reasoning item ID and ciphertext together.
+
+| Incoming `store` | Gateway behavior |
+| --- | --- |
+| Omitted or boolean `false` | Use `store:false` before preparing history. No stored turn is created. |
+| `true`, `null` or any other JSON value | HTTP 400 on `store` before inference. |
+
+Send the complete history inline. JSON and SSE are supported. `background:true`, `previous_response_id`, `conversation` and `previous_input_messages` cannot be combined with this mode. Ingress authorization and model policy still apply. Ordinary Responses requests keep their configured storage behavior.
+
+## Scope and keys
+
+With no callers field in the keyring, an authorized ingress request can use a token on the same resolved model, even after switching channel or gateway. Treat the token plus item ID as a bearer secret. Listener, source, path and model checks still apply; this grants no access to stored history. Only use source-based access over a protected network. Binding-only listeners still require signed edge identity.
 
 The feature is off by default. Mount a protected secret file and set `SHIM_RESPONSES_REASONING_KEYRING_FILE` to its path. The file contains `active` (current key ID), `keys` (key IDs mapped to 32 random bytes encoded as unpadded base64url), and optionally `callers` (nonempty list retaining the old strict caller and binding isolation; null/empty lists rejected). Use `signed-edge:<signed tenant label>` with the legacy signer verification setup in [Stored Responses prompts](responses-prompt-registry.md), or `ingress-caller:<registry name>` for unified TLS. Use a separate secret from the legacy identity and binding secrets. On rotation, distribute the new key to all eligible replicas first, then change `active`. Keep the previous key for at least 24 hours after it stops issuing. Replicas must share the keyring and use the same policy; changes to those scopes invalidate existing tokens.
 

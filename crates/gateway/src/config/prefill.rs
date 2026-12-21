@@ -15,6 +15,7 @@ pub const HEADER: &str = "x-dynamo-meta-tokmo-prefill-v1";
 #[serde(deny_unknown_fields)]
 pub struct Policy {
     hardware: Hardware,
+    estimate: Option<Estimate>,
     #[serde(default)]
     mode: Mode,
     #[serde(default = "full")]
@@ -26,6 +27,24 @@ pub struct Policy {
     unc_bounds: [u32; 3],
     #[serde(skip)]
     ready: Arc<OnceLock<Prepared>>,
+}
+
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Estimate {
+    concurrency: u32,
+    lookup_concurrency: u32,
+    timeout_ms: u32,
+}
+
+impl Estimate {
+    fn valid(&self) -> bool {
+        (1..=1024).contains(&self.concurrency)
+            && (1..=64).contains(&self.lookup_concurrency)
+            && self.lookup_concurrency <= self.concurrency
+            && (100..=2000).contains(&self.timeout_ms)
+    }
 }
 
 #[derive(Debug)]
@@ -77,6 +96,7 @@ impl Policy {
             || self.block_size == 0
             || self.max_wait_s == Some(0)
             || self.enforce_percent > 100
+            || self.estimate.as_ref().is_some_and(|v| !v.valid())
         {
             return Err(
                 "invalid prefill_admission bounds, throughput, block size, wait or percentage"
@@ -95,12 +115,20 @@ impl Policy {
             Hardware::Gpu6000D => 180,
         });
         let build = |enforce: bool| {
-            let value = json!({
+            let mut value = json!({
                 "enforce": enforce, "max_wait_s":wait,
                 "unc_bounds":self.unc_bounds, "unc_tps_per_rank":self.unc_tps_per_rank,
                 "block_size":self.block_size, "ranks":ranks,
-            })
-            .to_string();
+            });
+            // An absent estimate must emit precisely the legacy wire schema.
+            if let Some(e) = &self.estimate {
+                value["estimate"] = json!({
+                    "concurrency": e.concurrency,
+                    "lookup_concurrency": e.lookup_concurrency,
+                    "timeout_ms": e.timeout_ms,
+                });
+            }
+            let value = value.to_string();
             if value.len() > 4096 {
                 return None;
             }
@@ -402,5 +430,31 @@ dynamo_component_router_worker_registered{worker_type="decode",router_worker_id=
             registered(data).unwrap(),
             BTreeSet::from(["7@0".into(), "7@1".into()])
         );
+    }
+}
+
+#[cfg(test)]
+mod estimate_tests {
+    use super::*;
+    #[test]
+    fn budget_is_optional_bounded_and_roundtrips() {
+        let mut v=json!({"hardware":"B300","unc_tps_per_rank":27154,"block_size":512,"mode":"enforce"});
+        let parse=|v:&Value| serde_json::from_value::<Policy>(v.clone()).unwrap();
+        let emit=|v:&Value| {
+            let prepared=parse(v).encode(BTreeSet::from(["p1".to_string()])).unwrap();
+            for h in [&prepared.enforce, &prepared.shadow] {
+                let m:Value=serde_json::from_slice(h.as_bytes()).unwrap();
+                assert_eq!(m.get("estimate"),v.get("estimate"));
+                assert_eq!(m["max_wait_s"],60);
+            }
+        };
+        emit(&v);
+        v["estimate"]=json!({"concurrency":64,"lookup_concurrency":16,"timeout_ms":1000});
+        parse(&v).validate().unwrap();
+        emit(&v);
+        for (name,n) in [("concurrency",0),("lookup_concurrency",65),("timeout_ms",0),("timeout_ms",2001)] {
+           let mut a=v.clone(); a["estimate"][name]=json!(n);
+           assert!(parse(&a).validate().is_err());
+        }
     }
 }

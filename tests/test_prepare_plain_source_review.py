@@ -2,7 +2,6 @@
 from contextlib import ExitStack
 import json
 import os
-import subprocess
 
 import pytest
 
@@ -121,19 +120,6 @@ def test_generated_source_and_old_tls_share_peer_only(tmp_path):
         assert request(tls, CHAT, "fixture-tls", body, tls=trust)[0] == 404
         assert request(tls, CHAT, "fixture-tls", {**body, "model": PRO}, tls=trust)[0] == 200
         assert len(calls) == 2 and len(pro_calls) == 1
-
-
-@pytest.mark.skipif(not os.getenv("OLD_RUST_SHIM_BINARY"), reason="requires pre-compat unified gateway")
-def test_rollback_binary_rejects_generated_policy(tmp_path):
-    assert run_cli(tmp_path, inputs()).returncode == 0
-    key = tmp_path / "fixture-key"
-    key.write_bytes(b"x" * 32)
-    candidate = tmp_path / "candidate"
-    result = subprocess.run([os.environ["OLD_RUST_SHIM_BINARY"]], capture_output=True, text=True, timeout=5,
-                            cwd=tmp_path, env={"SHIM_HOST": "127.0.0.1", "SHIM_REQUIRE_UNIFIED_INGRESS": "1",
-                            "SHIM_RULES_PATH": str(candidate / "rules.json"), "SHIM_BINDING_TENANT": "fixture",
-                            "SHIM_BINDING_KEY_FILE": str(key), "SHIM_INGRESS_CALLERS_PATH": str(candidate / "callers.json")})
-    assert result.returncode > 0 and "invalid caller policy" in result.stderr
 
 
 def test_history_channel_grants_are_explicit_and_disjoint(tmp_path):

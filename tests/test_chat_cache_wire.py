@@ -18,7 +18,6 @@ ABSENT = None
 
 def test_chat_cache_wire(rust_environment, monkeypatch):
     capture = []
-    baseline = os.environ.get('CACHE_WIRE_EXPECT_BASELINE') == '1'
     # Cache test values are cumulative prompt tokens, never per-choice counts.
     cases = {
         'hit': ({'prompt_tokens_details': {'cached_tokens': 7}}, 7),
@@ -79,14 +78,13 @@ def test_chat_cache_wire(rust_environment, monkeypatch):
                             assert len(measured)==1 and measured[0] is events[-1]
                             u=measured[0]['usage']; assert u['prompt_tokens']==16 and u['total_tokens']==17
                             observed=(u.get('prompt_tokens_details') or {}).get('cached_tokens')
-                            want = None if baseline and case in ('flat','flat_zero','no_details','null_count') else expected
-                            assert observed==want, (model, case, mode, observed, want)
+                            assert observed == expected, (model, case, mode, observed, expected)
                             if 'cached_tokens' in extra: assert u['cached_tokens']==extra['cached_tokens']
                             if case=='flat': assert u['prompt_tokens_details']['audio_tokens']==2
                             if mode!='json': assert bool(measured[0]['choices'])==(model==DS)
                             if model==DS: assert (u['prompt_cache_hit_tokens'],u['prompt_cache_miss_tokens'])==(expected,16-expected)
                             if case in ('hit','zero','flat','flat_zero','no_details','conflict','absent'):
-                                capture.append(dict(model=model, case=case, mode=mode, wire=wire, expected=want))
+                                capture.append(dict(model=model, case=case, mode=mode, wire=wire, expected=expected))
     asyncio.run(run())
     if out := os.environ.get('CACHE_WIRE_CAPTURE'):
         Path(out).write_text(json.dumps(capture,indent=2)+'\n')

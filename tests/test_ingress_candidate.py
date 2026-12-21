@@ -299,3 +299,38 @@ def test_generated_candidate_on_rust_ingress(tmp_path, keyless):
         code, reply = request(tls, CHAT, tls_key, {**chat, "model": PRO}, tls=trust)
         assert code == 200 and json.loads(reply)["model"] == PRO
         assert len(pro_seen) == 1 and pro_seen[0][1]["model"] == PRO and len(k3_seen) == 2
+
+
+@pytest.mark.skipif(not os.getenv("RUST_SHIM_BINARY"), reason="set RUST_SHIM_BINARY")
+def test_k3_chat_options_on_both_listeners(tmp_path):
+    with ExitStack() as stack:
+        url, seen = upstream(stack)
+        data = fixture()
+        data["legacy-rules"]["model_routes"][K3] = data["review"][K3]["destination"] = url
+        data["old-callers"]["callers"]["existing-tls"].update(
+            listeners=["tls", "plain"], models=[K3, PRO], paths=[CHAT, "/v1/responses", "/v1/messages"])
+        result = run_cli(tmp_path, data)
+        assert result.returncode == 0, result.stderr
+        plain, tls, trust = stack.enter_context(candidate_ingress(tmp_path))
+        base = dict(model=K3.upper(), messages=[dict(role="developer", content="synthetic")],
+                    metadata=dict(reasoning_effort="untouched"), temperature=0, top_p=.33)
+        for port, ctx in ((plain, None), (tls, trust)):
+            for fields, expected in [
+                (dict(reasoning_effort="future"), dict(reasoning_effort="max")),
+                (dict(thinking={"type":"disabled"}, reasoning_effort="high"),
+                 dict(chat_template_kwargs={"thinking":False})),
+                (dict(chat_template_kwargs={"thinking_effort":"medium", "keep":7}),
+                 dict(reasoning_effort="high", chat_template_kwargs={"thinking_effort":"high", "keep":7})),
+            ]:
+                before = len(seen)
+                assert request(port, CHAT, "fixture-tls", {**base, **fields}, tls=ctx)[0] == 200
+                assert len(seen) == before + 1
+                wire = dict(seen[-1][1])
+                assert wire.pop("cache_salt").startswith("v1.")
+                assert wire == {**base, "model":K3, **expected}
+            before = len(seen)
+            bad = dict(base, reasoning_effort="none", chat_template_kwargs=[])
+            assert request(port, CHAT, "fixture-tls", bad, tls=ctx)[0] == 400
+            for path in ("/v1/responses", "/v1/messages"):
+                assert request(port, path, "fixture-tls", base, tls=ctx)[0] == 404
+            assert len(seen) == before

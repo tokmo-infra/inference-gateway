@@ -38,8 +38,8 @@ def payload(path, stream=False):
 @pytest.mark.parametrize('api,key', [('chat/completions', 'stop'), ('messages', 'stop_sequences')])
 @pytest.mark.parametrize('stops,status', [
     (['one', 'two', 'three', 'four', 'five'], 200),
-    (['中' * 10 + 'xy'], 200),  # 32 UTF-8 bytes, not 32 characters.
-    (['x' * 33], 400), (['中' * 11], 400),
+    (['x' * 33], 200), (['中' * 341 + 'x'], 200),  # 1024 UTF-8 bytes.
+    (['x' * 1025], 400), (['中' * 341 + 'xy'], 400),
     (['one', 'two', 'three', 'four', 'five', 'six'], 400),
 ])
 def test_kimi_stop_boundaries(router_http, tmp_path, monkeypatch, api, key, stops, status):

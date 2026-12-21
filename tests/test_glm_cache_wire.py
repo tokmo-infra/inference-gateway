@@ -137,7 +137,7 @@ def rows(ledger):
     return [json.loads(s) for p in ledger.glob('usage-*.jsonl') for s in p.read_text().splitlines()]
 
 
-def matrix(server, model, paths, port, tls, key, ledger=None, measured=True):
+def matrix(server, model, paths, port, tls, key, ledger):
     expected = {}
     for path in paths:
         for stream in (False, True):
@@ -147,9 +147,7 @@ def matrix(server, model, paths, port, tls, key, ledger=None, measured=True):
                 expected[uid] = (n, True)
     if CHAT in paths:
         _, uid = send(server, port, model, CHAT, True, tls=tls, key=key, include=False)
-        # The legacy TLS usage tap does not parse SSE IDs on chunks without usage.
-        expected[uid if measured else None] = (None, False)
-    if ledger is None: return
+        expected[uid] = (None, False)
     for _ in range(100):
         actual = [r for r in rows(ledger) if r['model'] == model and r['status'] == 200]
         if len(actual) >= len(expected): break
@@ -159,15 +157,13 @@ def matrix(server, model, paths, port, tls, key, ledger=None, measured=True):
         n, present = expected[r['up_id']]
         assert (r['prompt'], r['completion'], r['cached'], r['usage_src']) == (
             32 if present else 0, 4 if present else 0, n or 0, 'upstream' if present else 'missing')
-        if measured: assert r['cached_measured'] == n
+        assert r['cached_measured'] == n
 
 
 @pytest.fixture
 def candidate(tmp_path, request):
     if not os.getenv('RUST_SHIM_BINARY'): pytest.skip('set RUST_SHIM_BINARY')
     legacy_cache = getattr(request, 'param', False)
-    if legacy_cache and not (os.getenv('SHIM_GLM_EDGE_SNAPSHOT') and os.getenv('OLD_RUST_SHIM_BINARY')):
-        pytest.skip('requires the historical edge for crossover')
     (tmp_path/'old-binding-key').write_bytes(b'old-synthetic-binding-key' * 2)
     (tmp_path/'old-binding-key').chmod(0o600)
     env = dict(SHIM_LEGACY_CACHE_BINDING_TENANT='historical-fixture',
@@ -253,3 +249,52 @@ def test_temperature_reload_per_model(candidate, tmp_path):
     observe(0)  # last valid snapshot remains live
     publish(None)
     observe(None)
+
+
+def count(server, path):
+    value = server.seen[-1][2]
+    if isinstance(value, list):
+        if path == CHAT: value = value[-2]
+        elif path == RESP: value = value[-1]['response']
+        else: value = value[-2]
+    u = value['usage']
+    if path == MSG: return u['cache_read_input_tokens']
+    return u['prompt_tokens_details' if path == CHAT else 'input_tokens_details']['cached_tokens']
+
+
+@pytest.mark.parametrize('candidate', [True], indirect=True)
+@pytest.mark.parametrize('model', ROUTES)
+def test_shared_prefix_preserves_salt_and_usage(candidate, model, tmp_path):
+    origins, plain, tls, trust = candidate
+    server = origins[model]
+    server.cache = 'reuse'
+    hits = set()
+    for path in ROUTES[model]:
+        for salt in (None, 'explicit-client-salt'):
+            server.prefixes.clear()
+            hints = dict(prompt_cache_key='fixture-prefix')
+            if salt is not None:
+                hints['cache_salt'] = salt
+            for expected in (0, 9):
+                wire, uid = send(server, plain, model, path, stream=salt is None, extra=hints)
+                assert wire.get('cache_salt') == salt and ('cache_salt' in wire) == (salt is not None)
+                assert wire['prompt_cache_key'] == 'fixture-prefix'
+                assert count(server, path) == expected
+            hits.add(uid)
+            for key in ('alice', 'bob'):
+                wire, _ = send(server, tls, model, path, key=key, tls=trust, extra=hints)
+                assert wire['cache_salt'] != salt and count(server, path) == 0
+    for _ in range(100):
+        records = [r for r in rows(tmp_path/'ledger') if r['up_id'] in hits]
+        if len(records) >= len(hits):
+            break
+        time.sleep(.02)
+    assert len(records) == len(hits) and {r['up_id'] for r in records} == hits
+    assert all((r['cached'], r['cached_measured'], r['usage_src']) == (9, 9, 'upstream') for r in records)
+    hints = dict(session_id='fixture', session_params={'id':'fixture'}, routing_key='fixture')
+    wire, _ = send(server, plain, model, CHAT, extra=hints)
+    assert hints.keys().isdisjoint(wire)
+    before = len(server.seen)
+    for extra, status in ((dict(store=True), 400), (dict(previous_response_id='resp_fixture'), 404)):
+        assert request(plain, RESP, body=dict(model=model, input='fixed prefix', **extra))[0] == status
+    assert len(server.seen) == before

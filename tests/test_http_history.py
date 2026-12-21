@@ -38,10 +38,15 @@ def test_history_owner_public_store_and_tenant_isolation(request, tmp_path, monk
                     if dynamo else service.calls[-1][3])
             assert "CEDAR" in json.dumps(wire) and "repeat it" in json.dumps(wire)
             assert not wire.get("store") and not wire.get("previous_response_id")
-            for field in ("conversation", "previous_input_messages"):
+            # This binding-only client has no authenticated Conversations grant.
+            for field, status in (("conversation", 404), ("previous_input_messages", 400)):
                 invalid = await client.post("/v1/responses", json={**body, field: "unsupported"})
-                assert invalid.status == 400, await invalid.text()
-                await invalid.read()
+                assert invalid.status == status, await invalid.text()
+                error = (await invalid.json())["error"]
+                if field == "conversation":
+                    assert error["code"] == "response_not_found"
+                else:
+                    assert error["param"] == field
         # Reopen the same store with a different authenticated tenant.
         async with RustClient(history_dir=directory, tenant='other-tenant') as client:
             reply = await client.post("/v1/responses", json=body, headers={"X-Tenant-ID": "isolated-test-tenant"})

@@ -233,17 +233,3 @@ def test_anonymous_chat_rejects_storage_before_dispatch(lab):
         status, data = request(tls, path, keyed_chat, {'X-Api-Key': 'registered'}, trust)
         assert status == 200, data
         assert len(seen) == before + 1 and seen[-1][0]['store'] is True
-
-
-@pytest.mark.skipif(not os.getenv('OLD_RUST_SHIM_BINARY'),reason='requires gateway built before plain_source_compat')
-def test_old_binary_fails_closed_at_boot_and_reload(lab,tmp_path):
-    gateway,plain,tls,trust,_,_=lab
-    binary=os.environ['OLD_RUST_SHIM_BINARY']
-    with gateway(binary,ready=False) as proc:
-        assert proc.wait(5)!=0 and 'invalid caller policy' in (tmp_path/'log').read_text()
-    write(tmp_path/'callers',{'callers':{'channel':KEYED}})
-    with gateway(binary):
-        write(tmp_path/'callers',{'callers':{'channel':KEYED,'source':COMPAT}})
-        wait(lambda:'caller reload rejected' in (tmp_path/'log').read_text())
-        assert request(plain,'/v1/models')[0]==403
-        assert request(tls,'/v1/models',headers={'X-Api-Key':'registered'},trust=trust)[0]==200

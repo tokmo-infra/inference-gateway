@@ -1,4 +1,4 @@
-"""Record raw request targets AFTER the old delegated edge or the unified WG source gate."""
+"""Record raw request targets at the unified WG source gate."""
 import json
 import os
 import threading
@@ -8,13 +8,11 @@ from pathlib import Path
 
 import pytest
 
-from test_glm_cache_legacy import delegated_edges
-from test_ingress_candidate import candidate_ingress, digest, request, upstream
+from test_ingress_candidate import candidate_ingress, digest, request
 
 KIMI = 'kimi-k3.1-pro'
 CHAT, RESP, MSG, COUNT = ['/v1/'+p for p in ('chat/completions','responses','messages','messages/count_tokens')]
 RAW = '%62eta=tr%75e&beta=false&beta=%74rue'
-OLD_WIRE = 'beta=true&beta=false&beta=true'
 BODY = {'model': KIMI, 'messages': [{'role':'user','content':'fixture'}], 'max_tokens': 8}
 
 
@@ -67,26 +65,6 @@ def lab(tmp_path, request):
         (tmp_path/'old-binding-key').chmod(0o600)
         plain,tls,trust = stack.enter_context(candidate_ingress(tmp_path, extra_env=env))
         yield plain,tls,trust,seen
-
-
-def test_old_python_private_raw_target(tmp_path, monkeypatch, lab):
-    _,_,trust,seen = lab
-    with ExitStack() as stack:
-        default, fallback = upstream(stack)
-        direct, standalone = upstream(stack)
-        old = stack.enter_context(delegated_edges(tmp_path, [KIMI], trust, monkeypatch,
-            default_port=int(default.rsplit(':',1)[1]), standalone_port=int(direct.rsplit(':',1)[1])))
-        for path in (CHAT, RESP, MSG, COUNT):
-            body = {'model':KIMI,'input':'fixture','store':False} if path==RESP else BODY
-            for query, observed in [('beta=true','beta=true'),(RAW,OLD_WIRE),
-                                    ('flag=a%2Fb&flag=c','flag=a/b&flag=c')]:
-                assert request(old['http'],path+'?'+query,body=body)[0] == 200
-                assert seen[-1] == (path+'?'+observed,KIMI,None)
-        for model, records in [('unknown-fixture',fallback),('kimi-k3',standalone)]:
-            assert request(old['http'],CHAT+'?flag=first&flag=last',body={**BODY,'model':model})[0] == 200
-            assert [item[0] for item in records] == [CHAT+'?flag=first&flag=last']
-            assert request(lab[0],CHAT+'?flag=first&flag=last',body={**BODY,'model':model})[0] == 404
-        assert len(seen) == 12 and len(fallback) == len(standalone) == 1
 
 
 @pytest.mark.parametrize('lab', ['wg','wg-cache'], indirect=True)

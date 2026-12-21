@@ -83,7 +83,6 @@ def test_base64_video_exact_limit_and_one_byte_over(tmp_path, monkeypatch, imple
         'color=c=blue:s=64x64:r=8', '-t', '1', '-c:v', 'libx264', '-threads', '1',
         '-pix_fmt', 'yuv420p', str(source)], check=True, timeout=15)
     small = source.read_bytes()
-    monkeypatch.setenv('PYTHONPATH', str(Path(__file__).resolve().parents[1] / 'src'))
     for key in ('SHIM_MEDIA_ENABLE', 'SHIM_MEDIA_ENABLE_VIDEO'):
         monkeypatch.setenv(key, '1')
     monkeypatch.setenv('SHIM_MEDIA_SINGLE_TENANT', 'isolated-test-tenant')
@@ -119,7 +118,6 @@ def test_base64_video_exact_limit_and_one_byte_over(tmp_path, monkeypatch, imple
 
 def test_worker_rejects_oversized_known_and_chunked_uploads(tmp_path, monkeypatch):
     from aiohttp import ClientSession, UnixConnector
-    monkeypatch.setenv('PYTHONPATH', str(Path(__file__).resolve().parents[1] / 'src'))
     async def chunks():
         for _ in range(2400):
             yield bytes(65536)

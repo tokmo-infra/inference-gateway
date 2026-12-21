@@ -1,19 +1,14 @@
-"""Chat.store at the actual HTTP edge/core; all origins loopback, no model weights."""
+"""Chat.store at the unified Rust ingress; all origins loopback, no model weights."""
 
 from contextlib import ExitStack, contextmanager
-import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
-from pathlib import Path
-import shutil
 import sqlite3
-import sys
 import threading
 
 import pytest
 
-from test_glm_cache_legacy import HOOK, PINS, child, port
 from test_ingress_candidate import CHAT, candidate_ingress, digest, request
 
 DS = "deepseek-v4.1-flash-1017"
@@ -136,15 +131,7 @@ def session_count(root):
 
 
 @contextmanager
-def gateways(tmp, urls, cache, monkeypatch):
-    binary = os.getenv("OLD_RUST_SHIM_BINARY")
-    snap = os.getenv("SHIM_GLM_EDGE_SNAPSHOT")
-    if not (snap and binary and os.getenv("RUST_SHIM_BINARY")):
-        pytest.skip("requires offline old/new gateways and Python edge snapshot")
-    assert (
-        hashlib.sha256(Path(binary).read_bytes()).hexdigest()
-        == "f088639c1a0f41a328b9991e8eda578efd7978d7144e48f05b90d11798b2a028"
-    )
+def gateway(tmp, urls, cache):
     dest = tmp / "candidate"
     dest.mkdir()
     (dest / "rules.json").write_text(json.dumps(rules(urls)))
@@ -154,70 +141,15 @@ def gateways(tmp, urls, cache, monkeypatch):
         keyed=dict(policy, listeners=["tls"], key_sha256=[digest("fixture")]),
     )
     (dest / "callers.json").write_text(json.dumps({"callers": callers}))
-    owner = tmp / "old"
-    owner.mkdir()
-    key = owner / "binding.key"
-    key.write_bytes(b"local-synthetic-binding-" * 2)
-    key.chmod(0o600)
     env = history_env(tmp, "candidate")
     if cache:
+        key = tmp / "prefix.key"
+        key.write_bytes(b"local-synthetic-binding-" * 2)
+        key.chmod(0o600)
         env.update(SHIM_LEGACY_CACHE_BINDING_TENANT="old", SHIM_LEGACY_CACHE_BINDING_KEY_FILE=str(key))
-    with ExitStack() as stack:
-        plain, tls, trust = stack.enter_context(candidate_ingress(tmp, extra_env=env))
-        op = port()
-        core_url = f"http://127.0.0.1:{op}"
-        old_rules = rules(urls)
-        del old_rules["model_routes"][K3]
-        del old_rules["backend_bindings"][K3]
-        (owner / "rules").write_text(json.dumps(old_rules))
-        stack.enter_context(
-            child(
-                [binary],
-                owner,
-                dict(
-                    SHIM_RULES_PATH=str(owner / "rules"),
-                    SHIM_HOST="127.0.0.1",
-                    SHIM_PORT=str(op),
-                    SHIM_BINDING_TENANT="old",
-                    SHIM_BINDING_KEY_FILE=str(key),
-                    SHIM_MEDIA_ENABLE="0",
-                    SHIM_FAILURE_LOG_ENABLE="0",
-                    SHIM_RUNTIME_THREADS="2",
-                    **history_env(owner, "old"),
-                ),
-                op,
-            )
-        )
-        monkeypatch.syspath_prepend(str(HOOK))
-        from patch import patch
-
-        src = Path(snap) / "shim"
-        edge = tmp / "edge"
-        edge.mkdir()
-        code = patch((src / "shim.py").read_text(), "http").encode()
-        assert hashlib.sha256(code).hexdigest() == PINS["http"]
-        (edge / "edge.py").write_bytes(code)
-        for name in ["responses_tools.py", "apply_patch_grammar.py"]:
-            shutil.copyfile(src / name, edge / name)
-        shutil.copyfile(HOOK / "delegation.py", edge / "delegation.py")
-        # K3 is direct native on the old edge, never delegated to the K3.1 owner.
-        cfg = dict(
-            model_alias=ALIASES,
-            delegated_models=[DS, K31, FULL, FLASH],
-            default_route="http://127.0.0.1:1",
-            model_routes={**dict.fromkeys([DS, K31, FULL, FLASH, *ALIASES], core_url), K3: urls[K3]},
-        )
-        (edge / "shim_rules.json").write_text(json.dumps(cfg))
-        ep = port()
-        args = [
-            sys.executable,
-            "-B",
-            "-c",
-            f'from edge import app,web;web.run_app(app,host="127.0.0.1",port={ep},access_log=None)',
-        ]
-        stack.enter_context(child(args, edge, dict(SHIM_DELEGATION_IDENTITY_KEY_FILE=str(key)), ep))
-        yield ep, plain, tls, trust
-        assert session_count(tmp) == session_count(owner) == 0
+    with candidate_ingress(tmp, extra_env=env) as listeners:
+        yield listeners
+    assert session_count(tmp) == 0
 
 
 def post(port, model, fields, stream, **auth):
@@ -241,14 +173,15 @@ def record(wire):
     return "omitted" if "store" not in wire else json.dumps(wire["store"], sort_keys=True)
 
 
+@pytest.mark.skipif(not os.getenv("RUST_SHIM_BINARY"), reason="set RUST_SHIM_BINARY")
 @pytest.mark.parametrize("cache", [False, True], ids=["ephemeral", "prefix-compat"])
-def test_chat_store_matrix(tmp_path, monkeypatch, cache, dynamo_http, router_http):
+def test_chat_store_matrix(tmp_path, cache, dynamo_http, router_http):
     # The real Dynamo and Router fixtures use synthetic execution only. The two
     # native GLM paths and the independent K3 have forwarding witnesses instead.
     with ExitStack() as stack:
         spies = {m: stack.enter_context(native_spy()) for m in (FULL, FLASH, K3)}
         urls = {DS: dynamo_http["url"], K31: router_http.url, **{m: s[0] for m, s in spies.items()}}
-        old, plain, tls, trust = stack.enter_context(gateways(tmp_path, urls, cache, monkeypatch))
+        plain, tls, trust = stack.enter_context(gateway(tmp_path, urls, cache))
 
         def observed(m):
             if m == DS:
@@ -262,30 +195,17 @@ def test_chat_store_matrix(tmp_path, monkeypatch, cache, dynamo_http, router_htt
             m = ALIASES.get(model, model)
             for stream in (False, True):
                 for label, fields in CASES.items():
-                    for who, addr in [("old", old), ("rust", plain)]:
-                        before = len(observed(m))
-                        status = post(addr, model, fields, stream)
-                        rows = observed(m)[before:]
-                        trace = (who, model, stream, label, status, [record(r) for r in rows])
-                        print(trace)
-                        if who == "old":
-                            expected = 400 if m == DS and label in ("integer", "string", "object") else 200
-                        elif label in ("omitted", "false") or (
-                            m in (DS, K31, FLASH) and label in ("true", "null")
-                        ):
-                            expected = 200
-                        else:
-                            expected = 400
-                        assert status == expected, trace
-                        assert len(rows) == int(status == 200), trace
-                        if rows:
-                            assert rows[0]["model"] == m
-                            wanted = record(fields)
-                            if who == "rust" and label in ("true", "null"):
-                                wanted = "false"
-                            if who == "old" and m == DS and label == "null":
-                                wanted = "omitted"
-                            assert record(rows[0]) == wanted, trace
+                    before = len(observed(m))
+                    status = post(plain, model, fields, stream)
+                    rows = observed(m)[before:]
+                    normalize = m in (DS, K31, FLASH) and label in ("true", "null")
+                    accepted = normalize or label in ("omitted", "false")
+                    trace = (model, stream, label, status, [record(r) for r in rows])
+                    assert status == (200 if accepted else 400), trace
+                    assert len(rows) == int(accepted), trace
+                    if rows:
+                        assert rows[0]["model"] == m
+                        assert record(rows[0]) == ("false" if normalize else record(fields)), trace
         # An authenticated caller still uses the upstream's own contract, even
         # on a binding whose anonymous requests normalize store:true to false.
         for m in (DS, K31, FLASH, FULL, K3):

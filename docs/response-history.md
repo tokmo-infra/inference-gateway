@@ -8,7 +8,7 @@
 | store:false | 不保存当前轮；可读取指定的旧响应来续轮。无续轮 ID 的请求可直接无状态执行。 |
 | previous_response_id | 按原顺序回放输入、助手输出和工具结果；可从同一旧响应开分支。旧 instructions 不继承。 |
 | 未知、过期或不属于当前租户/模型的 Shim ID | 返回 404 response_not_found，且不尝试转发到后端历史。 |
-| 已发出的 DeepSeek 原生续轮 ID | 仍按原 route 交给旧 Router，不导入 Shim，也不双写。发布时保留原历史节点映射。其他未接管的旧 ID 可改发完整 input。 |
+| 历史 ID 的归属 | Shim 托管的绑定按节点和作用域验证 ID；后端原生历史按其绑定处理。无法续写时可去掉旧 ID，在 input 中重发完整上下文。 |
 | 所属节点下线、写入失败或已满 | 返回 503 或 507；流已开始时发 error 事件，不发送成功终态，不自动换节点重写。 |
 
 统一入口使用 `SHIM_HISTORY_PLACEMENT=strict-local`，新建和续写都走本机。主备切换前先交接最新数据。同机蓝绿更新让两个网关连接同一历史服务，见[滚动升级](history/rolling-upgrade.md)。
@@ -26,7 +26,7 @@
 3. 使用默认的 signed 身份模式。认证入口先验证客户身份，删除客户自填的 X-Shim-History-Tenant 和 X-Shim-History-Proof，然后注入稳定的租户标识和独立密钥签名。Proof 为十六进制 HMAC-SHA256，消息为 ASCII 前缀 shim-history-tenant/v1、一个零字节和租户标识的字节串。Shim 用 SHIM_HISTORY_IDENTITY_KEY_FILE 读同一身份签名密钥；它与节点通信密钥分开保管，仅供网关使用，禁止传给后端。只有入口确实保留每租户独立且已鉴权的 Bearer 才能使用 tenant-bearer 模式；多租户共用的上游令牌不适用。
 4. 先在隔离候选上启用 SHIM_HISTORY_ENABLE=1；两台可互相读写后，再由生产发布配置逐步放量。验收分别从两台发初始请求和续轮，检查流式、工具回填、跨租户 404、过期和只有一个节点存在记录。单节点故障时它拥有的历史暂不可用；未配置复制，磁盘损坏可能丢失该分片。升级和回滚保留两个节点标识与私有卷，旧版不识别新 ID。
 
-SHIM_HISTORY_MODELS 默认是 *；灰度可临时设成逗号分隔的模型名单，只限制新建会话，已生成的 Shim ID 仍可续用。若旧配置显式写了 glm-5.3-flash，清掉该项或改为 * 即可覆盖全部模型。旧版 Python 入口还使用 `SHIM_HISTORY_LEGACY_MODELS` 控制原生 ID 过渡期。
+SHIM_HISTORY_MODELS 默认是 *；灰度可临时设成逗号分隔的模型名单，只限制新建会话，已生成的 Shim ID 仍可续用。若旧配置显式写了 glm-5.3-flash，清掉该项或改为 * 即可覆盖全部模型。
 
 ## 新 Router / Dynamo binding
 
@@ -34,7 +34,7 @@ SHIM_HISTORY_MODELS 默认是 *；灰度可临时设成逗号分隔的模型名�
 
 独立绑定模式使用入口已隔离的 `SHIM_BINDING_TENANT`。统一入口根据调用方策略确定身份。历史作用域还包含 namespace、profile、version 和 binding ID。历史身份头在去往后端时剥离。变更绑定版本或命名空间会创建新作用域。旧历史需显式迁移，迁移后由接管数据的历史服务校验访问权限。
 
-### Kimi 与旧入口的调用方隔离
+### Kimi 的历史作用域
 
 K31 可显式配置 `responses_history=shim`、`history_store=shared` 和
 `history_require_identity=true`，使用与其他模型相同的持久化历史策略。
@@ -42,9 +42,9 @@ ID 续轮由本服务在官方无状态 Responses 接口之上提供。
 省略 `store` 或传 `true` 会保存；`store=false` 可以读取父轮但不保存当前轮。
 无父轮的 `store=false` 保持无状态，Chat / Messages 不使用 Responses 历史。
 
-`history_require_identity` 要求 signed 身份模式，验证旧 HTTP/TLS 入口签发的
+`history_require_identity` 要求 signed 身份模式，在独立签名入口下验证可信代理签发的
 `X-Shim-History-Tenant` / `X-Shim-History-Proof`，再与绑定作用域组合。
-统一 Rust 认证入口已将认证调用方纳入绑定作用域，无需再依赖旧入口签名。
+统一 Rust 认证入口已将认证调用方纳入绑定作用域，直接使用该作用域。
 不同调用方即使持有同一个响应 ID 也得到 404；缺失或伪造签名得到 401。
 入口继续负责认证和剥离客户伪造的内部头；私网匿名调用仍按直连来源区分，
 共享 NAT 地址下的多个租户需要独立的身份凭据。该选项默认关闭，既有固定租户历史的

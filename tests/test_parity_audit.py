@@ -67,13 +67,14 @@ def test_json_schema_reaches_decoding_constraints(dynamo_http, tmp_path, monkeyp
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("effort, expected_effort", [("low", "low"), ("invalid", "max")])
 @pytest.mark.parametrize("thinking", ({"type": "disabled"},
     {"type": "enabled", "budget_tokens": 1024}, {"type": "adaptive"}))
-def test_messages_thinking_and_effort_reach_engine(dynamo_http, tmp_path, monkeypatch, thinking):
+def test_messages_thinking_and_effort_reach_engine(dynamo_http, tmp_path, monkeypatch, thinking, effort, expected_effort):
     ds_configure(tmp_path, monkeypatch, dynamo_http)
     (dynamo_http["root"] / "case.json").write_text("{}")
     body = ds_payload("messages")
-    body.update(thinking=thinking, max_tokens=2048, output_config={"effort": "low"})
+    body.update(thinking=thinking, max_tokens=2048, output_config={"effort": effort})
 
     async def run():
         async with RustClient() as client:
@@ -81,7 +82,7 @@ def test_messages_thinking_and_effort_reach_engine(dynamo_http, tmp_path, monkey
             assert reply.status == 200, await reply.text()
             await reply.read()
             wire = json.loads((dynamo_http["root"] / "requests.jsonl").read_text().splitlines()[-1])
-            assert wire["reasoning_effort"] == "low"
+            assert wire["reasoning_effort"] == expected_effort
             args = wire["chat_template_args"]
             if thinking["type"] == "adaptive":
                 assert args["thinking_mode"] == "adaptive"
@@ -160,7 +161,7 @@ def test_kimi_responses_official_defaults_and_history_rejection(router_http, tmp
     {'thinking': {'type': 'invalid'}}, {'thinking': {'type': 'enabled'}},
     {'thinking': {'type': 'enabled', 'budget_tokens': 1023}},
     {'thinking': {'type': 'enabled', 'budget_tokens': 2048}},
-    {'output_config': []}, {'output_config': {'effort': 'invalid'}},
+    {'output_config': []},
     {'output_config': {'format': {'type': 'json_schema'}}},
     {'output_config': {'format': {'type': 'json_schema', 'schema': 'invalid'}}},
     {'output_config': {'format': {'type': 'invalid', 'schema': {}}}},

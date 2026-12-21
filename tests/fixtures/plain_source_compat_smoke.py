@@ -1,8 +1,5 @@
 #!/usr/bin/env python3
-"""Loopback wire contract. On each host: python3 plain_source_compat_smoke.py NEW OLD
-
-OLD is the real unified gateway before plain_source_compat. Only this file, Python
-3.8+, openssl, IPv4/IPv6 loopback and the two binaries are needed. All data are synthetic.
+"""Run one Rust gateway binary twice on loopback to check policy reload and history continuity.
 
 Compat Responses: omitted store and store:false go upstream as false. store:true
 is 400 invalid_value (param=store). History references, including input references,
@@ -232,25 +229,27 @@ INVALID = (403, 'invalid_caller_key')
 HISTORY = (404, 'response_not_found', 'previous_response_id')
 
 
-def rollback(f, old, base, combined):
-    f.rejected_config(old, combined, 'rollback cold start', ('invalid caller policy',))
+def seed_history(f, binary, base, combined):
+    invalid = deepcopy(combined)
+    invalid['callers']['prod']['src_cidrs'] = ['127.0.0.0/24']
+    f.rejected_config(binary, invalid, 'invalid source', ('invalid caller policy', 'invalid caller configuration'))
     write(f.policy, base)
-    with f.process(old) as p:
+    with f.process(binary) as p:
         f.ready(p)
         f.call(CHAT, chat(), error=MISSING)
         original, _, _, _ = f.call(RESP, responses(store=True), tls=True, headers=AUTH)
         parent = original['id']
         assert parent.startswith('resp_shim_') and original['store'] is True
         assert f.history_counts() == (1, 1)
-        write(f.policy, combined)
+        write(f.policy, invalid)
         wait(lambda: 'caller reload rejected; retaining last valid snapshot' in f.log.read_text(),
-             'old gateway observing and rejecting the opt-in file')
+             'invalid source reload rejection')
         assert p.poll() is None
         f.call(CHAT, chat(), error=MISSING)
         f.call(CHAT, chat(), headers={'X-API-Key': 'unknown'}, error=INVALID)
         f.call(CHAT, chat(), tls=True, headers=AUTH)
         assert request(V4, f.tls, '/v1/models', headers=AUTH, tls=f.trust)[0] == 200
-    print('PASS old binary: cold start and observed reload rejection; prior keyed policy retained', flush=True)
+    print('PASS keyed policy: cold start and observed reload rejection; prior keyed policy retained', flush=True)
     return parent
 
 
@@ -321,7 +320,7 @@ def prod_contract(f, parent):
     for k in ('x-tenant-id', 'x-dynamo-session-id'):
         assert stable[0][2][k] == stable[1][2][k] != MARK
     child, _, _, _ = f.call(RESP, responses(previous_response_id=parent, store=False), tls=True, headers=AUTH)
-    assert child['previous_response_id'] == parent, 'keyed control could not resume actual old root'
+    assert child['previous_response_id'] == parent, 'keyed control could not resume root across restart'
     stored = f.history_counts()
     assert stored == (1, 1)
     seen = {stable[0][2]['x-tenant-id'], stable[0][2]['x-dynamo-session-id']}
@@ -363,12 +362,12 @@ def prod_contract(f, parent):
     return seen
 
 
-def run(new, old, f):
+def run(binary, f):
     base, combined = policies()
-    parent = rollback(f, old, base, combined)
-    config_contract(f, new, combined)
+    parent = seed_history(f, binary, base, combined)
+    config_contract(f, binary, combined)
     write(f.policy, combined)
-    with f.process(new) as p:
+    with f.process(binary) as p:
         f.ready(p)
         prod_scopes = prod_contract(f, parent)
         # Remove only IPv4 compat. IPv6 compat and the keyed TLS policy remain configured.
@@ -381,7 +380,7 @@ def run(new, old, f):
         f.call(CHAT, chat(), error=MISSING)
         f.call(CHAT, chat(), headers={'X-API-Key': 'unknown'}, error=INVALID)
     write(f.policy, combined)
-    with f.process(new, V6) as p:
+    with f.process(binary, V6) as p:
         f.ready(p)
         h = assert_ephemeral(f, f.call(CHAT, chat(), headers=HINTS), 'test')
         assert h['x-tenant-id'] not in prod_scopes
@@ -392,18 +391,17 @@ def run(new, old, f):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('new', type=Path)
-    parser.add_argument('old', type=Path)
+    parser.add_argument('gateway', type=Path)
     args = parser.parse_args()
     if not __debug__:
         parser.error('run without -O; assertions are required')
-    new, old = (p.resolve(strict=True) for p in (args.new, args.old))
+    binary = args.gateway.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix='plain-source-wire-') as tmp, ThreadingHTTPServer((V4, 0), Mock) as mock:
         mock.calls = []
         thread = threading.Thread(target=mock.serve_forever, daemon=True)
         thread.start()
         try:
-            run(new, old, Fixture(Path(tmp), mock))
+            run(binary, Fixture(Path(tmp), mock))
         finally:
             mock.shutdown()
             thread.join()

@@ -1,0 +1,406 @@
+//! Per-rule snapshots. Discovery happens once on install, never in the request path.
+use crate::transport::App;
+use http::HeaderValue;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+
+pub const HEADER: &str = "x-dynamo-meta-tokmo-prefill-v1";
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Policy {
+    hardware: Hardware,
+    #[serde(default)]
+    mode: Mode,
+    #[serde(default = "full")]
+    enforce_percent: u8,
+    unc_tps_per_rank: u32,
+    block_size: u32,
+    max_wait_s: Option<u32>,
+    #[serde(default = "bounds")]
+    unc_bounds: [u32; 3],
+    #[serde(skip)]
+    ready: Arc<OnceLock<Prepared>>,
+}
+
+#[derive(Debug)]
+struct Prepared {
+    shadow: HeaderValue,
+    enforce: HeaderValue,
+}
+
+fn full() -> u8 {
+    100
+}
+
+pub fn cohort(key: &[u8], tenant: &str, namespace: &str, session: &str) -> u8 {
+    let id = crate::backends::opaque_id(key, "prefill-rollout/v1", &[tenant, namespace, session]);
+    (u32::from_str_radix(&id[3..11], 16).expect("opaque id starts with v1. and hex") % 100) as u8
+}
+
+fn bounds() -> [u32; 3] {
+    [2048, 8192, 65536]
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Mode {
+    Off,
+    Shadow,
+    Enforce,
+}
+
+impl Default for Mode {
+    fn default() -> Self {
+        Self::Shadow
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+enum Hardware {
+    #[serde(alias = "b300")]
+    B300,
+    #[serde(rename = "6000D", alias = "6000d")]
+    Gpu6000D,
+}
+
+impl Policy {
+    pub(super) fn validate(&self) -> Result<(), String> {
+        let [s, m, l] = self.unc_bounds;
+        if !(0 < s && s < m && m < l)
+            || self.unc_tps_per_rank == 0
+            || self.block_size == 0
+            || self.max_wait_s == Some(0)
+            || self.enforce_percent > 100
+        {
+            return Err(
+                "invalid prefill_admission bounds, throughput, block size, wait or percentage"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    fn encode(&self, ranks: BTreeSet<String>) -> Option<Prepared> {
+        if ranks.is_empty() || matches!(self.mode, Mode::Off) {
+            return None;
+        }
+        let wait = self.max_wait_s.unwrap_or(match self.hardware {
+            Hardware::B300 => 60,
+            Hardware::Gpu6000D => 180,
+        });
+        let build = |enforce: bool| {
+            let value = json!({
+                "enforce": enforce, "max_wait_s":wait,
+                "unc_bounds":self.unc_bounds, "unc_tps_per_rank":self.unc_tps_per_rank,
+                "block_size":self.block_size, "ranks":ranks,
+            })
+            .to_string();
+            if value.len() > 4096 {
+                return None;
+            }
+            let mut header = HeaderValue::from_str(&value).ok()?;
+            header.set_sensitive(true);
+            Some(header)
+        };
+        Some(Prepared {
+            shadow: build(false)?,
+            enforce: build(true)?,
+        })
+    }
+
+    /// Non-selected requests still carry the full policy for shadow accounting.
+    pub fn header(&self, bucket: impl FnOnce() -> u8) -> Option<HeaderValue> {
+        let prepared = self.ready.get()?;
+        let enforce = matches!(self.mode, Mode::Enforce)
+            && (self.enforce_percent == 100
+                || self.enforce_percent > 0 && bucket() < self.enforce_percent);
+        Some(
+            if enforce {
+                &prepared.enforce
+            } else {
+                &prepared.shadow
+            }
+            .clone(),
+        )
+    }
+}
+
+fn workers(body: &[u8]) -> Option<BTreeSet<String>> {
+    let doc: Value = serde_json::from_slice(body).ok()?;
+    let mut ranks = BTreeSet::new();
+    for w in doc.get("workers")?.as_array()? {
+        if w.get("worker_type")?.as_str()? != "prefill" || !w.get("is_healthy")?.as_bool()? {
+            continue;
+        }
+        let url = w.get("url")?.as_str()?;
+        let (instance, dp) = match url.rsplit_once('@') {
+            Some((base, n)) => (base, n.parse::<u32>().ok()?),
+            None => (url, 0),
+        };
+        let parsed = url::Url::parse(instance).ok()?;
+        if !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+            || parsed.host_str().is_none()
+        {
+            return None;
+        }
+        ranks.insert(format!("{instance}@{dp}"));
+    }
+    Some(ranks)
+}
+
+fn registered(body: &[u8]) -> Option<BTreeSet<String>> {
+    let mut ranks = BTreeSet::new();
+    for line in std::str::from_utf8(body).ok()?.lines() {
+        let Some(row) = line.strip_prefix("dynamo_component_router_worker_registered{") else {
+            continue;
+        };
+        let (labels, value) = row.rsplit_once('}')?;
+        if value.split_whitespace().next()?.parse::<f64>().ok()? != 1.0 {
+            continue;
+        }
+        let field = |key: &str| {
+            labels.split(',').find_map(|s| {
+                let (k, v) = s.trim().split_once('=')?;
+                (k == key).then_some(v.trim_matches('"'))
+            })
+        };
+        if field("worker_type")? != "prefill" {
+            continue;
+        }
+        let id = field("router_worker_id")?.parse::<u64>().ok()?;
+        let dp = field("dp_rank")?.parse::<u32>().ok()?;
+        ranks.insert(format!("{id}@{dp}"));
+    }
+    Some(ranks)
+}
+
+pub async fn discover(client: &reqwest::Client, origin: &str) -> Option<BTreeSet<String>> {
+    let base = origin.trim_end_matches('/');
+    let mut resp = client.get(format!("{base}/workers")).send().await.ok()?;
+    let dynamo = resp.status() == http::StatusCode::NOT_FOUND;
+    if dynamo {
+        resp = client.get(format!("{base}/metrics")).send().await.ok()?;
+    }
+    if !resp.status().is_success() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if bytes.len() + chunk.len() > 16 * 1024 * 1024 {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if dynamo {
+        registered(&bytes)
+    } else {
+        workers(&bytes)
+    }
+}
+
+pub fn prepare(app: &App, rules: &super::Rules) {
+    for (model, binding) in &rules.backend_bindings {
+        for (origin, policy) in &binding.prefill_admission {
+            if matches!(policy.mode, Mode::Off) {
+                continue;
+            }
+            if rules.hot_backend_origins.is_some()
+                && !app
+                    .selected_origin_check
+                    .as_ref()
+                    .is_some_and(|check| check(origin).is_ok())
+            {
+                continue;
+            }
+            let (client, model, origin, policy) = (
+                app.client.clone(),
+                model.clone(),
+                origin.clone(),
+                policy.clone(),
+            );
+            tokio::spawn(async move {
+                let result =
+                    tokio::time::timeout(Duration::from_secs(3), discover(&client, &origin)).await;
+                if let Ok(Some(ranks)) = result {
+                    let count = ranks.len();
+                    if let Some(header) = policy.encode(ranks) {
+                        let _ = policy.ready.set(header);
+                        eprintln!(
+                            "prefill policy model={model} ranks={count} mode={:?} enforce_percent={}",
+                            policy.mode, policy.enforce_percent
+                        );
+                        return;
+                    }
+                }
+                eprintln!("prefill policy inactive model={model}: inventory unavailable");
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_shadow_wait_by_hardware_and_explicit_override() {
+        let mut config = json!({"hardware":"B300","unc_tps_per_rank":40000,"block_size":16});
+        let encode = |value: &Value| {
+            let policy: Policy = serde_json::from_value(value.clone()).unwrap();
+            policy.validate().unwrap();
+            assert!(policy.header(|| 0).is_none());
+            assert!(policy.encode(BTreeSet::new()).is_none());
+            let ready = policy.encode(BTreeSet::from(["p@0".to_owned()]))?;
+            policy.ready.set(ready).unwrap();
+            policy.header(|| 0).map(|h| {
+                assert!(h.is_sensitive());
+                serde_json::from_slice::<Value>(h.as_bytes()).unwrap()
+            })
+        };
+        let shadow = encode(&config).unwrap();
+        assert_eq!(shadow["max_wait_s"], 60);
+        assert_eq!(shadow["unc_bounds"], json!([2048, 8192, 65536]));
+        assert_eq!(shadow["enforce"], false);
+        config["hardware"] = json!("6000D");
+        config["mode"] = json!("enforce");
+        assert_eq!(encode(&config).unwrap()["max_wait_s"], 180);
+        config["max_wait_s"] = json!(45);
+        assert_eq!(encode(&config).unwrap()["max_wait_s"], 45);
+        assert_eq!(encode(&config).unwrap()["enforce"], true);
+        config["mode"] = json!("off");
+        assert!(encode(&config).is_none());
+    }
+
+    #[test]
+    fn rollout_is_sticky_and_other_sessions_still_get_shadow_headers() {
+        let value = json!({"hardware":"B300","unc_tps_per_rank":40000,"block_size":16,
+                          "mode":"enforce","enforce_percent":10});
+        let mut policy: Policy = serde_json::from_value(value).unwrap();
+        policy
+            .ready
+            .set(policy.encode(BTreeSet::from(["p@0".into()])).unwrap())
+            .unwrap();
+        let header = |p: &Policy, n| {
+            serde_json::from_slice::<Value>(p.header(|| n).unwrap().as_bytes()).unwrap()
+        };
+        assert_eq!(header(&policy, 9)["enforce"], true);
+        let mut outside = header(&policy, 10);
+        assert_eq!(outside["enforce"], false);
+        outside["enforce"] = json!(true);
+        assert_eq!(outside, header(&policy, 9));
+        let bin = cohort(b"key", "tenant", "ns", "s1");
+        assert_eq!(bin, cohort(b"key", "tenant", "ns", "s1"));
+        policy.enforce_percent = 0;
+        assert_eq!(header(&policy, 0)["enforce"], false);
+        policy.enforce_percent = 100;
+        assert_eq!(header(&policy, 99)["enforce"], true);
+        policy.mode = Mode::Shadow;
+        assert_eq!(header(&policy, 0)["enforce"], false);
+    }
+
+    #[test]
+    fn split_only_when_requested_and_only_across_reviewed_router_origins() {
+        use crate::config::Rules;
+        let model = "kimi-k3.1-pro";
+        let mut doc: Value = serde_json::from_str(include_str!(
+            "../../../../configs/backend-bindings.loopback.json"
+        ))
+        .unwrap();
+        let origins = ["http://127.0.0.1:18101", "http://127.0.0.1:18102"];
+        doc["model_routes"][model] = json!(origins);
+        let mut rules: Rules = serde_json::from_value(doc).unwrap();
+        rules.validate().unwrap();
+        let routes = |r: &Rules| {
+            (0..100)
+                .map(|i| {
+                    let id = format!("id-{i}");
+                    let key = r.backend_bindings[model].route_key(None, &id);
+                    r.route(model, key, "").to_owned()
+                })
+                .collect::<BTreeSet<_>>()
+        };
+        assert_eq!(routes(&rules).len(), 1);
+        rules
+            .backend_bindings
+            .get_mut(model)
+            .unwrap()
+            .route_by_request = true;
+        rules.validate().unwrap();
+        assert_eq!(routes(&rules), BTreeSet::from(origins.map(String::from)));
+        rules.model_routes[model] = json!([origins[0], origins[0]]);
+        assert!(rules.validate().is_err());
+        rules.model_routes[model] = json!(origins);
+        rules
+            .backend_bindings
+            .get_mut(model)
+            .unwrap()
+            .prefill_admission
+            .insert(
+                "http://127.0.0.1:18103".into(),
+                serde_json::from_value(
+                    json!({"hardware":"B300","unc_tps_per_rank":100,"block_size":16}),
+                )
+                .unwrap(),
+            );
+        assert!(rules.validate().is_err());
+    }
+
+    #[test]
+    fn reject_invalid_policy_before_install() {
+        for (name, v) in [
+            ("block_size", json!(0)),
+            ("enforce_percent", json!(101)),
+            ("unc_tps_per_rank", json!(0)),
+            ("unc_bounds", json!([1, 1, 2])),
+            ("max_wait_s", json!(0)),
+            ("mode", json!("enabled")),
+            ("max_wait", json!(17)),
+        ] {
+            let mut item = json!({"hardware":"B300","unc_tps_per_rank":40000,"block_size":16});
+            item[name] = v;
+            assert!(
+                !serde_json::from_value::<Policy>(item).is_ok_and(|p| p.validate().is_ok()),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn count_dp_suffix_once_and_unqualified_dcp_once_per_instance() {
+        let data = br#"{"workers":[
+            {"worker_type":"prefill","url":"http://dcp-a:1","is_healthy":true},
+            {"worker_type":"prefill","url":"http://dcp-b:1","is_healthy":true},
+            {"worker_type":"prefill","url":"http://dp:1@0","is_healthy":true},
+            {"worker_type":"prefill","url":"http://dp:1@1","is_healthy":true},
+            {"worker_type":"prefill","url":"http://dp:1@1","is_healthy":true},
+            {"worker_type":"prefill","url":"http://dp:1@2","is_healthy":false},
+            {"worker_type":"decode","url":"http://d:1","is_healthy":true}
+        ]}"#;
+        let ranks = workers(data).unwrap();
+        assert_eq!(ranks.len(), 4);
+        assert!(ranks.contains("http://dcp-a:1@0"));
+        assert!(ranks.contains("http://dp:1@1"));
+    }
+
+    #[test]
+    fn only_registered_dynamo_prefill_ranks() {
+        let data=br#"dynamo_component_router_worker_registered{router_worker_id="7",dp_rank="0",worker_type="prefill"} 1
+dynamo_component_router_worker_registered{worker_type="prefill",dp_rank="0",router_worker_id="7"} 1
+dynamo_component_router_worker_registered{worker_type="prefill",dp_rank="1",router_worker_id="7"} 1.0
+dynamo_component_router_worker_registered{worker_type="prefill",dp_rank="1",router_worker_id="9"} 0
+dynamo_component_router_worker_registered{worker_type="decode",router_worker_id="1"} 1"#;
+        assert_eq!(
+            registered(data).unwrap(),
+            BTreeSet::from(["7@0".into(), "7@1".into()])
+        );
+    }
+}

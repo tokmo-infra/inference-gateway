@@ -813,6 +813,7 @@ async fn run(
     // the complete listener set and its ownership checks have succeeded.
     start_diagnostics(&mut app, unified, candidate.is_some())?;
     let app = Arc::new(app);
+    tokmo_gateway::config::prefill::prepare(&app, &app.rules.load());
     let reload = app.clone();
     let reload_policy = candidate.clone();
     let h = health.clone();
@@ -824,7 +825,10 @@ async fn run(
                 forwarding_path(),
                 rules_loaded,
                 move |path| load_rules(path, reload_policy.as_deref()),
-                |r| reload.rules.store(Arc::new(r)),
+                |r| {
+                    tokmo_gateway::config::prefill::prepare(&reload, &r);
+                    reload.rules.store(Arc::new(r));
+                },
             )
             .await;
     });

@@ -1590,9 +1590,10 @@ async fn process_inner(
                 (!legacy_cache).then_some(tenant),
             );
         }
+        let route_key = binding.route_key(bound.session.as_deref(), &obs.id);
         let up = forward
             .map_or_else(
-                || rules.route(&model, bound.session.as_deref().unwrap_or(""), ""),
+                || rules.route(&model, route_key, ""),
                 |(_, entry)| entry.origin.as_str(),
             )
             .to_owned();
@@ -1656,6 +1657,18 @@ async fn process_inner(
             .insert("accept", HeaderValue::from_static("application/json"));
     }
     let has_media = has_media || (app.bandwidth.is_some() && api==Api::Responses && media::has_payload(binding.contract(&model),&body,api,ds41_responses));
+    if !has_media && let Some(policy) = binding.prefill_admission.get(&up) {
+        let value = policy.header(|| {
+            let name = binding.session_affinity_header.as_deref().unwrap_or("x-session-id");
+            let session = backends::logical_session_key(&parts.headers, Some(name)).ok().flatten();
+            crate::config::prefill::cohort(
+                &app.key, tenant, &binding.namespace, session.as_deref().unwrap_or(&obs.id),
+            )
+        });
+        if let Some(value) = value {
+            bound.headers.insert(crate::config::prefill::HEADER, value);
+        }
+    }
     let upstream = Dispatch {
         up: &up,
         path,

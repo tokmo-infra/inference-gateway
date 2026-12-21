@@ -64,6 +64,12 @@ pub struct MediaInputs {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Binding {
+    /// Spread requests over independent Router pools using the Shim request ID.
+    #[serde(default)]
+    pub route_by_request: bool,
+    /// Exact upstream origin -> opt-in prefill admission. Omit for legacy behavior.
+    #[serde(default)]
+    pub prefill_admission: std::collections::BTreeMap<String, prefill::Policy>,
     pub model_contract: Option<crate::models::Model>,
     #[serde(default)]
     pub parameter_policy: rewrites::ParameterPolicy,
@@ -127,7 +133,13 @@ pub struct Binding {
     pub responses_effort_in_template: bool,
 }
 
+pub mod prefill;
+
 impl Binding {
+    pub fn route_key<'a>(&self, session: Option<&'a str>, request_id: &'a str) -> &'a str {
+        if self.route_by_request { request_id } else { session.unwrap_or("") }
+    }
+
     pub fn protocol_compat(&self) -> bool {
         self.protocol_compat.unwrap_or(true)
     }
@@ -443,6 +455,17 @@ impl Rules {
             };
             if urls.is_empty() {
                 return Err("empty upstream pool".into());
+            }
+            if binding.route_by_request && (binding.target != Target::Router
+                || urls.iter().collect::<HashSet<_>>().len() != urls.len())
+            {
+                return Err("route_by_request requires distinct router-contract origins".into());
+            }
+            for (origin, policy) in &binding.prefill_admission {
+                if !urls.contains(&origin.as_str()) {
+                    return Err(format!("prefill_admission origin is not a route for {model}"));
+                }
+                policy.validate()?;
             }
             for url in urls {
                 let parsed = url::Url::parse(url).map_err(|_| "invalid upstream URL")?;

@@ -8,17 +8,17 @@ use std::{
     process::ExitCode,
 };
 use tokio::signal::unix::{SignalKind, signal};
+use tokmo_gateway::history::DEFAULT_CAPACITY;
 use tokmo_gateway::history::unix::{Authority, Config, Init};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
-const CAPACITY: u64 = 96 * 1024 * 1024 * 1024;
 const USAGE: &str = "usage: tokmo-history-authority {init|serve}\n\
   init   create a fresh history directory once; exit after durable initialization\n\
   serve  require an existing initialized directory; drain on SIGTERM or SIGINT\n\
   environment: SHIM_HISTORY_AUTHORITY_SOCKET, SHIM_HISTORY_DIR, SHIM_HISTORY_NODE,\n\
   SHIM_HISTORY_CLUSTER_KEY_FILE, SHIM_HISTORY_IDENTITY (default signed),\n\
   SHIM_HISTORY_IDENTITY_KEY_FILE (required for signed),\n\
-  SHIM_HISTORY_AUTHORITY_CAPACITY_BYTES (optional, default 96 GiB)";
+  SHIM_HISTORY_AUTHORITY_CAPACITY_BYTES (optional, default 36 GiB)";
 
 fn path(name: &str) -> Result<PathBuf, Error> {
     let path = PathBuf::from(env::var_os(name).ok_or_else(|| format!("missing {name}"))?);
@@ -62,7 +62,7 @@ fn config(init: Init) -> Result<Config, Error> {
         Ok(s) => s
             .parse()
             .map_err(|_| "invalid SHIM_HISTORY_AUTHORITY_CAPACITY_BYTES")?,
-        Err(env::VarError::NotPresent) => CAPACITY,
+        Err(env::VarError::NotPresent) => DEFAULT_CAPACITY,
         Err(e) => return Err(e.into()),
     };
     Ok(Config {

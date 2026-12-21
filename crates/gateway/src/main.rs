@@ -594,7 +594,7 @@ async fn run(
             None => Cluster::new(
                 PathBuf::from(env("SHIM_HISTORY_DIR", "/var/lib/shim-history")),
                 node, cluster_key, identity, peer_node, peer_url, client(2)?,
-                96 * 1024 * 1024 * 1024, prefer_local,
+                tokmo_gateway::history::DEFAULT_CAPACITY, prefer_local,
             ).await?,
         };
         Some(cluster.with_strict_local(placement == "strict-local"))
@@ -876,12 +876,15 @@ async fn run(
     if let Some(cluster) = app.history.as_ref().filter(|_| inline_history) {
         let cluster = Arc::downgrade(cluster);
         background.spawn(async move {
+            use tokmo_gateway::history::{MAINTENANCE_IDLE, MAINTENANCE_STEP};
+            let mut delay = MAINTENANCE_IDLE;
             loop {
-                tokio::time::sleep(Duration::from_secs(30)).await;
-                let Some(cluster) = cluster.upgrade() else {
-                    break;
+                tokio::time::sleep(delay).await;
+                let Some(cluster) = cluster.upgrade() else { break };
+                delay = match cluster.local_call("cleanup", vec![]).await {
+                    Ok(serde_json::Value::Bool(true)) => MAINTENANCE_STEP,
+                    _ => MAINTENANCE_IDLE,
                 };
-                let _ = cluster.local_call("cleanup", vec![]).await;
             }
         });
     }

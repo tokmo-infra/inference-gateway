@@ -92,6 +92,7 @@ impl Job {
 #[derive(Default)]
 pub struct Pool {
     jobs: HashMap<String, Arc<Job>>,
+    finished: std::collections::BTreeSet<(Instant, String)>,
     content: HashMap<String, String>,
     lookup: HashMap<String, String>,
     queue: VecDeque<Arc<Job>>,
@@ -111,34 +112,28 @@ impl Pool {
         self.count(k);
         Error(if kimi { 429 } else { 503 }, "media_queue_full")
     }
-    fn forget(&mut self, id: &str) {
-        if let Some(j) = self.jobs.remove(id) {
-            for (map, key) in [
-                (&mut self.lookup, &j.data.wire),
-                (&mut self.content, &j.data.content),
-            ] {
-                if map.get(key).is_some_and(|v| v == id) {
-                    map.remove(key);
-                }
-            }
+    fn detach(&mut self, id: &str) -> Option<Arc<Job>> {
+        let j = self.jobs.remove(id)?;
+        if let Some((time, _)) = j.result.get() {
+            self.finished.remove(&(*time, j.id.clone()));
         }
+        for (map, key) in [(&mut self.lookup, &j.data.wire), (&mut self.content, &j.data.content)] {
+            if map.get(key).is_some_and(|v| v == id) { map.remove(key); }
+        }
+        Some(j)
     }
-    fn reap(&mut self) {
-        let stale: Vec<_> = self
-            .jobs
-            .values()
-            .filter(|j| {
-                j.expired()
-                    || matches!(
-                        j.result.get(),
-                        Some((_, Err(Error(_, "media_spool_unavailable"))))
-                    )
-            })
-            .map(|j| j.id.clone())
-            .collect();
-        for id in stale {
-            self.forget(&id)
+    fn forget(&mut self, id: &str) {
+        self.detach(id);
+    }
+    fn reap(&mut self) -> Vec<Arc<Job>> {
+        let mut retired = Vec::new();
+        while retired.len() < 32 && self.finished.first().is_some_and(|(t, _)| {
+            t.elapsed() >= Duration::from_secs(60)
+        }) {
+            let (_, id) = self.finished.pop_first().unwrap();
+            if let Some(job) = self.detach(&id) { retired.push(job); }
         }
+        retired
     }
     pub fn find(&mut self, key: &str, lookup: bool) -> Option<Arc<Job>> {
         let id = if lookup { self.lookup.get(key)? } else { key };
@@ -165,28 +160,18 @@ impl Pool {
         self.count("reused");
         Some(j.ack())
     }
-    fn room(&mut self, s: &Service, delta: u64, kimi: bool) -> Result<(), Error> {
-        let full =
-            |p: &Pool| s.spool.bytes.load(Relaxed) + delta > s.limits.spool || p.jobs.len() >= 2048;
-        if full(self) {
-            let mut old: Vec<_> = self
-                .jobs
-                .values()
-                .filter_map(|j| {
-                    let (t, _) = j.result.get()?;
-                    (Arc::strong_count(j) == 1
-                        && j.issued.lock().unwrap().elapsed() >= Duration::from_secs(2))
-                    .then(|| (*t, j.id.clone()))
-                })
-                .collect();
-            old.sort_unstable();
-            for (_, id) in old {
-                self.forget(&id);
-                if !full(self) {
-                    break;
-                }
-            }
+    fn cold(&mut self, s: &Service, delta: u64) -> Option<Arc<Job>> {
+        if s.spool.bytes.load(Relaxed) + delta <= s.limits.spool && self.jobs.len() < 2048 {
+            return None;
         }
+        let id = self.finished.iter().find_map(|(_, id)| {
+            let j = self.jobs.get(id)?;
+            (Arc::strong_count(j) == 1 && j.issued.lock().unwrap().elapsed() >= Duration::from_secs(2))
+                .then(|| id.clone())
+        })?;
+        self.detach(&id)
+    }
+    fn room(&mut self, s: &Service, delta: u64, kimi: bool) -> Result<(), Error> {
         if s.spool.pending() != 0 {
             return Err(SPOOL);
         }
@@ -206,7 +191,13 @@ impl Pool {
             Err(Error(429 | 503 | 504, _)) => "timeout",
             _ => "bad",
         });
+        let failed_spool = matches!(&res, Err(Error(_, "media_spool_unavailable")));
         let _ = j.result.set((now, res));
+        if failed_spool {
+            self.forget(&j.id);
+        } else {
+            self.finished.insert((now, j.id.clone()));
+        }
         j.done.notify_waiters();
     }
 }
@@ -262,14 +253,16 @@ impl Service {
         l.workers + if kimi { l.queue.max(l.workers * 2) } else { l.queue }
     }
     pub fn admit(&self, ctx: &Context, n: u64) -> Result<(Admission<'_>, Allocation), Error> {
-        let mut p = self.pool.lock().unwrap();
-        p.reap();
-        if self.spool.pending() != 0 {
-            return Err(SPOOL);
-        }
-        if self.uploading.load(Relaxed) + p.running + p.queue.len() >= self.limit(ctx.kimi()) {
-            return Err(p.busy("busy_admission", ctx.kimi()));
-        }
+        let mut p = loop {
+            let mut p = self.pool.lock().unwrap();
+            if self.spool.pending() != 0 { return Err(SPOOL); }
+            if self.uploading.load(Relaxed) + p.running + p.queue.len() >= self.limit(ctx.kimi()) {
+                return Err(p.busy("busy_admission", ctx.kimi()));
+            }
+            let Some(cold) = p.cold(self, n) else { break p };
+            drop(p);
+            drop(cold);
+        };
         p.room(self, n, ctx.kimi())?;
         let dir = self.spool.allocate(n)?;
         self.uploading.fetch_add(1, Relaxed);
@@ -305,50 +298,63 @@ impl Service {
         lease: Option<Lease>,
     ) -> Result<Response, Error> {
         let mut p = self.pool.lock().unwrap();
-        if let Some(r) = p.reuse(&data) {
-            return Ok(r);
-        }
         let kimi = ctx.kimi();
-        if !ctx.image()
-            && let Some(old) = p.jobs.get(&data.content)
-        {
-            if Arc::strong_count(old) > 1 {
-                return Err(p.busy("busy_jobs", kimi));
-            }
-            p.forget(&data.content);
-        }
-        let mut restored = None;
-        let src = dir.path.join("src");
-        let out = dir.path.join("out");
-        if let Some(l) = lease
-            && !l.generation.expired()
-        {
-            let size = if l.receipt { data.size } else { l.size };
-            if p.room(self, size.saturating_sub(dir.size()), kimi).is_ok()
-                && fs::hard_link(if l.receipt { &src } else { &l.path }, &out).is_ok()
+        let mut lease = lease;
+        // Dropping a detached job may unlink a directory. Recheck deduplication
+        // and all reservations after yielding the pool to another submission.
+        let (restored, decode) = loop {
+            if let Some(r) = p.reuse(&data) { return Ok(r); }
+            if !ctx.image()
+                && let Some(old) = p.jobs.get(&data.content)
             {
-                fs::remove_file(&src)?;
-                dir.resize(size);
-                restored = Some(Output::new(
-                    &out,
-                    l.mime.clone(),
-                    l.changed,
-                    size,
-                    ctx.image(),
-                    Some(l.generation.clone()),
-                )?);
+                if Arc::strong_count(old) > 1 {
+                    return Err(p.busy("busy_jobs", kimi));
+                }
+                p.forget(&data.content);
             }
-        }
-        let decode = if restored.is_none() {
+            let src = dir.path.join("src");
+            let out = dir.path.join("out");
+            if let Some(l) = &lease
+                && !l.generation.expired()
+            {
+                let size = if l.receipt { data.size } else { l.size };
+                let delta = size.saturating_sub(dir.size());
+                if let Some(cold) = p.cold(self, delta) {
+                    drop(p);
+                    drop(cold);
+                    p = self.pool.lock().unwrap();
+                    continue;
+                }
+                if p.room(self, delta, kimi).is_ok()
+                    && fs::hard_link(if l.receipt { &src } else { &l.path }, &out).is_ok()
+                {
+                    fs::remove_file(&src)?;
+                    dir.resize(size);
+                    break (Some(Output::new(
+                        &out,
+                        l.mime.clone(),
+                        l.changed,
+                        size,
+                        ctx.image(),
+                        Some(l.generation.clone()),
+                    )?), 0);
+                }
+                lease = None;
+            }
             if p.running + p.queue.len() >= self.limit(kimi) {
                 return Err(p.busy("busy_admission", kimi));
             }
             let (n, d) = ctx.budgets(&data, self.limits.decode, dir.size())?;
-            p.room(self, n.saturating_sub(dir.size()), kimi)?;
+            let delta = n.saturating_sub(dir.size());
+            if let Some(cold) = p.cold(self, delta) {
+                drop(p);
+                drop(cold);
+                p = self.pool.lock().unwrap();
+                continue;
+            }
+            p.room(self, delta, kimi)?;
             dir.resize(n);
-            d
-        } else {
-            0
+            break (None, d);
         };
         data.discard_probe();
         let id = if ctx.image() {
@@ -452,8 +458,11 @@ impl Service {
                     }
                     Error(if j.ctx.kimi() { 429 } else { 503 }, "media_queue_timeout")
                 };
-                let e = j.dir.settle(false).err().map_or(error, |_| SPOOL);
-                p.finish(&j, Err(e));
+                let service = self.clone();
+                tasks.spawn_blocking(move || {
+                    let e = j.dir.settle(false).err().map_or(error, |_| SPOOL);
+                    service.pool.lock().unwrap().finish(&j, Err(e));
+                });
                 continue;
             }
             if p.running >= self.limits.workers || p.decode + j.decode > self.limits.decode {
@@ -480,7 +489,8 @@ impl Service {
     }
     pub async fn dispatch(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
         let mut tasks = JoinSet::new();
-        let mut sweep = tokio::time::interval(Duration::from_secs(1));
+        let mut sweep = tokio::time::interval(Duration::from_millis(250));
+        sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let wake = self.schedule(&mut tasks, &stop);
             if *stop.borrow() {
@@ -492,8 +502,14 @@ impl Service {
                 _ = stop.changed() => {},
                 _ = tokio::time::sleep_until(wake.into()) => {},
                 _ = sweep.tick() => {
-                    self.spool.retry();
-                    self.pool.lock().unwrap().reap();
+                    let retired = self.pool.lock().unwrap().reap();
+                    if !retired.is_empty() || self.spool.pending() != 0 {
+                        let spool = self.spool.clone();
+                        tasks.spawn_blocking(move || {
+                            spool.retry();
+                            drop(retired);
+                        });
+                    }
                 },
                 Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
             }

@@ -15,8 +15,12 @@ use std::{
 use tokio::sync::Semaphore;
 pub(crate) mod conversation_retry;
 mod conversations;
+mod retention;
 pub mod events;
 pub mod unix;
+pub const DEFAULT_CAPACITY: u64 = 36 << 30;
+pub const MAINTENANCE_IDLE: Duration = Duration::from_secs(1);
+pub const MAINTENANCE_STEP: Duration = Duration::from_millis(10);
 pub const MAX_HISTORY: usize = 128 * 1024 * 1024;
 
 // Keep the transport ceiling identical on both ends of the authority socket.
@@ -158,17 +162,17 @@ pub struct LocalHistory {
     db: Connection,
     lock: File,
     directory: PathBuf,
-    ttl: f64,
+    retention: retention::Policy,
     exclusive: bool,
 }
 impl LocalHistory {
-    pub fn open(path: &Path, capacity: u64, ttl: f64) -> Result<Self> {
-        Self::open_inner(path, capacity, ttl, false, true)
+    // Retain the public constructor for existing embedders; roots now use capacity retention.
+    pub fn open(path: &Path, capacity: u64, _legacy_ttl: f64) -> Result<Self> {
+        Self::open_inner(path, capacity, false, true)
     }
     fn open_inner(
         path: &Path,
         capacity: u64,
-        ttl: f64,
         exclusive: bool,
         create: bool,
     ) -> Result<Self> {
@@ -246,6 +250,7 @@ impl LocalHistory {
             conversations::init(&db)?;
             conversation_retry::init(&db)?;
         }
+        retention::adopt_live_roots(&db)?;
         if !exclusive {
             FileExt::unlock(&lock).or_unavailable()?;
         }
@@ -253,11 +258,19 @@ impl LocalHistory {
             db,
             lock,
             directory: path.to_owned(),
-            ttl,
+            retention: retention::Policy::default(),
             exclusive,
         })
     }
     pub fn dispatch(&mut self, op: &str, args: &[Value]) -> Result<Value> {
+        if op == "cleanup" {
+            if !self.exclusive && FileExt::try_lock_exclusive(&self.lock).is_err() {
+                return Ok(Value::Bool(true)); // another gateway has foreground work
+            }
+            let result = self.maintain();
+            if !self.exclusive { FileExt::unlock(&self.lock).or_unavailable()?; }
+            return result.map(Value::Bool);
+        }
         self.locked(|local| local.operation(op, args))
     }
     fn locked<T>(&mut self, run: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
@@ -268,12 +281,6 @@ impl LocalHistory {
         result.and_then(|v| unlock.map(|_| v))
     }
     fn operation(&mut self, op: &str, args: &[Value]) -> Result<Value> {
-        if op == "cleanup" {
-            let wall = now();
-            self.db.execute("DELETE FROM sessions WHERE root IN (SELECT root FROM sessions WHERE expires<=? LIMIT 8)",[wall])?;
-            if self.exclusive || cfg!(test) { self.cleanup_conversations(wall)?; }
-            return Ok(Value::Null);
-        }
         if args.len() < 3 {
             return Err(missing());
         }
@@ -282,17 +289,7 @@ impl LocalHistory {
         let scope = args[1].as_str().ok_or_else(missing)?;
         let model = args[2].as_str().ok_or_else(missing)?;
         match op {
-            "room" => {
-                let query = |key: &str| {
-                    self.db
-                        .query_row(&format!("PRAGMA {key}"), [], |r| r.get::<_, i64>(0))
-                        .map_err(ApiError::from)
-                };
-                let free = (query("max_page_count")? - query("page_count")?
-                    + query("freelist_count")?)
-                    * query("page_size")?;
-                Ok(json!(free >= (limits().bytes.min(64 << 20) + 1024 * 1024) as i64))
-            }
+            "room" => Ok(json!(retention::can_allocate(&self.db)?)),
             "read" => {
                 let found = self
                     .db
@@ -337,6 +334,11 @@ impl LocalHistory {
                         all.extend(serde_json::from_slice::<Vec<Value>>(&part).or_unavailable()?);
                     }
                 }
+                // Refresh only after validating the requested turn and all its ancestors.
+                self.db.execute(
+                    "UPDATE sessions SET expires=? WHERE root=?",
+                    params![retention::stamp(), root],
+                )?;
                 Ok(Value::Array(all))
             }
             "write" => {
@@ -355,22 +357,29 @@ impl LocalHistory {
                 if size > limits().bytes {
                     return Err(too_large());
                 }
-                self.db.execute("DELETE FROM sessions WHERE root IN (SELECT root FROM sessions WHERE expires<=? LIMIT 8)",[now()])?;
                 let tx = self.db.transaction()?;
                 let wall = now();
                 if let Some(parent) = parent {
-                    let bytes=tx.query_row("SELECT bytes FROM sessions JOIN turns USING(root) WHERE root=? AND scope=? AND model=? AND expires>? AND id=?",params![root,scope,model,wall,parent],|r|r.get::<_,i64>(0)).optional()?.ok_or_else(missing)?;
+                    let bytes = tx.query_row(
+                        "SELECT bytes FROM sessions JOIN turns USING(root)
+                         WHERE root=? AND scope=? AND model=? AND expires>? AND id=?",
+                        params![root, scope, model, wall, parent],
+                        |r| r.get::<_, i64>(0),
+                    ).optional()?.ok_or_else(missing)?;
                     if bytes + size as i64 > limits().bytes as i64 {
                         return Err(too_large());
                     }
+                }
+                let used = retention::stamp();
+                if parent.is_some() {
                     tx.execute(
                         "UPDATE sessions SET expires=?,bytes=bytes+? WHERE root=?",
-                        params![wall + self.ttl, size as i64, root],
+                        params![used, size as i64, root],
                     )?;
                 } else {
                     tx.execute(
                         "INSERT INTO sessions VALUES(?,?,?,?,?)",
-                        params![root, scope, model, wall + self.ttl, size as i64],
+                        params![root, scope, model, used, size as i64],
                     )?;
                 }
                 tx.execute(
@@ -467,7 +476,7 @@ impl Cluster {
     ) -> Result<Arc<Self>> {
         Self::validate_config(&node, &key, peer_node.as_deref(), peer_url.as_deref())?;
         let local =
-            tokio::task::spawn_blocking(move || LocalHistory::open(&directory, capacity, 86400.))
+            tokio::task::spawn_blocking(move || LocalHistory::open_inner(&directory, capacity, false, true))
                 .await
                 .or_unavailable()??;
         Ok(Arc::new(Self {
@@ -563,7 +572,13 @@ impl Cluster {
             Storage::Inline(local) => local.clone(),
         };
         let op = op.to_owned();
-        tokio::task::spawn_blocking(move || local.lock().or_unavailable()?.dispatch(&op, &args))
+        tokio::task::spawn_blocking(move || {
+            if op == "cleanup" {
+                let Ok(mut local) = local.try_lock() else { return Ok(Value::Bool(true)) };
+                return local.dispatch(&op, &args);
+            }
+            local.lock().or_unavailable()?.dispatch(&op, &args)
+        })
             .await
             .or_unavailable()?
     }

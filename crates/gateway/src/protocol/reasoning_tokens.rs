@@ -21,7 +21,8 @@ use std::{
 type Result<T> = std::result::Result<T, ApiError>;
 const INCLUDE: &str = "reasoning.encrypted_content";
 const PREFIX: &str = "shim-r1.";
-const TTL: u64 = 24 * 60 * 60;
+// Keep the authenticated v1 deadline field readable by both gateway slots.
+const NO_EXPIRY: u64 = u64::MAX;
 const MAX_ITEM: usize = 4 * 1024 * 1024;
 const MAX_ISSUED_BYTES: usize = 32 * 1024 * 1024;
 const NONCE: usize = 12;
@@ -183,7 +184,7 @@ fn reject(reason: &AtomicU64) -> ApiError {
     reason.fetch_add(1, Relaxed);
     ApiError::invalid(
         "input.encrypted_content",
-        "Invalid, expired or out-of-scope encrypted reasoning content.",
+        "Invalid or out-of-scope encrypted reasoning content.",
     )
 }
 
@@ -239,16 +240,16 @@ impl Session {
         ds41_renderer: bool,
     ) -> Result<()> {
         let mut count = 0;
-
+        let now = seconds()?;
         for k in ["input", "previous_input_messages"] {
             let Some(xs) = body.get_mut(k).and_then(Value::as_array_mut) else {
                 continue;
             };
+            let mut expired = false;
             for item in xs
                 .iter_mut()
                 .filter(|x| x["type"] == "reasoning" && !x["encrypted_content"].is_null())
             {
-                count += 1;
                 let token = item["encrypted_content"]
                     .as_str()
                     .ok_or_else(|| reject(&self.counters.malformed))?;
@@ -257,11 +258,22 @@ impl Session {
                     .filter(|id| valid_id(id, 128))
                     .ok_or_else(|| reject(&self.counters.malformed))?;
                 reservation.grow(token.len().saturating_mul(2).saturating_add(256))?;
-                let content = self.open(id, token, seconds()?)?;
+                let Some(content) = self.open(id, token, now)? else {
+                    expired = true;
+                    continue;
+                };
+                count += 1;
                 let map = item.as_object_mut().ok_or_else(|| reject(&self.counters.malformed))?;
                 map.remove("encrypted_content");
                 map.insert("content".into(), content);
                 map.insert("summary".into(), json!([]));
+            }
+            if expired {
+                // Only authenticated, expired legacy items still have ciphertext here.
+                xs.retain(|x| x["type"] != "reasoning" || x["encrypted_content"].is_null());
+                if xs.is_empty() {
+                    return Err(ApiError::invalid(k, "Resend the conversation messages in input."));
+                }
             }
         }
         if count != 0 && ds41_renderer {
@@ -284,7 +296,7 @@ impl Session {
         Ok(())
     }
 
-    fn open(&self, id: &str, token: &str, now: u64) -> Result<Value> {
+    fn open(&self, id: &str, token: &str, now: u64) -> Result<Option<Value>> {
         if token.len() > 2 * MAX_ITEM {
             return Err(ApiError::size_limit("input.encrypted_content", "reasoning_item_too_large", "Encrypted reasoning item exceeds the per-item size limit."));
         }
@@ -303,8 +315,10 @@ impl Session {
             )
             .map_err(|_| reject(&self.counters.authentication))?;
         let (expiration, content) = plaintext.split_at_checked(8).ok_or_else(|| reject(&self.counters.malformed))?;
-        if u64::from_be_bytes(expiration.try_into().unwrap()) <= now {
-            return Err(reject(&self.counters.expired));
+        let deadline = u64::from_be_bytes(expiration.try_into().unwrap());
+        if deadline != NO_EXPIRY && deadline <= now {
+            self.counters.expired.fetch_add(1, Relaxed);
+            return Ok(None);
         }
         if content.len() > MAX_ITEM {
             return Err(reject(&self.counters.malformed));
@@ -314,7 +328,7 @@ impl Session {
             return Err(reject(&self.counters.malformed));
         }
         self.counters.opened.fetch_add(1, Relaxed);
-        Ok(content)
+        Ok(Some(content))
     }
 
     pub fn buffered(&self) -> usize {
@@ -322,12 +336,12 @@ impl Session {
     }
 
     fn item(&mut self, item: &mut Value, complete: bool) -> Result<()> {
-        self.project_item(item, complete).inspect_err(|_| {
+        self.project_item(item, complete, NO_EXPIRY).inspect_err(|_| {
             self.counters.issue_error.fetch_add(1, Relaxed);
         })
     }
 
-    fn project_item(&mut self, item: &mut Value, complete: bool) -> Result<()> {
+    fn project_item(&mut self, item: &mut Value, complete: bool, deadline: u64) -> Result<()> {
         if item["type"] != "reasoning" {
             return Ok(());
         }
@@ -357,7 +371,7 @@ impl Session {
             SystemRandom::new()
                 .fill(&mut nonce)
                 .map_err(|_| ApiError::backend())?;
-            let mut bytes = (seconds()? + TTL).to_be_bytes().to_vec();
+            let mut bytes = deadline.to_be_bytes().to_vec();
             bytes.extend(content);
             self.keys.keys[key_id]
                 .seal_in_place_append_tag(
@@ -462,6 +476,30 @@ mod tests {
     }
 
     #[test]
+    fn expired_legacy_item_is_omitted_only_after_authentication() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let cfg = json!({"active":"a","keys":{"a":B64.encode([7;32])}});
+        std::fs::write(file.path(), cfg.to_string()).unwrap();
+        let keys = Arc::new(Keys::load(file.path()).unwrap());
+        let mut session = keys.session("a", "m", "a", true, Arc::default()).unwrap();
+        let mut old = json!({"id":"r1","type":"reasoning","content":[{"type":"reasoning_text","text":"old"}]});
+        session.project_item(&mut old, true, 1).unwrap();
+        let mut live = json!({"id":"r2","type":"reasoning","content":[{"type":"reasoning_text","text":"live"}]});
+        session.item(&mut live, true).unwrap();
+        let msg = json!({"role":"user","content":"next"});
+        let budget = crate::transport::budget::Budget::new(1 << 20);
+        let restore = |b: &mut Value| session.restore(b, &mut budget.reservation(), true);
+        let mut body = json!({"input":[old, msg, live]});
+        restore(&mut body).unwrap();
+        assert_eq!(body["input"].as_array().unwrap().len(), 2);
+        assert_eq!(body["input"][0], msg);
+        assert_eq!(body["input"][1]["content"], live["content"]);
+        assert_eq!(restore(&mut json!({"input":[old]})).unwrap_err().status, 400);
+        old["id"] = json!("wrong");
+        assert_eq!(restore(&mut json!({"input":[old,msg]})).unwrap_err().status, 400);
+    }
+
+    #[test]
     fn model_scoped_tokens_cross_channels_but_not_models_or_policy_modes() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let mut cfg = json!({"active":"a","keys":{"a":B64.encode([7;32])}});
@@ -479,9 +517,9 @@ mod tests {
         let token = item["encrypted_content"].as_str().unwrap();
         let now = seconds().unwrap();
         let other = session(&keys, "b", "m1");
-        assert_eq!(other.open("r1", token, now).unwrap(), item["content"]);
+        assert_eq!(other.open("r1", token, now).unwrap().unwrap(), item["content"]);
         assert!(other.open("r2", token, now).is_err());
-        assert!(other.open("r1", token, now + TTL).is_err());
+        assert_eq!(other.open("r1", token, u64::MAX).unwrap().unwrap(), item["content"]);
         assert!(session(&keys, "a", "m2").open("r1", token, now).is_err());
         for bad in [json!([]), Value::Null, json!([""])] {
             cfg["callers"] = bad;

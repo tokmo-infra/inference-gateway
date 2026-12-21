@@ -427,7 +427,7 @@ impl Store {
                 return Err("history authority generation/key mismatch".into());
             }
         }
-        let db = LocalHistory::open_inner(&dir, config.capacity, 86400., true, create)?;
+        let db = LocalHistory::open_inner(&dir, config.capacity, true, create)?;
         if create {
             seal.write_all(auth.sign(b"uds-disk-generation/v1", b"").as_bytes())?;
             seal.sync_all()?;
@@ -488,24 +488,28 @@ impl Authority {
         let slots = Arc::new(Semaphore::new(SLOTS));
         let conversation_slots = Arc::new(Semaphore::new(CONVERSATION_SLOTS));
         let mut tasks = JoinSet::new();
-        let mut tick = tokio::time::interval(Duration::from_secs(30));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        tick.tick().await;
+        let tick = tokio::time::sleep(super::MAINTENANCE_IDLE);
+        tokio::pin!(tick);
+        let mut cleaning = false;
         tokio::pin!(shutdown);
         let outcome = loop {
             tokio::select! {
                 _ = &mut shutdown => break Ok(()),
-                _ = tasks.join_next(), if !tasks.is_empty() => (),
-                _ = tick.tick() => {
-                    if let Ok(slot) = slots.clone().try_acquire_owned() {
-                        let store = self.store.clone();
-                        tasks.spawn_blocking(move || {
-                            let _slot = slot;
-                            if let Ok(mut store) = store.lock() {
-                                let _ = store.db.dispatch("cleanup", &[]);
-                            }
-                        });
+                done = tasks.join_next(), if !tasks.is_empty() => {
+                    if let Some(Ok(Some(more))) = done {
+                        cleaning = false;
+                        let delay = if more { super::MAINTENANCE_STEP } else { super::MAINTENANCE_IDLE };
+                        tick.as_mut().reset(tokio::time::Instant::now() + delay);
                     }
+                }
+                _ = &mut tick, if !cleaning => {
+                    // No admission slot, no backlog of cleaners waiting on the store.
+                    cleaning = true;
+                    let store = self.store.clone();
+                    tasks.spawn_blocking(move || {
+                        let Ok(mut store) = store.try_lock() else { return Some(true) };
+                        Some(matches!(store.db.dispatch("cleanup", &[]), Ok(Value::Bool(true))))
+                    });
                 }
                 (accepted, slot) = async {
                     let slot = slots.clone().acquire_owned().await.expect("authority slots stay open");
@@ -521,6 +525,7 @@ impl Authority {
                         let conversation_slots = conversation_slots.clone();
                         tasks.spawn(async move {
                             let _ = serve_one(io, auth, store, owner, slot, conversation_slots).await;
+                            None
                         });
                     }
                 }

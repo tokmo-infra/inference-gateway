@@ -30,7 +30,8 @@ pub(super) fn init(db: &Connection) -> Result<()> {
             owner TEXT NOT NULL, fingerprint TEXT NOT NULL,
             id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
             PRIMARY KEY(owner, fingerprint)
-        ) WITHOUT ROWID;",
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS conversation_creates_id ON conversation_creates(id);",
     )
     .map_err(ApiError::from)
 }
@@ -420,29 +421,34 @@ impl LocalHistory {
         let _lease = open_lease(&self.directory, &access.id, false)?;
         Ok(())
     }
-    pub(super) fn cleanup_conversations(&self, wall: f64) -> Result<()> {
-        let ids = {
-            let mut stmt = self
-                .db
-                .prepare(
-                    "DELETE FROM conversations WHERE id IN
-                    (SELECT id FROM conversations WHERE expires<=? ORDER BY expires LIMIT 8)
-                    RETURNING id",
-            )?;
-            stmt.query_map([wall], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        // Both acquisition and cleanup hold responses.lock. After the row is
-        // gone no new holder can open its lock file. A late append still checks
-        // the DB under that lock and cannot restore the deleted row.
-        for id in ids.iter().filter(|id| valid_id(id)) {
-            match std::fs::remove_file(lease_path(&self.directory, id)) {
+    pub(super) fn cleanup_conversations(&mut self, wall: f64) -> Result<bool> {
+        let tx = self.db.transaction()?;
+        let Some(id) = tx.query_row(
+            "SELECT id FROM conversations INDEXED BY conversation_expiry
+             WHERE expires<=? ORDER BY expires LIMIT 1", [wall], |r| r.get::<_, String>(0),
+        ).optional()? else { return Ok(false) };
+        // Bound the work even for a long conversation with many retries. Mark
+        // it permanently inaccessible before removing a partial transcript.
+        tx.execute("UPDATE conversations SET expires=0 WHERE id=? AND expires<>0", [&id])?;
+        let revisions = tx.execute(
+            "DELETE FROM conversation_entries WHERE conversation_id=?1 AND revision IN
+             (SELECT revision FROM conversation_entries WHERE conversation_id=?1 LIMIT 8)", [&id],
+        )?;
+        let retries = tx.execute(
+            "DELETE FROM conversation_retries WHERE conversation_id=?1 AND digest IN
+             (SELECT digest FROM conversation_retries WHERE conversation_id=?1 LIMIT 32)", [&id],
+        )?;
+        let done = revisions < 8 && retries < 32;
+        if done { tx.execute("DELETE FROM conversations WHERE id=?", [&id])?; }
+        tx.commit()?;
+        if done && valid_id(&id) {
+            match std::fs::remove_file(lease_path(&self.directory, &id)) {
                 Ok(()) => (),
                 Err(err) if err.kind() == io::ErrorKind::NotFound => (),
                 Err(_) => return Err(unavailable()),
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     #[cfg(test)]
@@ -458,11 +464,14 @@ impl LocalHistory {
     pub(super) fn insert_keyed(&mut self, owner: &str, metadata: Value, items: Vec<Value>, fingerprint: Option<&str>) -> Result<Value> {
         let meta = serialize(&metadata, super::limits().bytes - 2 * EMPTY.len())?;
         let input = serialize(&items, super::limits().bytes - meta.len() - EMPTY.len())?;
-        self.cleanup_conversations(now())?;
         let id = format!("{ID_PREFIX}{}", uuid::Uuid::new_v4().simple());
         let tx = self.db.transaction()?;
         let wall = now();
         if let Some(key) = fingerprint {
+            // Only release this caller's expired key, leaving transcript cleanup to maintenance.
+            tx.execute("DELETE FROM conversation_creates WHERE owner=?1 AND fingerprint=?2
+                AND EXISTS(SELECT 1 FROM conversations c WHERE c.id=conversation_creates.id AND c.expires<=?3)",
+                params![owner, key, wall])?;
             let existing: Option<(String, i64, Vec<u8>, f64)> = tx.query_row(
                 "SELECT c.id,c.created_at,c.metadata,c.expires FROM conversation_creates k
                  JOIN conversations c ON c.id=k.id WHERE k.owner=? AND k.fingerprint=?",

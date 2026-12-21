@@ -1,5 +1,5 @@
-//! Worker-compatible SQLite index. Index operations are serialized, but blob
-//! syncs and reads run outside the index lock. Leases pin the exact generation.
+//! The WAL reader and the background writer never share a disk I/O lock.
+//! Leases pin a generation; retirement fences new readers before unlink.
 use super::*;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{collections::HashSet, io::Write, sync::atomic::AtomicI64};
@@ -94,7 +94,7 @@ fn valid_receipt(l: &Lease, ctx: &Context, source: Option<(&str, u64)>) -> bool 
 
 pub struct Cache {
     root: PathBuf,
-    db: Mutex<Connection>,
+    reader: Mutex<Connection>,
     _lock: File,
     capacity: u64,
     ttl: i64,
@@ -102,7 +102,9 @@ pub struct Cache {
     entries: AtomicU64,
     activity: Mutex<Activity>,
     counts: Mutex<HashMap<&'static str, u64>>,
-    writer: Mutex<()>,
+    writer: Mutex<Connection>,
+    reclaim: AtomicBool,
+    wake: Notify,
     lookups: Arc<Semaphore>,
     leases: Arc<Semaphore>,
     receipts: Arc<Semaphore>,
@@ -158,9 +160,14 @@ impl Cache {
             [],
             |r| Ok((db_bytes(r, 0)?, db_bytes(r, 1)?)),
         )?;
+        let reader = Connection::open_with_flags(
+            root.join("index-v1.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        reader.busy_timeout(Duration::ZERO)?;
         Ok(Self {
             root,
-            db: Mutex::new(db),
+            reader: Mutex::new(reader),
             _lock: lock,
             capacity: cfg.capacity,
             ttl: cfg.ttl,
@@ -168,7 +175,9 @@ impl Cache {
             entries: entries.into(),
             activity: Mutex::default(),
             counts: Mutex::default(),
-            writer: Mutex::new(()),
+            writer: Mutex::new(db),
+            reclaim: AtomicBool::new(false),
+            wake: Notify::new(),
             lookups: Arc::new(Semaphore::new(64)),
             leases: Arc::new(Semaphore::new(64)),
             receipts: Arc::new(Semaphore::new(8)),
@@ -293,10 +302,10 @@ impl Cache {
         } else {
             key.to_string()
         };
-        let db = self.db.lock().unwrap();
+        let db = self.reader.lock().unwrap();
         let row = db
             .query_row(
-                "SELECT key,mime,size,created,expires,policy,kind,changed,charge
+                "SELECT key,mime,size,created,expires,policy,kind,changed
                FROM entries WHERE key IN (?,?) AND scope=? AND profile=? AND source_mime=?
                ORDER BY key LIMIT 1",
                 params![key, internal, ctx.scope, ctx.profile, ctx.mime],
@@ -310,12 +319,11 @@ impl Cache {
                         r.get::<_, String>(5)?,
                         r.get::<_, String>(6)?,
                         r.get::<_, bool>(7)?,
-                        db_bytes(r, 8)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((stored, mime, size, created, expires, policy, kind, changed, charge)) = row
+        let Some((stored, mime, size, created, expires, policy, kind, changed)) = row
         else {
             return Ok(None);
         };
@@ -326,6 +334,7 @@ impl Cache {
         let id = (stored.clone(), created);
         let (expires, invalid) = {
             let a = self.activity.lock().unwrap();
+            if a.saving.contains(&id) { return Ok(None); }
             (
                 a.touches.get(&id).map_or(expires, |v| v.2),
                 a.invalid.contains(&id),
@@ -347,7 +356,6 @@ impl Cache {
             };
         let Some(file) = valid.then(|| open_checked(&path, size).ok()).flatten() else {
             self.invalidate(&g);
-            self.remove(&db, &id, charge, INVALID)?;
             return Ok(None);
         };
         let permit = self.leases.clone().try_acquire_owned();
@@ -397,31 +405,28 @@ impl Cache {
             || is_receipt && (f.metadata()?.len() != size || !valid_receipt(&lease, ctx, source))
         {
             self.invalidate(&lease.generation);
-            drop(lease);
-            let db = self.db.lock().unwrap();
-            self.remove(&db, &id, charge, INVALID)?;
             return Ok(None);
         }
         Ok(Some(lease))
     }
-    fn flush(&self, db: &Connection) -> Result<()> {
-        let (pending, saving) = {
+    fn flush(&self, db: &Connection) -> Result<bool> {
+        let pending = {
             let a = self.activity.lock().unwrap();
-            (a.touches.clone(), a.saving.clone())
+            a.touches.iter().filter(|(id, _)| !a.saving.contains(*id))
+                .take(64).map(|(k,v)| (k.clone(), *v)).collect::<Vec<_>>()
         };
         if pending.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
+        let more = pending.len() == 64;
         let tx = db.unchecked_transaction()?;
         let mut done = Vec::new();
         for (id, v) in pending {
-            let n = tx.execute(
+            tx.execute(
                 "UPDATE entries SET used=max(used,?),expires=? WHERE key=? AND created=? AND expires>?",
                 params![v.1, v.2, id.0, id.1, v.0],
             )?;
-            if n != 0 || !saving.contains(&id) {
-                done.push((id, v));
-            }
+            done.push((id, v));
         }
         tx.commit()?;
         let mut a = self.activity.lock().unwrap();
@@ -430,7 +435,7 @@ impl Cache {
                 a.touches.remove(&id);
             }
         }
-        Ok(())
+        Ok(more)
     }
     fn remove(
         &self,
@@ -439,10 +444,8 @@ impl Cache {
         charge: u64,
         reason: &'static str,
     ) -> Result<bool> {
-        if self.activity.lock().unwrap().pins.contains_key(id) {
-            return Ok(false);
-        }
-        // Recheck the generation under the index lock before unlinking a reused pathname.
+        // The writer serializes all changes to a pathname. A cache hit holds
+        // reader until it has registered its pin. Never wait for I/O with it held.
         if !db.query_row(
             "SELECT EXISTS(SELECT 1 FROM entries WHERE key=? AND created=?)",
             params![id.0, id.1],
@@ -450,6 +453,14 @@ impl Cache {
         )? {
             self.activity.lock().unwrap().invalid.remove(id);
             return Ok(false);
+        }
+        {
+            let _reader = self.reader.lock().unwrap();
+            let mut a = self.activity.lock().unwrap();
+            if a.pins.contains_key(id) || (reason != INVALID && a.touches.contains_key(id)) {
+                return Ok(false);
+            }
+            a.invalid.insert(id.clone());
         }
         if valid_key(id.0.strip_prefix('r').unwrap_or(&id.0)) {
             let path = self.path(&id.0);
@@ -482,53 +493,34 @@ impl Cache {
     fn low(&self) -> u64 {
         self.capacity - self.capacity.div_ceil(10)
     }
+    // One bounded batch per writer turn. A pending hit is protected until
+    // its new LRU position has been committed. Never hold up a lookup on fsync.
     fn trim(&self, db: &Connection, target: Option<u64>) -> Result<bool> {
-        let cutoff = now();
-        self.flush(db)?;
-        let invalid = self.activity.lock().unwrap().invalid.clone();
+        let mut removed = 0;
+        let invalid: Vec<_> = self.activity.lock().unwrap().invalid.iter().take(16).cloned().collect();
         for id in invalid {
-            let charge = db
-                .query_row(
-                    "SELECT charge FROM entries WHERE key=? AND created=?",
-                    params![id.0, id.1],
-                    |r| Ok(db_bytes(r, 0)?),
-                )
-                .optional()?
-                .unwrap_or(0);
-            self.remove(db, &id, charge, INVALID)?;
+            let charge = db.query_row("SELECT charge FROM entries WHERE key=? AND created=?",
+                params![id.0, id.1], |r| db_bytes(r, 0)).optional()?.unwrap_or(0);
+            removed += usize::from(self.remove(db, &id, charge, INVALID)?);
         }
         for reason in [EXPIRED, EVICTED] {
-            if reason == EVICTED && target.is_none() {
-                break;
-            }
-            loop {
-                if target.is_some_and(|n| self.used.load(Relaxed) <= n) {
-                    return Ok(true);
-                }
-                let mut stmt = db.prepare(if reason == EXPIRED {
-                    "SELECT key,created,charge FROM entries WHERE expires<=?1 ORDER BY expires,key LIMIT 128"
-                } else {
-                    "SELECT key,created,charge FROM entries WHERE ?1>0 ORDER BY used,key LIMIT 128"
-                })?;
-                let rows = stmt
-                    .query_map([cutoff], |r| Ok(((r.get(0)?, r.get(1)?), db_bytes(r, 2)?)))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                drop(stmt);
-                let mut n = 0;
-                for (id, charge) in rows {
-                    if self.remove(db, &id, charge, reason)? {
-                        n += 1;
-                    }
-                    if n >= 64 || target.is_some_and(|n| self.used.load(Relaxed) <= n) {
-                        break;
-                    }
-                }
-                if n == 0 || target.is_none() {
-                    break;
-                }
+            if (reason == EVICTED && target.is_none()) || removed >= 16 { break; }
+            let mut stmt = db.prepare_cached(if reason == EXPIRED {
+                "SELECT key,created,charge FROM entries INDEXED BY expiry
+                 WHERE expires<=?1 ORDER BY expires,key LIMIT 128"
+            } else {
+                "SELECT key,created,charge FROM entries INDEXED BY lru
+                 WHERE ?1>0 ORDER BY used,key LIMIT 128"
+            })?;
+            let rows = stmt.query_map([now()], |r| Ok(((r.get(0)?, r.get(1)?), db_bytes(r, 2)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+            for (id, charge) in rows {
+                if removed >= 16 || target.is_some_and(|n| self.used.load(Relaxed) <= n) { break; }
+                removed += usize::from(self.remove(db, &id, charge, reason)?);
             }
         }
-        Ok(target.is_none_or(|n| self.used.load(Relaxed) <= n))
+        Ok(removed >= 16)
     }
 
     pub fn publish(
@@ -554,7 +546,7 @@ impl Cache {
         });
     }
     fn save(&self, j: &Job, g: &Generation, mime: &str, changed: bool, n: u64) -> Result<bool> {
-        let _writer = self.writer.lock().unwrap();
+        let db = self.writer.lock().unwrap();
         let ctx = &j.ctx;
         let native = ctx.image() && !changed;
         let kind = if native { RECEIPT } else { ctx.kind };
@@ -585,7 +577,6 @@ impl Cache {
         if charge > self.low() || bytes.len() > 1024 {
             return Ok(false);
         }
-        let db = self.db.lock().unwrap();
         let t = now();
         self.flush(&db)?;
         let old = db
@@ -633,10 +624,11 @@ impl Cache {
                 return Ok(false);
             }
         }
-        if self.used.load(Relaxed) + charge > self.capacity
-            && !self.trim(&db, Some(self.low() - charge))?
-        {
-            return Ok(false);
+        if self.used.load(Relaxed) + charge > self.capacity {
+            self.reclaim.store(true, Relaxed);
+            self.wake.notify_one();
+            self.trim(&db, Some(self.low() - charge))?;
+            if self.used.load(Relaxed) + charge > self.capacity { return Ok(false); }
         }
         if g.created + self.ttl <= now() || fs2::available_space(&self.root)? < 16 * GIB {
             return Ok(false);
@@ -675,28 +667,40 @@ impl Cache {
         self.count("disk_cache_writes");
         Ok(true)
     }
+    fn maintain(&self) -> Result<bool> {
+        let Ok(db) = self.writer.try_lock() else { return Ok(true) };
+        let pending = self.flush(&db)?;
+        if self.used.load(Relaxed) > self.capacity { self.reclaim.store(true, Relaxed); }
+        let target = self.reclaim.load(Relaxed).then(|| self.low());
+        let more = self.trim(&db, target)?;
+        if self.used.load(Relaxed) <= self.low() { self.reclaim.store(false, Relaxed); }
+        Ok(more || pending)
+    }
     pub async fn maintenance(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
         loop {
             let c = self.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                let db = c.db.lock().unwrap();
-                let target = (c.used.load(Relaxed) > c.capacity).then(|| c.low());
-                if c.trim(&db, target).is_err() {
-                    c.count("disk_cache_errors");
-                }
-            })
-            .await;
-            if *shutdown.borrow() {
-                break;
+            let delay = match tokio::task::spawn_blocking(move || c.maintain()).await {
+                Ok(Ok(true)) => Duration::from_millis(10),
+                Ok(Ok(false)) => Duration::from_secs(1),
+                _ => { self.count("disk_cache_errors"); Duration::from_secs(1) }
+            };
+            if *shutdown.borrow() { break; }
+            tokio::select! {
+                _ = shutdown.changed() => break,
+                _ = self.wake.notified() => {},
+                _ = tokio::time::sleep(delay) => {}
             }
-            tokio::select! {_=shutdown.changed()=>break,_=tokio::time::sleep(Duration::from_secs(1))=>{}}
         }
     }
     pub async fn close(&self) {
         let _all = self.lookups.acquire_many(64).await;
-        let db = self.db.lock().unwrap();
-        if self.flush(&db).is_err() {
-            self.count("disk_cache_errors")
+        let db = self.writer.lock().unwrap();
+        loop {
+            match self.flush(&db) {
+                Ok(true) => continue,
+                Ok(false) => break,
+                Err(_) => { self.count("disk_cache_errors"); break; }
+            }
         }
     }
 }

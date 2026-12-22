@@ -39,6 +39,7 @@ impl Generation {
 struct Activity {
     pins: HashMap<Identity, usize>,
     touches: HashMap<Identity, (i64, i64, i64)>,
+    order: std::collections::VecDeque<Identity>,
     invalid: HashSet<Identity>,
     saving: HashSet<Identity>,
 }
@@ -63,6 +64,7 @@ impl Drop for Lease {
         *n -= 1;
         if *n == 0 {
             a.pins.remove(&id);
+            if a.invalid.contains(&id) { self.cache.wake.notify_one(); }
         }
     }
 }
@@ -102,7 +104,7 @@ pub struct Cache {
     entries: AtomicU64,
     activity: Mutex<Activity>,
     counts: Mutex<HashMap<&'static str, u64>>,
-    writer: Mutex<Connection>,
+    writer: tokio::sync::Mutex<Connection>,
     reclaim: AtomicBool,
     wake: Notify,
     lookups: Arc<Semaphore>,
@@ -175,7 +177,7 @@ impl Cache {
             entries: entries.into(),
             activity: Mutex::default(),
             counts: Mutex::default(),
-            writer: Mutex::new(db),
+            writer: tokio::sync::Mutex::new(db),
             reclaim: AtomicBool::new(false),
             wake: Notify::new(),
             lookups: Arc::new(Semaphore::new(64)),
@@ -225,8 +227,9 @@ impl Cache {
     }
     pub fn invalidate(&self, g: &Generation) {
         let mut a = self.activity.lock().unwrap();
-        if a.invalid.len() < 128 {
-            a.invalid.insert(g.id());
+        let id = g.id();
+        if a.invalid.len() < 128 && a.invalid.insert(id.clone()) && !a.pins.contains_key(&id) {
+            self.wake.notify_one();
         }
     }
     pub fn touch(&self, g: &Generation) -> bool {
@@ -237,11 +240,16 @@ impl Cache {
         if a.invalid.contains(&id) || old.map_or_else(|| g.expires.load(Relaxed), |v| v.2) <= t {
             return false;
         }
-        if old.is_none() && a.touches.len() >= 16384 {
+        if old.is_none() && a.order.len() >= 16384 {
+            self.wake.notify_one();
             self.count("disk_cache_skipped");
             return true;
         }
         let first = old.map_or(t, |v| v.0);
+        if old.is_none() {
+            a.order.push_back(id.clone());
+            if a.order.len() == 64 { self.wake.notify_one(); }
+        }
         a.touches.insert(id, (first, t, t + self.ttl));
         g.expires.store(t + self.ttl, Relaxed);
         true
@@ -354,10 +362,10 @@ impl Cache {
             } else {
                 !ctx.image() || changed
             };
-        let Some(file) = valid.then(|| open_checked(&path, size).ok()).flatten() else {
+        if !valid {
             self.invalidate(&g);
             return Ok(None);
-        };
+        }
         let permit = self.leases.clone().try_acquire_owned();
         let rpermit = if is_receipt {
             self.receipts.clone().try_acquire_owned().ok()
@@ -390,7 +398,7 @@ impl Cache {
         let mut lease = Lease {
             generation: g,
             path,
-            file: Some(file),
+            file: None,
             mime,
             changed,
             receipt: is_receipt,
@@ -400,7 +408,12 @@ impl Cache {
             _permit: permit,
             _receipt: rpermit,
         };
-        let f = lease.file.as_ref().unwrap();
+        // The pin now protects this generation; slow open/stat never serializes other hits.
+        let Ok(file) = open_checked(&lease.path, size) else {
+            self.invalidate(&lease.generation);
+            return Ok(None);
+        };
+        let f = lease.file.insert(file);
         if f.read_exact_at(&mut lease.first, 0).is_err()
             || is_receipt && (f.metadata()?.len() != size || !valid_receipt(&lease, ctx, source))
         {
@@ -410,15 +423,15 @@ impl Cache {
         Ok(Some(lease))
     }
     fn flush(&self, db: &Connection) -> Result<bool> {
-        let pending = {
+        // Snapshot the front without popping it: a failed transaction is retryable.
+        let (count, pending) = {
             let a = self.activity.lock().unwrap();
-            a.touches.iter().filter(|(id, _)| !a.saving.contains(*id))
-                .take(64).map(|(k,v)| (k.clone(), *v)).collect::<Vec<_>>()
+            let n = a.order.len().min(64);
+            let pending = a.order.iter().take(n).filter(|id| !a.saving.contains(*id))
+                .filter_map(|id| a.touches.get(id).map(|v| (id.clone(), *v))).collect::<Vec<_>>();
+            (n, pending)
         };
-        if pending.is_empty() {
-            return Ok(false);
-        }
-        let more = pending.len() == 64;
+        if count == 0 { return Ok(false); }
         let tx = db.unchecked_transaction()?;
         let mut done = Vec::new();
         for (id, v) in pending {
@@ -435,7 +448,11 @@ impl Cache {
                 a.touches.remove(&id);
             }
         }
-        Ok(more)
+        for _ in 0..count {
+            let id = a.order.pop_front().unwrap();
+            if a.touches.contains_key(&id) { a.order.push_back(id); }
+        }
+        Ok(count == 64 && !a.order.is_empty())
     }
     fn remove(
         &self,
@@ -491,7 +508,7 @@ impl Cache {
         Ok(true)
     }
     fn low(&self) -> u64 {
-        self.capacity - self.capacity.div_ceil(10)
+        self.capacity - self.capacity.div_ceil(5)
     }
     // One bounded batch per writer turn. A pending hit is protected until
     // its new LRU position has been committed. Never hold up a lookup on fsync.
@@ -546,7 +563,7 @@ impl Cache {
         });
     }
     fn save(&self, j: &Job, g: &Generation, mime: &str, changed: bool, n: u64) -> Result<bool> {
-        let db = self.writer.lock().unwrap();
+        let db = self.writer.blocking_lock();
         let ctx = &j.ctx;
         let native = ctx.image() && !changed;
         let kind = if native { RECEIPT } else { ctx.kind };
@@ -627,7 +644,7 @@ impl Cache {
         if self.used.load(Relaxed) + charge > self.capacity {
             self.reclaim.store(true, Relaxed);
             self.wake.notify_one();
-            self.trim(&db, Some(self.low() - charge))?;
+            self.trim(&db, Some(self.low().saturating_sub(charge)))?;
             if self.used.load(Relaxed) + charge > self.capacity { return Ok(false); }
         }
         if g.created + self.ttl <= now() || fs2::available_space(&self.root)? < 16 * GIB {
@@ -668,7 +685,8 @@ impl Cache {
         Ok(true)
     }
     fn maintain(&self) -> Result<bool> {
-        let Ok(db) = self.writer.try_lock() else { return Ok(true) };
+        // Only background publishers and this single cleaner queue for the FIFO writer.
+        let db = self.writer.blocking_lock();
         let pending = self.flush(&db)?;
         if self.used.load(Relaxed) > self.capacity { self.reclaim.store(true, Relaxed); }
         let target = self.reclaim.load(Relaxed).then(|| self.low());
@@ -694,7 +712,7 @@ impl Cache {
     }
     pub async fn close(&self) {
         let _all = self.lookups.acquire_many(64).await;
-        let db = self.writer.lock().unwrap();
+        let db = self.writer.lock().await;
         loop {
             match self.flush(&db) {
                 Ok(true) => continue,

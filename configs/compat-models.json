@@ -34,17 +34,10 @@
     "store_version": "621b730-72c0214",
     "wg_history": true
   },
-  "glm-5.3": {
-    "adapter": "glm_text",
-    "target": "legacy"
-  },
   "glm-5.3-flash": {
     "adapter": "glm_vision",
     "target": "legacy",
     "profile": "official-first-v1",
     "store_version": "72c0214"
-  },
-  "kimi-k3": {
-    "adapter": "legacy_chat"
   }
 }

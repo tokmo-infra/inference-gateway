@@ -9,9 +9,6 @@ import re
 from urllib.parse import urlsplit
 
 
-K3 = "kimi-k3"
-PRO = "kimi-k3.1-pro"
-K3_CHAT_PROFILE = "kimi-k3-legacy-chat-v1"
 ENDPOINTS = {"chat/completions", "responses", "messages", "messages/count_tokens"}
 CONVERSATION_PATHS = {"/v1/conversations", "/v1/conversations/{id}"}
 PATHS = {"/v1/models"} | {"/v1/" + e for e in ENDPOINTS} | CONVERSATION_PATHS
@@ -83,91 +80,18 @@ def destinations(route):
     return identities
 
 
-def verify_k3_chat_rules(old):
-    # This profile implements one known Chat dialect, not arbitrary legacy rules.
-    overrides = obj(old.get("model_overrides"), "old model overrides").get(K3)
-    require(overrides == {
-        "effort_map": {"minimal": "low", "none": "__off", "low": "low", "medium": "high",
-                       "high": "high", "xhigh": "max", "max": "max"},
-        "effort_default": "high", "effort_invalid_fallback": "high", "effort_passthrough": False,
-        "thinking_off_kwarg": "thinking", "ctk_effort_key": "thinking_effort",
-    }, "old kimi-k3 Chat effort rules differ from the verified profile")
-    sampling = obj(old.get("sampling_defaults"), "old sampling defaults")
-    no_force = strings(old.get("no_force_thinking_for", []), "no_force_thinking_for", empty=True)
-    require(sampling == {"temperature": 1.0, "top_p": .95} and not isinstance(sampling["temperature"], bool)
-            and old.get("anthropic_thinking_compat", True) is True
-            and not old.get("ua_overrides") and not old.get("dp_rank_inject")
-            and (not old.get("force_thinking") or K3 in no_force)
-            and all(K3 not in [s.lower() for s in strings(old.get(k, []), k, empty=True)]
-                    for k in ("developer_to_system_for", "strip_images_for")),
-            "old kimi-k3 Chat rewrites differ from the verified profile")
-
-
-def prepare_rules(base, old, review):
-    obj(review, K3, {"evidence", "route_source", "destination", "profile", "version", "namespace",
-                     "endpoints", "responses_history", "upstream_api_key_env"})
-    evidence(review, K3)
-    delegated = strings(old.get("delegated_models", []), "old delegated models", empty=True)
-    require(K3 not in {m.lower() for m in delegated}, "need original pre-delegation kimi-k3 destination")
-    for source in (old, base):
-        for name, target in model_map(source.get("model_alias", {}), "model_alias").items():
-            require(isinstance(target, str), "invalid alias target")
-            if K3 in {name.lower(), target.lower()}:
-                require(name.lower() == target.lower() == K3, "kimi-k3 alias conflicts with distinct identity")
-
-    old_routes = {k.lower(): v for k, v in model_map(old.get("model_routes", {}), "old routes").items()}
-    if K3 in old_routes:
-        source, route = "model_routes", old_routes[K3]
-    else:
-        # No ambient SHIM_UPSTREAM, candidate default, or guessed Pro route.
-        require(K3 in [m.lower() for m in strings(old.get("canonical_models"), "old catalog")],
-                "no old kimi-k3 catalog entry for default route")
-        source, route = "default_route", old.get("default_route")
-        require(isinstance(route, str), "no explicit legacy default destination")
-    require(review.get("route_source") == source and route == review.get("destination"),
-            "reviewed kimi-k3 destination does not match the old route/source")
-    urls = destinations(route)
-    if PRO in old_routes:
-        require(urls.isdisjoint(destinations(old_routes[PRO])), "original destination also used by Pro")
-    routes = dict(model_map(base.get("model_routes", {}), "candidate routes"))
-    bindings = dict(model_map(base.get("backend_bindings", {}), "candidate bindings"))
-    require(all(k == K3 or k.lower() != K3 for k in (*routes, *bindings)), "noncanonical kimi-k3 key")
-    require(K3 not in routes or routes[K3] == route, "candidate route conflicts with old destination")
-    ident = {field: review.get(field) for field in ("namespace", "profile", "version")}
-    require(all(isinstance(v, str) and v.strip() == v and v for v in ident.values()),
-            "kimi-k3 needs an independently reviewed namespace, profile and version")
-    require(not any(v.lower() in {"unknown", "unverified", "tbd", "todo"} or
-                    v.lower().startswith(("replace_with", "<")) for v in ident.values()),
-            "placeholder in kimi-k3 binding review")
-    require(ident["profile"] == K3_CHAT_PROFILE, "explicit verified standalone K3 Chat profile required")
-    verify_k3_chat_rules(old)
-    for model, other in bindings.items():
-        if model == K3:
-            continue
-        obj(other, "base binding")
-        require(ident["namespace"] != other.get("namespace") and other.get("id", model) != K3,
-                "kimi-k3 namespace or binding ID collides with another model")
-        require(ident["profile"] != other.get("profile"), "kimi-k3 needs a distinct reviewed profile")
-        if model.lower() == PRO:
-            require(urls.isdisjoint(destinations(routes.get(model))), "destination also used by Pro")
-    endpoints = strings(review.get("endpoints"), "kimi-k3 endpoints")
-    require(endpoints == ["chat/completions"], "only Chat is verified for this kimi-k3 profile")
-    require(review.get("responses_history") in ("backend", "stateless"), "unreviewed legacy history mode")
-    binding = dict(ident, id=K3, target="legacy", model_family="generic", media_owner="backend",
-                   endpoints=endpoints, responses_history=review["responses_history"])
-    if "upstream_api_key_env" in review:
-        key = review["upstream_api_key_env"]
-        require(isinstance(key, str) and re.fullmatch(r"[A-Z_][A-Z0-9_]*", key), "invalid upstream key env name")
-        binding["upstream_api_key_env"] = key
-    require(K3 not in bindings or bindings[K3] == binding, "conflicting existing kimi-k3 binding")
-    routes[K3], bindings[K3] = route, binding
-    require(routes.keys() == bindings.keys(), "base routes require matching reviewed bindings")
-    rules = dict(base, model_routes=routes, backend_bindings=bindings)
-    catalog = strings(base.get("canonical_models", []), "base catalog", empty=True)
-    require(all(k == K3 or k.lower() != K3 for k in catalog), "noncanonical kimi-k3 catalog entry")
-    if catalog and K3 not in catalog:
-        rules["canonical_models"] = [*catalog, K3]
-    return rules
+def prepare_rules(base):
+    routes = model_map(base.get("model_routes"), "base routes")
+    bindings = model_map(base.get("backend_bindings"), "base bindings")
+    require(routes and routes.keys() == bindings.keys(), "base routes require matching reviewed bindings")
+    for name, route in routes.items():
+        obj(bindings[name], "base binding")
+        destinations(route)
+    for alias, target in model_map(base.get("model_alias", {}), "model_alias").items():
+        require(isinstance(target, str) and target in bindings, "unbound alias target")
+        require(not any(alias.lower() == m.lower() and target != m for m in bindings),
+                "alias shadows a bound model")
+    return base
 
 
 def source_network(cidr, name):
@@ -339,8 +263,8 @@ def prepare_callers(old, reviews, rules, plain_source_review=None):
 
 
 def prepare(args):
-    review = obj(read(args.review), "review", {K3, "callers"})
-    rules = prepare_rules(read(args.base_rules), read(args.legacy_rules), review.get(K3))
+    review = obj(read(args.review), "review", {"callers"})
+    rules = prepare_rules(read(args.base_rules))
     source_review = read(args.plain_source_review) if args.plain_source_review is not None else None
     callers = prepare_callers(read(args.old_callers), review.get("callers"), rules, source_review)
     # Refuse even an empty existing directory. Validate both files before writing either.
@@ -365,7 +289,7 @@ def prepare(args):
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
-    for option in ("base-rules", "legacy-rules", "old-callers", "review", "out-dir"):
+    for option in ("base-rules", "old-callers", "review", "out-dir"):
         cli.add_argument("--" + option, required=True, type=Path)
     cli.add_argument("--plain-source-review", type=Path, help="separately approved new single-source plain callers")
     try:

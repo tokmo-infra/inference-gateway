@@ -9,10 +9,10 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::{
     fs::{File, OpenOptions},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex, Semaphore};
 pub(crate) mod conversation_retry;
 mod conversations;
 mod retention;
@@ -572,15 +572,16 @@ impl Cluster {
             Storage::Inline(local) => local.clone(),
         };
         let op = op.to_owned();
-        tokio::task::spawn_blocking(move || {
-            if op == "cleanup" {
-                let Ok(mut local) = local.try_lock() else { return Ok(Value::Bool(true)) };
-                return local.dispatch(&op, &args);
-            }
-            local.lock().or_unavailable()?.dispatch(&op, &args)
-        })
+        let mut local = local.lock_owned().await;
+        tokio::task::spawn_blocking(move || local.dispatch(&op, &args))
             .await
             .or_unavailable()?
+    }
+    pub async fn maintain_inline(&self) -> Duration {
+        let Storage::Inline(local) = &self.local else { return MAINTENANCE_IDLE };
+        let mut local = local.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || local.maintenance_delay())
+            .await.unwrap_or(MAINTENANCE_IDLE)
     }
     #[cfg(test)]
     async fn with_local<T: Send + 'static>(
@@ -589,7 +590,7 @@ impl Cluster {
     ) -> Result<T> {
         let Storage::Inline(local) = &self.local else { return Err(unavailable()); };
         let local = local.clone();
-        tokio::task::spawn_blocking(move || local.lock().or_unavailable()?.locked(run))
+        tokio::task::spawn_blocking(move || local.blocking_lock().locked(run))
             .await
             .or_unavailable()?
     }

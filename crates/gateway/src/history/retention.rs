@@ -39,7 +39,9 @@ pub(super) fn can_allocate(db: &Connection) -> Result<bool> {
 #[derive(Default)]
 pub(super) struct Policy {
     pass: Option<(f64, u64)>,
+    interval: Option<Duration>,
     conversations_due: Option<Instant>,
+    ordinary_next: bool,
 }
 
 const TURNS: usize = 32;
@@ -47,24 +49,41 @@ const SLICE: Duration = Duration::from_micros(500);
 const BATCH_BYTES: u64 = 512 * 1024;
 
 impl LocalHistory {
+    // One FIFO turn at a time. Sleep after releasing the writer, including under load.
+    pub(super) fn maintenance_delay(&mut self) -> Duration {
+        match self.locked(|db| db.maintain()) {
+            Ok(true) => self.retention.interval.unwrap_or(super::MAINTENANCE_STEP),
+            _ => super::MAINTENANCE_IDLE,
+        }
+    }
+
     pub(super) fn maintain(&mut self) -> Result<bool> {
         let start = Instant::now();
-        if (self.exclusive || cfg!(test))
+        if !std::mem::take(&mut self.retention.ordinary_next)
+            && (self.exclusive || cfg!(test))
             && self.retention.conversations_due.is_none_or(|t| t <= start)
         {
             let more = self.cleanup_conversations(now())?;
             self.retention.conversations_due = Some(start + if more {
                 Duration::from_millis(40)
             } else { Duration::from_secs(30) });
-            if more { return Ok(true); }
+            if more {
+                self.retention.ordinary_next = true;
+                self.retention.interval = None;
+                return Ok(true);
+            }
         }
         let tx = self.db.transaction()?;
         let (max, free) = free_pages(&tx)?;
-        // At most 1 GiB of headroom for concurrent commits during a pass.
-        let reserve = max.div_ceil(20).min(1 << 18);
-        if self.retention.pass.is_none() && free <= reserve {
+        let used = (max - free) * 100 / max;
+        if self.retention.pass.is_none() && used >= 80 {
             self.retention.pass = Some((stamp(), free + max.div_ceil(5)));
         }
+        self.retention.interval = self.retention.pass.map(|_| match used {
+            95.. => super::MAINTENANCE_STEP,
+            90.. => Duration::from_millis(25),
+            _ => Duration::from_millis(100),
+        });
         let mut pass = self.retention.pass.filter(|&(_, goal)| free < goal);
         let mut remaining = TURNS;
         let mut bytes = 0;
@@ -91,7 +110,7 @@ impl LocalHistory {
                 more = false;
                 break;
             }
-            let (n, size) = remove_prefix(&tx, &root, remaining)?;
+            let (n, size) = remove_prefix(&tx, &root, remaining, BATCH_BYTES - bytes)?;
             remaining -= n.max(1);
             bytes += size;
         }
@@ -103,7 +122,7 @@ impl LocalHistory {
 
 // Read only rowids and BLOB lengths, never the conversation. A single turn is
 // the minimum SQLite delete unit. Keep the root until the last chunk is gone.
-fn remove_prefix(tx: &Transaction<'_>, root: &str, limit: usize) -> Result<(usize, u64)> {
+fn remove_prefix(tx: &Transaction<'_>, root: &str, limit: usize, budget: u64) -> Result<(usize, u64)> {
     let mut count = 0;
     let mut size = 0;
     let mut last = None;
@@ -117,7 +136,7 @@ fn remove_prefix(tx: &Transaction<'_>, root: &str, limit: usize) -> Result<(usiz
             size += u64::from(row.get::<_, u32>(1)?);
             last = Some(row.get::<_, i64>(0)?);
             count += 1;
-            if size >= BATCH_BYTES { break; }
+            if size >= budget { break; }
         }
     }
     if let Some(id) = last {
@@ -238,6 +257,29 @@ mod tests {
         assert_eq!(db.dispatch("read", &request).unwrap_err().status, 404);
         db.dispatch("cleanup", &[]).unwrap();
         assert_eq!(rows(&db), 0);
+    }
+
+    #[test]
+    fn cleanup_accelerates_with_pressure_and_preserves_continuous_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = LocalHistory::open(&dir.path().join("db"), 8 << 20, 86400.).unwrap();
+        let hot = write(&mut db, &"a".repeat(32), None, 64);
+        let read = [json!(hot), json!("scope"), json!("model")];
+        let mut i = 0;
+        for (percent, ms) in [(77, 1000), (82, 100), (92, 25), (97, 10)] {
+            let used = loop {
+                let (max, free) = free_pages(&db.db).unwrap();
+                if (max - free) * 100 >= max * percent { break max - free; }
+                write(&mut db, &format!("{i:032x}"), None, 32768);
+                i += 1;
+            };
+            db.dispatch("read", &read).unwrap();
+            assert_eq!(db.maintenance_delay(), Duration::from_millis(ms));
+            if percent < 80 { continue; }
+            let (max, free) = free_pages(&db.db).unwrap();
+            assert!(max - free < used);
+        }
+        db.dispatch("read", &read).unwrap();
     }
 
     #[test]

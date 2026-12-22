@@ -13,7 +13,7 @@ from test_ingress_candidate import CHAT, candidate_ingress, digest, request
 
 DS = "deepseek-v4.1-flash-1017"
 K31 = "kimi-k3.1-pro"
-FLASH, FULL, K3 = "glm-5.3-flash", "glm-5.3", "kimi-k3"
+FLASH = "glm-5.3-flash"
 ALIASES = {"deepseek-4.1-flash": DS, "deepseek-v4.1-flash": DS}
 CASES = {
     "omitted": {},
@@ -40,20 +40,10 @@ def rules(urls):
             (DS, "dynamo-contract", "performance-default-v1", "20261205-t01"),
             (K31, "router-contract", "official-first-v1", "621b730-72c0214"),
             (FLASH, "legacy", "official-first-v1", "72c0214"),
-            (FULL, "legacy", "official-first-v1", "72c0214"),
         ]
     }
     bindings[DS]["measured_usage"] = True
     bindings[K31]["router_media_disabled"] = True
-    bindings[K3] = dict(
-        target="legacy",
-        id=K3,
-        model_family="generic",
-        profile="kimi-k3-legacy-chat-v1",
-        version="separate-fixture",
-        namespace="separate-k3",
-        endpoints=["chat/completions"],
-    )
     return dict(model_routes=dict(urls), backend_bindings=bindings, model_alias=ALIASES)
 
 
@@ -177,10 +167,10 @@ def record(wire):
 @pytest.mark.parametrize("cache", [False, True], ids=["ephemeral", "prefix-compat"])
 def test_chat_store_matrix(tmp_path, cache, dynamo_http, router_http):
     # The real Dynamo and Router fixtures use synthetic execution only. The two
-    # native GLM paths and the independent K3 have forwarding witnesses instead.
+    # native Flash uses a forwarding witness.
     with ExitStack() as stack:
-        spies = {m: stack.enter_context(native_spy()) for m in (FULL, FLASH, K3)}
-        urls = {DS: dynamo_http["url"], K31: router_http.url, **{m: s[0] for m, s in spies.items()}}
+        url, seen = stack.enter_context(native_spy())
+        urls = {DS: dynamo_http["url"], K31: router_http.url, FLASH: url}
         plain, tls, trust = stack.enter_context(gateway(tmp_path, urls, cache))
 
         def observed(m):
@@ -189,16 +179,17 @@ def test_chat_store_matrix(tmp_path, cache, dynamo_http, router_http):
                 return [] if not p.exists() else [json.loads(line) for line in p.read_text().splitlines()]
             if m == K31:
                 return [c[3] for c in router_http.calls if c[0] == "D"]
-            return spies[m][1]
+            assert m == FLASH
+            return seen
 
-        for model in [DS, *ALIASES, K31, FLASH, FULL, K3]:
+        for model in [DS, *ALIASES, K31, FLASH]:
             m = ALIASES.get(model, model)
             for stream in (False, True):
                 for label, fields in CASES.items():
                     before = len(observed(m))
                     status = post(plain, model, fields, stream)
                     rows = observed(m)[before:]
-                    normalize = m in (DS, K31, FLASH) and label in ("true", "null")
+                    normalize = label in ("true", "null")
                     accepted = normalize or label in ("omitted", "false")
                     trace = (model, stream, label, status, [record(r) for r in rows])
                     assert status == (200 if accepted else 400), trace
@@ -208,7 +199,7 @@ def test_chat_store_matrix(tmp_path, cache, dynamo_http, router_http):
                         assert record(rows[0]) == ("false" if normalize else record(fields)), trace
         # An authenticated caller still uses the upstream's own contract, even
         # on a binding whose anonymous requests normalize store:true to false.
-        for m in (DS, K31, FLASH, FULL, K3):
+        for m in (DS, K31, FLASH):
             before = len(observed(m))
             assert post(tls, m, {"store": True}, False, tls=trust, key="fixture") == 200
             rows = observed(m)[before:]

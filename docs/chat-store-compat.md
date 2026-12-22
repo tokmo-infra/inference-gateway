@@ -9,7 +9,7 @@ Rust 入口先解析模型别名，再按绑定的 `model_contract` 或[内置�
 | kimi-k3.1-pro | router-contract | official-first-v1 | 621b730-72c0214 |
 | glm-5.3-flash | legacy | official-first-v1 | 72c0214 |
 
-其余无状态绑定（例如 glm-5.3、独立 kimi-k3）只接受省略或 `false`。类型错误和 `background:true` 返回 400，非空历史引用返回 404，均在上游调用前结束。已认证的 TLS Chat 仍按其绑定处理。Responses 续写、前缀缓存、用量账本与失败留档分别按各自策略执行。
+其余无状态绑定只接受省略或 `false`。类型错误和 `background:true` 返回 400，非空历史引用返回 404，均在上游调用前结束。已认证的 TLS Chat 仍按其绑定处理。Responses 续写、前缀缓存、用量账本与失败留档分别按各自策略执行。
 
 ## 离线回归
 

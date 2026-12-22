@@ -11,9 +11,7 @@ pub enum Adapter {
     Generic,
     Deepseek,
     Kimi,
-    GlmText,
     GlmVision,
-    LegacyChat,
 }
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -42,7 +40,7 @@ impl Model {
         }
     }
     pub fn glm(&self) -> bool {
-        matches!(self.adapter, Adapter::GlmText | Adapter::GlmVision)
+        self.adapter == Adapter::GlmVision
     }
     pub fn kimi(&self) -> bool {
         self.adapter == Adapter::Kimi
@@ -74,7 +72,7 @@ impl Model {
         let target = match self.adapter {
             Adapter::Deepseek => Some(Target::Dynamo),
             Adapter::Kimi => Some(Target::Router),
-            Adapter::GlmText | Adapter::GlmVision => Some(Target::Legacy),
+            Adapter::GlmVision => Some(Target::Legacy),
             _ => None,
         };
         if self.target.is_some() && (self.target != target || self.target != Some(b.target))
@@ -83,7 +81,6 @@ impl Model {
             || (!self.option_versions.is_empty() || self.messages_compat)
                 && self.adapter != Adapter::Deepseek
             || self.messages_compat && self.option_versions.is_empty()
-            || self.adapter == Adapter::LegacyChat && b.profile != super::kimi_k3_chat::PROFILE
         {
             return Err("inconsistent model contract and backend target".into());
         }

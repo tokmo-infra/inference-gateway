@@ -164,7 +164,7 @@ impl Deadlines {
 // All phases borrow the same authorized route and immutable binding snapshot.
 #[derive(Clone, Copy)]
 pub(super) struct RequestRoute<'a> {
-    pub app: &'a App,
+    pub app: &'a Arc<App>,
     pub model: &'a str,
     pub binding: &'a Binding,
     pub caller: Option<&'a ingress::VerifiedCaller>,
@@ -325,7 +325,7 @@ pub(super) struct Dispatch<'a> {
 impl Dispatch<'_> {
     pub(super) async fn send(
         self,
-        app: &App,
+        app: &Arc<App>,
         obs: &mut Observation,
         body: Value,
         reservation: Reservation,
@@ -377,11 +377,7 @@ impl Dispatch<'_> {
         let upstream = wait(preparation_deadline, async {
             if check_origin {
                 // Consult the request's snapshot even if a reload has removed this origin.
-                let verify = app
-                    .selected_origin_check
-                    .as_ref()
-                    .ok_or_else(ApiError::backend)?;
-                verify(up).map_err(|error| {
+                app.verify_selected_origin(up).await.map_err(|error| {
                     eprintln!("hot backend dispatch refused: {error}");
                     ApiError::backend()
                 })?;

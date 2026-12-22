@@ -8,9 +8,12 @@ from aiohttp.test_utils import TestServer
 from gateway_testkit import RustClient
 
 
-@pytest.mark.parametrize('model', ['glm-5.3', 'glm-5.3-flash'])
+MODEL = 'glm-5.3-flash'
+
+
 @pytest.mark.parametrize('api', ['chat/completions', 'responses', 'messages'])
-def test_glm_controls_reject_before_dispatch_and_preserve_valid_fields(rust_environment, monkeypatch, model, api):
+def test_glm_controls_reject_before_dispatch_and_preserve_valid_fields(rust_environment, monkeypatch, api):
+    model = MODEL
     seen=[]
     async def backend(request):
         seen.append(await request.json())
@@ -24,8 +27,7 @@ def test_glm_controls_reject_before_dispatch_and_preserve_valid_fields(rust_envi
         async with TestServer(app) as upstream:
             rules={'model_routes':{model:str(upstream.make_url('/')).rstrip('/')},'backend_bindings':{model:{
                 'target':'legacy','namespace':'glm-test','profile':'official-first-v1','version':'1',
-                'endpoints':[api],'media_owner':'backend','responses_history':'stateless',
-                'responses_effort_in_template':model=='glm-5.3'}}}
+                'endpoints':[api],'media_owner':'backend','responses_history':'stateless'}}}
             base={'model':model,'stream':False,'temperature':.7,'top_p':.8}
             if api=='responses':base.update(input=[{'role':'developer','content':'system instruction'},{'role':'user','content':'OK'}],max_output_tokens=64)
             else:base.update(messages=[{'role':'user','content':'OK'}],max_tokens=64)
@@ -58,11 +60,10 @@ def test_glm_controls_reject_before_dispatch_and_preserve_valid_fields(rust_envi
                     assert ('glm:effort:none->low' in response.headers['x-shim-applied'].split(',')) == (effort == 'none')
                     if api=='chat/completions':
                         assert wire[effort_key] == expected
-                    elif api!='responses' or model!='glm-5.3':
+                    else:
                         assert wire[effort_key]['effort'] == expected
                     if api=='responses':
                         assert wire['input'][0]['role']=='system'
-                        if model=='glm-5.3':assert 'effort' not in wire['reasoning']
     asyncio.run(run())
 
 
@@ -75,16 +76,12 @@ def test_glm_native_backend_owns_media_urls(rust_environment, monkeypatch):
         app=web.Application();app.router.add_post('/v1/chat/completions',backend)
         async with TestServer(app) as upstream:
             rules={'model_routes':{},'backend_bindings':{}}
-            for model in ('glm-5.3-flash','glm-5.3'):
-                rules['model_routes'][model]=str(upstream.make_url('/')).rstrip('/')
-                rules['backend_bindings'][model]={'target':'legacy','profile':'official-first-v1','version':'1','namespace':model,'media_owner':'backend','endpoints':['chat/completions']}
+            model = MODEL
+            rules['model_routes'][model]=str(upstream.make_url('/')).rstrip('/')
+            rules['backend_bindings'][model]={'target':'legacy','profile':'official-first-v1','version':'1','namespace':model,'media_owner':'backend','endpoints':['chat/completions']}
             async with RustClient(rules) as client:
                 body={'model':'glm-5.3-flash','messages':[{'role':'user','content':[{'type':'image_url','image_url':{'url':'https://example.invalid/fixture.png'}}]}]}
                 response=await client.post('/v1/chat/completions',json=body)
                 assert response.status==200,await response.text();await response.read()
                 assert seen[0]['messages']==body['messages']  # Shim must not fetch this URL.
-                body['model']='glm-5.3'
-                response=await client.post('/v1/chat/completions',json=body)
-                assert response.status==400,await response.text();await response.read()
-                assert len(seen)==1
     asyncio.run(run())

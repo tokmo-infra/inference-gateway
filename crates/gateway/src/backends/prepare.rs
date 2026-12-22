@@ -233,13 +233,6 @@ fn apply_parameters(
         chat_compat_options(body, ds41_dynamo_options(model, binding), &mut labels)?;
     }
     let glm = binding.contract(model).glm() && binding.profile == "official-first-v1";
-    if api == Api::Chat && models::kimi_k3_chat::selected(model, binding) {
-        models::kimi_k3_chat::apply(
-            body.as_object_mut()
-                .ok_or_else(|| ApiError::invalid("", "Expected an object."))?,
-        )?;
-        labels.push("kimi-k3-legacy-chat".into());
-    }
     let family = binding.family(model);
     models::effort::apply_policy(
         body,
@@ -265,16 +258,7 @@ fn apply_parameters(
         wire(body, api, false, false, binding.contract(model))?;
     }
     if glm && api != Api::CountTokens {
-        labels.extend(models::glm::apply_resolved(
-            body,
-            api,
-            binding.contract(model),
-        )?);
-        // Older native vLLM Responses schemas cannot represent `max`.
-        // GLM policy has already put the exact validated effort in template args.
-        if api == Api::Responses && binding.responses_effort_in_template {
-            body["reasoning"].as_object_mut().unwrap().remove("effort");
-        }
+        labels.extend(models::glm::apply(body, api)?);
     }
     if family == Family::DeepSeek {
         models::deepseek::normalize_reasoning_alias(body, api)?;

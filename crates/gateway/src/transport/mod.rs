@@ -332,11 +332,73 @@ fn capture_response(record: Option<&mut failure_log::Record>, response: &Respons
     }
 }
 impl App {
+    // The primary/standby check enumerates interfaces with getifaddrs. Keep it
+    // fresh for each dispatch without blocking the async worker or caching a verdict.
+    pub(crate) async fn verify_selected_origin(
+        self: &Arc<Self>,
+        origin: &str,
+    ) -> std::result::Result<(), String> {
+        let app = self.clone();
+        let origin = origin.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let verify = app
+                .selected_origin_check
+                .as_ref()
+                .ok_or("missing origin check")?;
+            verify(&origin)
+        })
+        .await
+        .map_err(|_| "origin check task failed".to_owned())?
+    }
+
     fn caller_metrics(&self, listener: ingress::Listener) -> Option<&Arc<tls_callers::Metrics>> {
         self.tls_callers
             .as_ref()
             .filter(|_| listener == ingress::Listener::Tls)
     }
+}
+#[tokio::test(flavor = "current_thread")]
+async fn selected_origin_check_runs_off_worker_and_rechecks_locality() {
+    let worker = std::thread::current().id();
+    let calls = AtomicUsize::new(0);
+    let origin = "http://10.0.0.4:8000";
+    let app = Arc::new(App {
+        selected_origin_check: Some(Box::new(move |selected| {
+            assert_ne!(std::thread::current().id(), worker);
+            assert_eq!(selected, origin);
+            match calls.fetch_add(1, Ordering::Relaxed) {
+                0 => Ok(()),
+                _ => Err("now local".into()),
+            }
+        })),
+        moonshot_messages_path: false,
+        tls_callers: None,
+        ledger: None,
+        node: String::new(),
+        callers: None,
+        failure_log: None,
+        failure_log_unavailable: false,
+        rules: arc_swap::ArcSwap::from_pointee(Rules::default()),
+        client: reqwest::Client::builder().no_proxy().build().unwrap(),
+        media: media::Adapter::new(false, false, "", false).unwrap(),
+        history: None,
+        history_models: Default::default(),
+        tenant: String::new(),
+        reasoning_keys: None,
+        prompt_edge_identity: None,
+        key: Vec::new(),
+        legacy_cache: None,
+        body_budget: Budget::new(1024),
+        stream_budget: Budget::new(1024),
+        inflight: Inflight::new(1),
+        cpu: Arc::new(Semaphore::new(1)),
+        metrics: Default::default(),
+        workers: 1,
+        rules_path: Default::default(),
+        bandwidth: None,
+    });
+    app.verify_selected_origin(origin).await.unwrap();
+    assert_eq!(app.verify_selected_origin(origin).await.unwrap_err(), "now local");
 }
 #[derive(Default, serde::Serialize)]
 struct FirstTimes {

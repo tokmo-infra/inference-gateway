@@ -48,7 +48,7 @@ Chat 和 Responses 可配置表中全部字段。Messages 仅应用 temperature�
 | 字段 | 取值与语义 |
 | --- | --- |
 | `sampling` | 各采样字段独立选择上表中的策略。 |
-| `none_effort` | 公开 effort 字段显式为 none 时，可映射到 low、high、max，或 reject 返回带字段的 400。默认 model，按原模型逻辑，例如 GLM 5.3 系列官方适配将 none 映射到 low。 |
+| `none_effort` | 公开 effort 字段显式为 none 时，可映射到 low、high、max，或 reject 返回带字段的 400。默认 model，按原模型逻辑，例如 GLM 5.3 Flash官方适配将 none 映射到 low。 |
 | `unsupported_effort` | low、high、max、reject 或 model；只处理显式不支持的档位。默认 model：现有 DeepSeek、Kimi 3.1、官方 GLM 适配沿用 max 回退，普通模型沿用透传。缺省档位、父字段的类型和控制冲突仍由模型适配器处理。 |
 | `supported_efforts` | 普通模型自定义可用档位，最多 32 个。设置非法档位回退或拒绝时需声明；回退目标必须在列表内。已有专用适配器使用各协议各自的档位表。 |
 | `background` | model、synchronous、reject。满足下述内联条件时对 true 生效，同步兼容会同时设置 store:false。 |

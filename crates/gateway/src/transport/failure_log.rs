@@ -7,6 +7,7 @@ use http::HeaderMap;
 use serde_json::{Map, Value, json};
 use std::sync::mpsc;
 use std::{
+    cmp::Reverse,
     fs::{self, File, OpenOptions},
     io::{self, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -258,9 +259,16 @@ impl FailureLog {
             .name("shim-failure-log".into())
             .spawn(move || {
                 let _lock = lock;
-                let maintenance = || match &pool {
+                let mut next_expiry = SystemTime::UNIX_EPOCH;
+                let mut maintenance = || match &pool {
                     Some(p) => p.write(None),
-                    None => expire(&dir, backups, SystemTime::now()),
+                    None => {
+                        let now = SystemTime::now();
+                        if now >= next_expiry {
+                            next_expiry = expire(&dir, backups, now)?;
+                        }
+                        Ok(())
+                    }
                 };
                 if maintenance().is_err() {
                     worker.errors.fetch_add(1, Ordering::Relaxed);
@@ -434,7 +442,9 @@ fn private_file(path: &Path) -> io::Result<File> {
 
 // mtime is kept at the first append to each segment. Expire the entire
 // segment at that record's deadline, including the active segment when idle.
-fn expire(dir: &Path, backups: usize, now: SystemTime) -> io::Result<()> {
+fn expire(dir: &Path, backups: usize, now: SystemTime) -> io::Result<SystemTime> {
+    // With one writer, newly created segments cannot expire before this scan's deadline.
+    let mut oldest = now;
     for i in 0..=backups {
         let path = if i == 0 {
             dir.join("failures.jsonl")
@@ -442,41 +452,65 @@ fn expire(dir: &Path, backups: usize, now: SystemTime) -> io::Result<()> {
             dir.join(format!("failures.jsonl.{i}"))
         };
         match fs::symlink_metadata(&path) {
-            Ok(meta)
-                if meta.is_file()
-                    && now
-                        .duration_since(meta.modified()?)
-                        .is_ok_and(|age| age >= RETENTION) =>
-            {
-                fs::remove_file(path)?
+            Ok(meta) if meta.is_file() => {
+                let first = meta.modified()?;
+                if now.duration_since(first).is_ok_and(|age| age >= RETENTION) {
+                    fs::remove_file(path)?;
+                } else {
+                    oldest = oldest.min(first);
+                }
             }
             Ok(_) => (),
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),
             Err(e) => return Err(e),
         }
     }
-    Ok(())
+    Ok(oldest + RETENTION)
+}
+
+fn rotate(dir: &Path, path: &Path, backups: usize) -> io::Result<()> {
+    if backups == 0 {
+        return fs::remove_file(path);
+    }
+    let numbered = |i| dir.join(format!("failures.jsonl.{i}"));
+    let mut segments = Vec::new();
+    for i in 1..=backups {
+        let meta = match fs::symlink_metadata(numbered(i)) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        let first = meta.modified()?;
+        let used = meta.accessed().unwrap_or(first).max(first);
+        segments.push((used, Reverse(i)));
+    }
+    if segments.len() == backups {
+        // Reclaim whole slots, breaking access-time ties in favor of newer segments.
+        segments.sort_unstable();
+        for (_, Reverse(i)) in segments.drain(..(backups + 1).div_ceil(5)) {
+            fs::remove_file(numbered(i))?;
+        }
+        segments.sort_unstable_by_key(|&(_, Reverse(i))| i);
+    }
+    // Close holes from expiry or LRU before shifting; never overwrite a survivor.
+    for (slot, &(_, Reverse(i))) in segments.iter().enumerate() {
+        if i != slot + 1 {
+            fs::rename(numbered(i), numbered(slot + 1))?;
+        }
+    }
+    for i in (1..=segments.len()).rev() {
+        fs::rename(numbered(i), numbered(i + 1))?;
+    }
+    fs::rename(path, numbered(1))
 }
 
 fn append(dir: &Path, max: u64, backups: usize, record: &mut Value) -> io::Result<bool> {
     let (encoded, omitted) = encode(max, record)?;
     let path = dir.join("failures.jsonl");
-    let numbered = |i| dir.join(format!("failures.jsonl.{i}"));
     let mut file = private_file(&path)?;
     if file.metadata()?.len().saturating_add(encoded.len() as u64) > max {
         drop(file);
-        for i in (1..backups).rev() {
-            match fs::rename(numbered(i), numbered(i + 1)) {
-                Ok(()) => (),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                Err(e) => return Err(e),
-            }
-        }
-        if backups == 0 {
-            fs::remove_file(&path)?;
-        } else {
-            fs::rename(&path, numbered(1))?;
-        }
+        rotate(dir, &path, backups)?;
         file = private_file(&path)?;
     }
     let meta = file.metadata()?;
@@ -491,6 +525,7 @@ fn append(dir: &Path, max: u64, backups: usize, record: &mut Value) -> io::Resul
         .and_then(|_| file.set_modified(oldest))
     {
         let _ = file.set_len(end); // avoid leaving a partial JSONL entry after a short write
+        let _ = file.set_modified(oldest);
         return Err(err);
     }
     Ok(omitted)
@@ -562,6 +597,31 @@ mod tests {
             );
         }
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn rotation_keeps_a_recently_read_backup_without_extending_its_ttl() {
+        let dir = tempfile::tempdir().unwrap();
+        let numbered = |i| dir.path().join(format!("failures.jsonl.{i}"));
+        for id in 1..=10 {
+            append(dir.path(), 10, 9, &mut json!({"id": id})).unwrap();
+        }
+        let now = SystemTime::now();
+        for i in 1..=9 {
+            let first = now - Duration::from_secs(i * 60);
+            let used = if i == 9 { now } else { first };
+            private_file(&numbered(i))
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(first).set_accessed(used))
+                .unwrap();
+        }
+        append(dir.path(), 10, 9, &mut json!({"id": 11})).unwrap();
+        assert!(!numbered(9).exists());
+        assert_eq!(fs::read(numbered(8)).unwrap(), b"{\"id\":1}\n");
+        assert_eq!(fs::read(numbered(7)).unwrap(), b"{\"id\":4}\n");
+        expire(dir.path(), 9, now + RETENTION - Duration::from_secs(510)).unwrap();
+        assert!(!numbered(8).exists());
+        assert!(numbered(7).exists());
     }
 
     #[test]

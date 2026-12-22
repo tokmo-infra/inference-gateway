@@ -198,6 +198,33 @@ class Worker(unittest.TestCase):
             self.assertEqual(self.health()['accepted'], 1)
             self.writes(1)
 
+    def test_media_reclaims_one_fifth_and_renews_video(self):
+        self.require_disk()
+        opts = ('--image-cache-max-bytes', str(10 * 8192))
+        video = b'hot-video'
+        with self.running(*opts):
+            self.request(self.post(video, VIDEO, 'video') + '?wait=1')
+            self.writes(1)
+            for n in range(9):
+                self.request(self.post(f'convert-{n}'.encode()) + '?wait=1')
+                self.writes(n + 2)
+        with self.running(*opts):
+            start = time.time_ns()
+            path = '/video/v1/lookup/' + key(video, True)
+            self.assertEqual(self.request(path, headers=VIDEO)[0], video)
+            self.request(self.post(b'convert-incoming') + '?wait=1')
+            self.writes(1)
+            h = self.health()
+            self.assertEqual(h['disk_cache_bytes'], 8 * 8192)
+            for n in range(3):
+                self.request('/image/v1/lookup/' + key(f'convert-{n}'.encode()), status=404)
+            self.assertEqual(self.request(path, headers=VIDEO)[0], video)
+        with sqlite3.connect(self.cache / 'index-v1.sqlite3') as db:
+            used, expires = db.execute('SELECT used, expires FROM entries WHERE key=?',
+                                       (key(video, True),)).fetchone()
+            self.assertGreaterEqual(used, start)
+            self.assertEqual(expires - used, 86400 * 10**9)
+
     def test_blobs_restart_lru_and_truncation(self):
         self.require_disk()
         # Three small entries fit; touching the image makes the video oldest.

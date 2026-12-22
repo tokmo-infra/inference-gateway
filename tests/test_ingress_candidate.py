@@ -19,7 +19,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts/prepare_ingress_candidate.py"
 EXAMPLE = ROOT / "configs/ingress-candidate-review.example.json"
-K3, PRO = "kimi-k3", "kimi-k3.1-pro"
+FLASH, PRO = "glm-5.3-flash", "kimi-k3.1-pro"
 CHAT, MODELS = "/v1/chat/completions", "/v1/models"
 
 
@@ -30,18 +30,17 @@ def digest(s):
 def fixture():
     review = json.loads(EXAMPLE.read_text())
     base = json.loads((ROOT / "configs/backend-bindings.loopback.json").read_text())
+    base["model_routes"][FLASH] = "http://127.0.0.1:28003"
+    base["backend_bindings"][FLASH] = dict(target="legacy", namespace="flash", profile="official-first-v1",
+        version="72c0214", endpoints=["chat/completions"], responses_history="stateless", media_owner="remote-images-worker",
+        media_inputs={"chat/completions": {"image_inline": True, "image_url": True}})
     base["canonical_models"] = list(base["backend_bindings"])
-    legacy = {"model_routes": {K3: review[K3]["destination"]}, "default_route": "http://127.0.0.1:29999"}
-    legacy.update(sampling_defaults={"temperature": 1.0, "top_p": .95}, model_overrides={K3: {
-        "effort_map": {"minimal": "low", "none": "__off", "low": "low", "medium": "high", "high": "high",
-                       "xhigh": "max", "max": "max"}, "effort_default": "high", "effort_invalid_fallback": "high",
-        "effort_passthrough": False, "thinking_off_kwarg": "thinking", "ctk_effort_key": "thinking_effort"}})
     old = {"auth_fail_status": 401, "callers": {
         "old-plain": {"key_sha256": [digest("fixture-plain")], "max_queue": 2, "max_pending": 3,
                       "max_concurrency": 1, "max_wait_s": .2, "max_body_bytes": 16384, "force_include_usage": True},
         "existing-tls": {"listeners": ["tls"], "src_cidrs": ["127.0.0.1/32"], "paths": [CHAT, MODELS],
                          "models": [PRO], "key_sha256": [digest("fixture-tls")]}, "unresolved": {}}}
-    return {"base-rules": base, "legacy-rules": legacy, "old-callers": old, "review": review}
+    return {"base-rules": base, "old-callers": old, "review": review}
 
 
 def run_cli(root, inputs):
@@ -70,13 +69,9 @@ def generated(root, inputs):
 def test_candidate_preserves_other_bindings_and_policies(tmp_path):
     data = fixture()
     pool = ["http://127.0.0.1:28003", "http://127.0.0.1:28004"]
-    data["legacy-rules"]["model_routes"][K3] = data["review"][K3]["destination"] = pool
+    data["base-rules"]["model_routes"][FLASH] = pool
     rules, callers = generated(tmp_path, data)
-    assert rules["model_routes"].pop(K3) == pool
-    b = rules["backend_bindings"].pop(K3)
-    assert b == {"id": K3, "target": "legacy", "model_family": "generic", "media_owner": "backend",
-                 **{k: data["review"][K3][k] for k in ("namespace", "profile", "version", "endpoints", "responses_history")}}
-    assert rules["canonical_models"].pop() == K3 and rules == data["base-rules"]
+    assert rules == data["base-rules"]
     old, reviewed = data["old-callers"]["callers"], data["review"]["callers"]
     assert callers == {"auth_fail_status": 401, "callers": {"existing-tls": old["existing-tls"],
         "old-plain": {**old["old-plain"], **reviewed["old-plain"]["complete"], "listeners": ["plain"]}}}
@@ -84,15 +79,11 @@ def test_candidate_preserves_other_bindings_and_policies(tmp_path):
     assert json.loads((tmp_path / "candidate/callers.json").read_text()) == callers
 
 
-def test_reviewed_old_default_and_explicit_deny_lists(tmp_path):
+def test_reviewed_catalog_and_explicit_deny_lists(tmp_path):
     data = fixture()
     del data["base-rules"]["canonical_models"]
-    del data["legacy-rules"]["model_routes"]
-    data["legacy-rules"].update(canonical_models=[K3], default_route=data["review"][K3]["destination"])
-    data["review"][K3]["route_source"] = "default_route"
     data["review"]["callers"]["old-plain"]["complete"].update(paths=[], models=[])
     rules, callers = generated(tmp_path, data)
-    assert rules["model_routes"][K3] == data["legacy-rules"]["default_route"]
     assert "canonical_models" not in rules  # keep Rust's existing all-bound catalog
     assert callers["callers"]["old-plain"]["paths"] == callers["callers"]["old-plain"]["models"] == []
 
@@ -114,31 +105,10 @@ def test_reviewed_old_default_and_explicit_deny_lists(tmp_path):
     (("old-callers", "callers", "unresolved"), {"key_sha256": [digest("fixture-plain")]}),
     (("old-callers", "callers", "old-plain", "api_key"), "PRIVATE_KEY_SENTINEL"),
     (("old-callers", "callers", "existing-tls", "models"), None),
-    (("review", K3, "evidence"), ""),
-    (("review", K3, "profile"), ""),
-    (("review", K3, "profile"), "unverified"),
-    (("review", K3, "profile"), "official-first-v1"),
-    (("review", K3, "profile"), "performance-default-v1"),
-    (("review", K3, "namespace"), "kimi31-loopback"),
-    (("review", K3, "destination"), "http://127.0.0.1:18001"),
-    (("review", K3, "route_source"), "default_route"),
-    (("review", K3, "responses_history"), None),
-    (("review", K3, "endpoints"), []),
-    (("review", K3, "endpoints"), ["chat/completions", "responses"]),
-    (("review", K3, "endpoints"), ["messages"]),
-    (("legacy-rules", "model_overrides", K3, "effort_default"), "max"),
-    (("legacy-rules", "sampling_defaults", "top_p"), .8),
-    (("legacy-rules", "developer_to_system_for"), [K3.upper()]),
-    (("legacy-rules", "ua_overrides"), [{"set": {"temperature": .4}}]),
-    (("legacy-rules", "force_thinking"), True),
-    (("legacy-rules", "model_routes", PRO), "http://127.0.0.1:28003/"),
-    (("legacy-rules", "model_alias"), {K3.upper(): PRO}),
-    (("legacy-rules", "delegated_models"), [K3.upper()]),
-    (("base-rules", "model_alias"), {PRO: K3}),
-    (("base-rules", "model_routes", K3), "http://127.0.0.1:18001"),
-    (("base-rules", "backend_bindings", K3), {"target": "router-contract"}),
-    (("base-rules", "model_routes", PRO), "http://127.0.0.1:28003/"),
-    (("legacy-rules",), {"canonical_models": [K3]}),
+    (("base-rules", "model_alias"), {PRO: FLASH}),
+    (("base-rules", "model_routes", "unknown"), "http://127.0.0.1:18001"),
+    (("base-rules", "backend_bindings", "unknown"), {"target": "router-contract"}),
+    (("base-rules", "model_routes", PRO), "http://127.0.0.1:0/"),
     (("old-callers",), '{"callers":{},"callers":{}}'),
 ])
 def test_conflict_leaves_no_candidate(tmp_path, path, value):
@@ -158,7 +128,7 @@ def test_ambiguous_keyless_principals_block(tmp_path):
     data = fixture()
     for name in ("old-plain", "unresolved"):
         data["old-callers"]["callers"][name] = {"src_cidrs": ["127.0.0.1/32"], "allow_keyless_src": True,
-                                              "paths": [CHAT], "models": [K3]}
+                                              "paths": [CHAT], "models": [FLASH]}
         data["review"]["callers"][name] = {"evidence": "synthetic review"}
     result = run_cli(tmp_path, data)
     assert result.returncode and "overlapping keyless" in result.stderr
@@ -260,24 +230,22 @@ def candidate_ingress(tmp_path, *, extra_env=None):
 @pytest.mark.parametrize("keyless", [False, True])
 def test_generated_candidate_on_rust_ingress(tmp_path, keyless):
     with ExitStack() as stack:
-        k3_url, k3_seen = upstream(stack)
+        flash_url, flash_seen = upstream(stack)
         pro_url, pro_seen = upstream(stack)
         data = fixture()
-        data["legacy-rules"]["model_routes"][K3] = data["review"][K3]["destination"] = k3_url
-        for model in data["base-rules"]["model_routes"]:
-            data["base-rules"]["model_routes"][model] = pro_url
+        data["base-rules"]["model_routes"].update({FLASH: flash_url, PRO: pro_url})
         data["old-callers"]["callers"]["old-plain"]["allow_keyless_src"] = keyless
-        for name, listener, ip in (("tls-k3", "tls", "127.0.0.1"), ("different-peer", "plain", "192.0.2.1")):
-            data["old-callers"]["callers"][name] = {"listeners": [listener], "paths": [CHAT], "models": [K3],
+        for name, listener, ip in (("tls-flash", "tls", "127.0.0.1"), ("different-peer", "plain", "192.0.2.1")):
+            data["old-callers"]["callers"][name] = {"listeners": [listener], "paths": [CHAT], "models": [FLASH],
                 "src_cidrs": [ip + "/32"], "key_sha256": [digest("fixture-" + name)]}
             data["review"]["callers"][name] = {"evidence": "synthetic inventory"}
         p = run_cli(tmp_path, data)
         assert p.returncode == 0, p.stderr
         plain, tls, trust = stack.enter_context(candidate_ingress(tmp_path))
-        chat = {"model": K3.upper(), "messages": [{"role": "user", "content": "offline"}], "temperature": .3}
+        chat = {"model": FLASH.upper(), "messages": [{"role": "user", "content": "offline"}], "temperature": .3}
         plain_key, tls_key = "fixture-plain", "fixture-tls"
         code, catalog = request(plain, MODELS, plain_key)
-        assert code == 200 and [m["id"] for m in json.loads(catalog)["data"]] == [K3]
+        assert code == 200 and [m["id"] for m in json.loads(catalog)["data"]] == [FLASH]
         assert request(plain, CHAT, plain_key, {**chat, "model": PRO})[0] == 404
         assert request(plain, "/v1/responses", plain_key, chat)[0] == 404
         assert request(tls, CHAT, plain_key, chat, tls=trust)[0] == 403
@@ -286,51 +254,16 @@ def test_generated_candidate_on_rust_ingress(tmp_path, keyless):
         assert request(plain, CHAT, "fixture-different-peer", chat, **{"X-Forwarded-For": "192.0.2.1"})[0] == 403
         if not keyless:
             assert request(plain, CHAT, None, chat)[0] == 401
-        assert not k3_seen and not pro_seen
-        for port, caller, ctx in ((plain, None if keyless else plain_key, None), (tls, "fixture-tls-k3", trust)):
+        assert not flash_seen and not pro_seen
+        for port, caller, ctx in ((plain, None if keyless else plain_key, None), (tls, "fixture-tls-flash", trust)):
             code, reply = request(port, CHAT, caller, chat, tls=ctx)
-            assert code == 200 and json.loads(reply)["model"] == K3
-        assert len(k3_seen) == 2 and not pro_seen
-        for path, wire, headers in k3_seen:
-            assert path == CHAT and wire["model"] == K3 and wire["temperature"] == .3
-            assert wire["reasoning_effort"] == "high" and wire["top_p"] == .95
+            assert code == 200 and json.loads(reply)["model"] == FLASH
+        assert len(flash_seen) == 2 and not pro_seen
+        for path, wire, headers in flash_seen:
+            assert path == CHAT and wire["model"] == FLASH and wire["temperature"] == .3
+            assert wire["reasoning_effort"] == "max" and "top_p" not in wire
             assert "authorization" not in headers
-        assert k3_seen[0][1]["cache_salt"] != k3_seen[1][1]["cache_salt"]
+        assert flash_seen[0][1]["cache_salt"] != flash_seen[1][1]["cache_salt"]
         code, reply = request(tls, CHAT, tls_key, {**chat, "model": PRO}, tls=trust)
         assert code == 200 and json.loads(reply)["model"] == PRO
-        assert len(pro_seen) == 1 and pro_seen[0][1]["model"] == PRO and len(k3_seen) == 2
-
-
-@pytest.mark.skipif(not os.getenv("RUST_SHIM_BINARY"), reason="set RUST_SHIM_BINARY")
-def test_k3_chat_options_on_both_listeners(tmp_path):
-    with ExitStack() as stack:
-        url, seen = upstream(stack)
-        data = fixture()
-        data["legacy-rules"]["model_routes"][K3] = data["review"][K3]["destination"] = url
-        data["old-callers"]["callers"]["existing-tls"].update(
-            listeners=["tls", "plain"], models=[K3, PRO], paths=[CHAT, "/v1/responses", "/v1/messages"])
-        result = run_cli(tmp_path, data)
-        assert result.returncode == 0, result.stderr
-        plain, tls, trust = stack.enter_context(candidate_ingress(tmp_path))
-        base = dict(model=K3.upper(), messages=[dict(role="developer", content="synthetic")],
-                    metadata=dict(reasoning_effort="untouched"), temperature=0, top_p=.33)
-        for port, ctx in ((plain, None), (tls, trust)):
-            for fields, expected in [
-                (dict(reasoning_effort="future"), dict(reasoning_effort="max")),
-                (dict(thinking={"type":"disabled"}, reasoning_effort="high"),
-                 dict(chat_template_kwargs={"thinking":False})),
-                (dict(chat_template_kwargs={"thinking_effort":"medium", "keep":7}),
-                 dict(reasoning_effort="high", chat_template_kwargs={"thinking_effort":"high", "keep":7})),
-            ]:
-                before = len(seen)
-                assert request(port, CHAT, "fixture-tls", {**base, **fields}, tls=ctx)[0] == 200
-                assert len(seen) == before + 1
-                wire = dict(seen[-1][1])
-                assert wire.pop("cache_salt").startswith("v1.")
-                assert wire == {**base, "model":K3, **expected}
-            before = len(seen)
-            bad = dict(base, reasoning_effort="none", chat_template_kwargs=[])
-            assert request(port, CHAT, "fixture-tls", bad, tls=ctx)[0] == 400
-            for path in ("/v1/responses", "/v1/messages"):
-                assert request(port, path, "fixture-tls", base, tls=ctx)[0] == 404
-            assert len(seen) == before
+        assert len(pro_seen) == 1 and pro_seen[0][1]["model"] == PRO and len(flash_seen) == 2

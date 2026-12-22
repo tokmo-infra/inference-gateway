@@ -11,8 +11,8 @@ import pytest
 from test_ingress_candidate import candidate_ingress, digest, request
 
 CHAT, RESP, MSG = '/v1/chat/completions', '/v1/responses', '/v1/messages'
-FULL, FLASH = 'glm-5.3', 'glm-5.3-flash'
-ROUTES = {FULL: (CHAT, RESP), FLASH: (CHAT, RESP, MSG)}
+FLASH = 'glm-5.3-flash'
+ROUTES = {FLASH: (CHAT, RESP, MSG)}
 
 
 def reply(model, path, uid, stream, cached, usage_enabled):
@@ -34,8 +34,7 @@ def reply(model, path, uid, stream, cached, usage_enabled):
             if cached is not None:
                 details = usage['input_tokens_details']
                 details['cache_write_tokens'] = 0
-                if model == FLASH:
-                    details.update(cached_tokens_per_turn=[cached], input_tokens_per_turn=[32])
+                details.update(cached_tokens_per_turn=[cached], input_tokens_per_turn=[32])
             result = dict(id=uid, object='response', model=model, status='completed', output=[], usage=usage)
             frames = [dict(type='response.created', response={**result, 'status': 'in_progress', 'usage': None}),
                       dict(type='response.completed', response=result)]
@@ -95,8 +94,6 @@ def config(root, origins, *, legacy_cache):
     dest = root / 'candidate'; dest.mkdir()
     bindings = {m: dict(target='legacy', namespace=m+'-20261205', version='72c0214', profile='official-first-v1',
                         media_owner='backend', responses_history='stateless', endpoints=[p[4:] for p in ROUTES[m]]) for m in origins}
-    if FULL in bindings:
-        bindings[FULL]['responses_effort_in_template'] = True
     rules = dict(backend_bindings=bindings, model_routes={m: f'http://127.0.0.1:{s.server_port}' for m,s in origins.items()})
     (dest/'rules.json').write_text(json.dumps(rules))
     common = dict(src_cidrs=['127.0.0.1/32'], models=list(origins), paths=[CHAT, RESP, MSG], max_pending=4, max_concurrency=2)
@@ -199,9 +196,6 @@ def test_cache_scope(candidate, model):
     for salt in (None, 'partition-a', 'partition-a'):
         ephemeral, n = once(None,salt); assert ephemeral not in (a,b,other) and n == 0
     assert all(s.startswith('v1.') for s in (a,b,other,forged,ephemeral))
-    other_model = FLASH if model == FULL else FULL
-    w, _ = send(origins[other_model], tls, other_model, CHAT, key='alice', tls=trust, extra=dict(cache_salt='partition-a'))
-    assert w['cache_salt'] != a
 
 
 def test_temperature_reload_per_model(candidate, tmp_path):
@@ -241,7 +235,6 @@ def test_temperature_reload_per_model(candidate, tmp_path):
                            key='alice', extra={**supplied, 'top_p': .8})
             assert wire['temperature'] == supplied.get('temperature', .1)
             assert wire['top_p'] == .8
-    assert 'temperature' not in send(origins[FULL], plain, FULL, CHAT)[0]
     publish(0)
     observe(0)
     publish(2.1)

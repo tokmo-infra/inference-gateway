@@ -75,6 +75,14 @@ async def worker(root, cache_dir=None):
         assert child.returncode == 0, stderr.decode()
 
 
+async def after_invalidation(session):
+    # Serving the fallback is independent of the disk writer's unlink and commit.
+    async with asyncio.timeout(3):
+        while not (h := await health(session))['disk_cache_invalidated']:
+            await asyncio.sleep(.01)
+        return h
+
+
 async def health(session):
     async with session.get(PREFIX+'/health') as reply:
         return await reply.json()
@@ -258,7 +266,8 @@ def test_native_screenshot_reuses_validation_across_restart():
         async with worker(root) as session:
             async with session.get(lookup+'?skip_unchanged=1', headers=KIMI_PNG_HEADERS) as reply:
                 assert reply.status == 404
-            assert (await health(session))['disk_cache_invalidated'] == 1
+            assert (await after_invalidation(session))['disk_cache_invalidated'] == 1
+            assert not receipt.exists()
 
     with tempfile.TemporaryDirectory(dir='/tmp', prefix='media-disk-') as tmp:
         asyncio.run(run(Path(tmp)))
@@ -298,7 +307,7 @@ def test_damaged_native_screenshot_revalidates_and_repopulates(damage):
                     assert reply.status == 404
             jid = await post_job(session, raw, extra=KIMI_PNG_HEADERS)
             await assert_original(session, PREFIX+'/v1/jobs/'+jid+'?wait=1', raw)
-            h = await health(session)
+            h = await after_invalidation(session)
             assert h['disk_cache_invalidated'] == h['accepted'] == 1 and h['converted'] == 0
         async with worker(root) as session:
             await assert_receipt_hit(session, lookup)

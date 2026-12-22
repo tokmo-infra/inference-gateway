@@ -10,8 +10,8 @@ import pytest
 
 from test_plain_source_compat import lab, request, wait, write
 
-DS, K, G, GF = 'deepseek-v4.1-flash-1017', 'kimi-k3.1-pro', 'glm-5.3', 'glm-5.3-flash'
-MODELS = [DS, K, G, GF]
+DS, K, GF = 'deepseek-v4.1-flash-1017', 'kimi-k3.1-pro', 'glm-5.3-flash'
+MODELS = [DS, K, GF]
 CHAT, RESP = '/v1/chat/completions', '/v1/responses'
 BIN = os.getenv('RUST_SHIM_BINARY')
 pytestmark = pytest.mark.skipif(not BIN, reason='requires built Rust gateway')

@@ -165,7 +165,6 @@ def attach_monitor(registry, code):
             "deepseek-v4.1-flash-1017",
             "kimi-k3.1-pro",
             "glm-5.3-flash",
-            "glm-5.3",
         ],
     )
     need(

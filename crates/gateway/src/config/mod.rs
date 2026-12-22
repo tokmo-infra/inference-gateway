@@ -129,8 +129,6 @@ pub struct Binding {
     pub model_family: Option<String>,
     /// Explicit deployment capability; model policy may impose a tighter limit.
     pub max_stop_sequences: Option<usize>,
-    #[serde(default)]
-    pub responses_effort_in_template: bool,
 }
 
 pub mod prefill;
@@ -163,7 +161,6 @@ impl Binding {
             })
     }
     pub fn validate(&self, model: &str) -> Result<(), String> {
-        use crate::models::kimi_k3_chat;
         if let Some(c)=&self.model_contract { c.validate(self)?; }
         self.parameter_policy.validate(model, self)?;
         if let Some(out) = &self.image_output {
@@ -209,16 +206,6 @@ impl Binding {
         if self.isolate_prefix_cache_per_caller && !dynamo {
             return Err("isolate_prefix_cache_per_caller requires dynamo-contract".into());
         }
-        if self.profile == kimi_k3_chat::PROFILE
-            && !(kimi_k3_chat::selected(model, self)
-                && self.endpoints == ["chat/completions"]
-                && self.media_owner() == "backend")
-        {
-            return Err(
-                "standalone K3 Chat profile requires its own native generic Chat-only binding"
-                    .into(),
-            );
-        }
         if self.responses_encrypted_reasoning == Some(true) && !responses {
             return Err("encrypted reasoning requires Responses".into());
         }
@@ -233,11 +220,6 @@ impl Binding {
         }
         if self.max_stop_sequences == Some(0) {
             return Err("max_stop_sequences must be positive".into());
-        }
-        if self.responses_effort_in_template
-            && !(self.target == Target::Legacy && self.contract(model).glm())
-        {
-            return Err("template-only Responses effort requires a native GLM binding".into());
         }
         for (name, value) in [
             ("profile", &self.profile),
@@ -433,14 +415,6 @@ impl Rules {
                 return Err("duplicate model differing only by case".into());
             }
             binding.validate(model)?;
-            if binding.profile == crate::models::kimi_k3_chat::PROFILE
-                && self.model_alias.iter().any(|(from, to)| {
-                    let to = to.as_str().unwrap_or_default();
-                    from.eq_ignore_ascii_case(model) != to.eq_ignore_ascii_case(model)
-                })
-            {
-                return Err("standalone K3 Chat binding cannot alias another model".into());
-            }
             let route = self
                 .model_routes
                 .get(model)
@@ -498,9 +472,8 @@ impl Rules {
                 || self.model_alias.values().filter_map(Value::as_str).any(|old| old.eq_ignore_ascii_case(name)) {
                 return Err("invalid or conflicting public forwarding name".into());
             }
-            let binding = self.backend_bindings.get(&entry.upstream_model).ok_or("forwarding requires a registered upstream model")?;
-            if binding.profile == crate::models::kimi_k3_chat::PROFILE {
-                return Err("standalone K3 Chat binding cannot be aliased".into());
+            if !self.backend_bindings.contains_key(&entry.upstream_model) {
+                return Err("forwarding requires a registered upstream model".into());
             }
             let origin = entry.origin.strip_suffix('/').unwrap_or(&entry.origin);
             let (scheme, host) = origin.split_once("://").ok_or("expected a forwarding origin")?;

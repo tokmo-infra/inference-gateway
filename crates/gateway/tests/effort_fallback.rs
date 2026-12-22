@@ -10,7 +10,6 @@ fn explicit_unsupported_values_reach_each_models_canonical_wire_policy() {
         for (model, family, profile) in [
             ("kimi-k3.1-pro", Family::Kimi, "official-first-v1"),
             ("glm-5.3-flash", Family::Generic, "official-first-v1"),
-            ("glm-5.3", Family::Generic, "official-first-v1"),
             (
                 "deepseek-v4.1-flash-1017",
                 Family::DeepSeek,

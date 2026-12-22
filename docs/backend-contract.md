@@ -79,7 +79,7 @@ K31 的 stop / stop_sequences 在 Shim 协议层最多 5 个字符串，每个�
 
 Binding 可用 `max_stop_sequences` 声明更小的后端能力上限，Shim 在调度前校验。2026-12-05 的 K31 生产迁移按用户决定保留引擎 4 个停止词限制，binding 显式设为 4；该配置下传入第 5 个停止词时，Shim 会在转发前拒绝请求。
 
-GLM-5.3 / Flash 通过独立 `official-first-v1` 策略接入现有原生后端；不应用 Kimi 固定采样或 DS 性能默认值。具体参数、媒体 owner 和现有接口能力见 [GLM 对齐与迁移](glm-alignment-20261205.md)。
+GLM-5.3-Flash 通过独立 `official-first-v1` 策略接入现有原生后端；不应用 Kimi 固定采样或 DS 性能默认值。具体参数、媒体 owner 和现有接口能力见 [GLM 对齐与迁移](glm-alignment-20261205.md)。
 
 DeepSeek Chat 返回的 assistant 消息若同时含等价 `reasoning` / `reasoning_content`，回传时归并为官方 `reasoning_content`，保留原始内容与工具调用，避免 Dynamo 的输入别名解析报 duplicate field。两个非空字段冲突时明确报错，不猜选一个值。依据：[DeepSeek 思考与工具续轮](https://api-docs.deepseek.com/guides/thinking_mode/)。
 

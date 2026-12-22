@@ -227,6 +227,7 @@ pub struct Registry {
     missing_status: u16,
     by_name: BTreeMap<String, Arc<Caller>>,
     by_digest: HashMap<[u8; 32], Arc<Caller>>,
+    keyless: Vec<Arc<Caller>>,
     history_keys: HashMap<[u8; 32], Arc<HistoryGrant>>,
     plain_sources: HashMap<IpAddr, Arc<Caller>>,
 }
@@ -325,6 +326,7 @@ impl Registry {
             missing_status: file.auth_fail_status,
             by_name: BTreeMap::new(),
             by_digest: HashMap::new(),
+            keyless: Vec::new(),
             history_keys: HashMap::new(),
             plain_sources: HashMap::new(),
         };
@@ -404,6 +406,9 @@ impl Registry {
                     .plain_sources
                     .insert(caller.policy.src_cidrs[0].addr(), caller.clone());
             }
+            if caller.policy.allow_keyless_src {
+                result.keyless.push(caller.clone());
+            }
             result.by_name.insert(name, caller);
         }
         for (channel, grant) in file.wg_history_shared_channels {
@@ -450,13 +455,8 @@ impl Registry {
                 return Err("plain compatibility source overlaps another plain caller");
             }
         }
-        let keyless: Vec<_> = result
-            .by_name
-            .values()
-            .filter(|c| c.policy.allow_keyless_src)
-            .collect();
-        for (i, c) in keyless.iter().enumerate() {
-            for other in &keyless[..i] {
+        for (i, c) in result.keyless.iter().enumerate() {
+            for other in &result.keyless[..i] {
                 if c.policy
                     .listeners()
                     .iter()
@@ -585,10 +585,8 @@ impl Registry {
                 "key",
             )
         } else {
-            let caller = self.by_name.values().find(|c| {
-                c.policy.allow_keyless_src
-                    && c.policy.listeners().contains(&listener)
-                    && c.matches(source)
+            let caller = self.keyless.iter().find(|c| {
+                c.policy.listeners().contains(&listener) && c.matches(source)
             });
             (
                 caller.ok_or_else(|| deny(self.missing_status, "missing_caller_key"))?,
@@ -978,6 +976,21 @@ mod compat_tests {
         assert_ne!(src.tenant("d", b"k"), tls.tenant("d", b"k"));
         h.insert("authorization", "Bearer unknown".parse().unwrap());
         assert!(registry.authenticate(&h, other, Listener::Tls).is_err());
+    }
+
+    #[test]
+    fn keyless_grants_follow_the_registry_snapshot_on_reload() {
+        let mut row = keyed();
+        row["allow_keyless_src"] = json!(true);
+        let old = parse(json!({"caller":row})).unwrap();
+        let next = json!({"callers":{"caller":keyed()}});
+        let new = Registry::parse(next.to_string().as_bytes(), Some(&old)).unwrap();
+        let ip = "192.0.2.5".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        assert!(old.authenticate(&headers, ip, Listener::Tls).is_ok());
+        assert!(new.authenticate(&headers, ip, Listener::Tls).is_err());
+        headers.insert("authorization", "Bearer known".parse().unwrap());
+        assert!(new.authenticate(&headers, ip, Listener::Tls).is_ok());
     }
 
     #[test]

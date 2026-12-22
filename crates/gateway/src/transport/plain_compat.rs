@@ -312,7 +312,7 @@ mod tests {
                 true,
             ),
             (
-                "glm-5.3",
+                "unregistered-model",
                 Target::Legacy,
                 "official-first-v1",
                 "72c0214",

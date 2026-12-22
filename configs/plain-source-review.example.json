@@ -6,7 +6,7 @@
       "listeners": ["plain"],
       "src_cidrs": ["192.0.2.41/32"],
       "paths": ["/v1/chat/completions"],
-      "models": ["kimi-k3"],
+      "models": ["glm-5.3-flash"],
       "max_concurrency": 4,
       "max_pending": 6
     },

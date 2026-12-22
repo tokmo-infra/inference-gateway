@@ -2,6 +2,7 @@
 //! retention, rotation and append. No writer keeps a segment descriptor between calls.
 use fs2::FileExt;
 use std::{
+    cell::RefCell,
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
@@ -61,7 +62,6 @@ impl Batch {
         success
     }
 }
-const CHUNK: u64 = 4 << 30;
 const SEG: u64 = 64 << 20;
 const WEEK: u64 = 7 * 86400 * 1_000_000_000;
 fn invalid() -> io::Error {
@@ -96,12 +96,33 @@ fn file(p: &Path, create: bool) -> io::Result<File> {
     }
     Ok(f)
 }
+type Tail = (u64, PathBuf, u64);
+
+// Each log thread owns a snapshot. While holding pool.lock only the two current
+// tails can grow without changing either directory, even during a rolling update.
+#[derive(Clone)]
+struct Inventory {
+    directories: [SystemTime; 2],
+    until: u64,
+    sealed: u64,
+    tails: [Option<Tail>; 2],
+}
+fn segment_meta(path: &Path) -> io::Result<fs::Metadata> {
+    let m = path.symlink_metadata()?;
+    if !m.is_file() || m.nlink() != 1 || m.mode() & 0o777 != 0o600
+        || m.uid() != unsafe { libc::geteuid() }
+    {
+        return Err(invalid());
+    }
+    Ok(m)
+}
+
 #[derive(Clone)]
 pub struct Pool {
     root: PathBuf,
     kind: &'static str,
     cap: u64,
-    batch: u64,
+    inventory: RefCell<Option<Inventory>>,
     seg: u64,
 }
 impl Pool {
@@ -127,7 +148,7 @@ impl Pool {
             root,
             kind,
             cap: CAP,
-            batch: CHUNK,
+            inventory: RefCell::new(None),
             seg: SEG,
         };
         pool.write(None)?;
@@ -142,7 +163,7 @@ impl Pool {
     }
     fn transaction(&self, line: Option<&[u8]>, now: u64) -> io::Result<()> {
         let add = line.map_or(0, |l| l.len() as u64);
-        if add > self.cap - self.batch || line.is_some_and(|l| l.last() != Some(&b'\n')) {
+        if add > self.cap || line.is_some_and(|l| l.last() != Some(&b'\n')) {
             return Err(invalid());
         }
         let lock = file(&self.root.join("pool.lock"), false)?;
@@ -167,71 +188,20 @@ impl Pool {
                 let n = s.trim().parse::<u64>().map_err(|_| invalid())?;
                 self.cap
                     .checked_sub(n)
-                    .filter(|v| *v > self.batch + add)
+                    .filter(|v| *v > 0 && *v >= add)
                     .ok_or_else(invalid)?
             }
             Err(e) => return Err(e),
         };
-        let mut entries = Vec::new();
-        let mut total = 0u64;
-        for k in ["raw", "reasons"] {
-            for e in fs::read_dir(self.root.join(k))? {
-                let e = e?;
-                let p = e.path();
-                let name = e.file_name();
-                let s = name.to_str().ok_or_else(invalid)?;
-                let imported = s.starts_with("archive-");
-                let (stamp, id) = s
-                    .strip_prefix("archive-")
-                    .or_else(|| s.strip_prefix("failure-"))
-                    .and_then(|s| s.strip_suffix(".jsonl"))
-                    .and_then(|s| s.split_once('-'))
-                    .ok_or_else(invalid)?;
-                let t: u64 = stamp.parse().map_err(|_| invalid())?;
-                if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return Err(invalid());
-                }
-                let m = p.symlink_metadata()?;
-                if !m.is_file()
-                    || m.nlink() != 1
-                    || m.mode() & 0o777 != 0o600
-                    || m.uid() != unsafe { libc::geteuid() }
-                {
-                    return Err(invalid());
-                }
-                total = total.checked_add(m.len()).ok_or_else(invalid)?;
-                entries.push((t, p, k, m.len(), imported));
-            }
-        }
         TRANSACTIONS.fetch_add(1, Ordering::Relaxed);
-        if total.saturating_add(add) > cap {
-            entries.sort_unstable();
-        }
-        let goal = if total.saturating_add(add) > cap {
-            total.saturating_sub(self.batch).min(cap - add)
-        } else {
-            total
-        };
-        let mut last = None;
-        for (t, p, k, size, imported) in entries {
-            if now.saturating_sub(t) >= WEEK || total > goal {
-                fs::remove_file(&p)?;
-                total -= size;
-            } else if !imported
-                && k == self.kind
-                && last
-                    .as_ref()
-                    .is_none_or(|(stamp, path, _): &(u64, PathBuf, u64)| (t, &p) > (*stamp, path))
-            {
-                last = Some((t, p, size));
-            }
-        }
+        let (total, last) = self.room(now, add, cap)?;
         if let Some(line) = line {
             let p = if let Some((_, p, _)) = last.filter(|(t, _, sz)| {
                 now.saturating_sub(*t) < 3600_000_000_000 && sz.saturating_add(add) <= self.seg
             }) {
                 p
             } else {
+                self.inventory.replace(None);
                 self.root.join(self.kind).join(format!(
                     "failure-{now}-{}.jsonl",
                     uuid::Uuid::new_v4().simple()
@@ -267,6 +237,82 @@ impl Pool {
         EFFECTIVE.store(cap, Ordering::Relaxed);
         BYTES.store(total + add, Ordering::Relaxed);
         Ok(())
+    }
+    fn room(&self, now: u64, add: u64, cap: u64) -> io::Result<(u64, Option<Tail>)> {
+        let dirs = [self.root.join("raw"), self.root.join("reasons")];
+        let stamps = [dirs[0].symlink_metadata()?.modified()?, dirs[1].symlink_metadata()?.modified()?];
+        let slot = usize::from(self.kind == "reasons");
+        if let Some(index) = self.inventory.borrow_mut().as_mut()
+            && index.directories == stamps && now < index.until
+        {
+            let mut bytes = index.sealed;
+            for (_, path, size) in index.tails.iter_mut().flatten() {
+                *size = segment_meta(path)?.len();
+                bytes = bytes.checked_add(*size).ok_or_else(invalid)?;
+            }
+            if bytes <= cap - add {
+                return Ok((bytes, index.tails[slot].clone()));
+            }
+        }
+        self.inventory.replace(None);
+        let mut entries = Vec::new();
+        let mut total = 0u64;
+        for (k, dir) in dirs.iter().enumerate() {
+            for e in fs::read_dir(dir)? {
+                let e = e?;
+                let p = e.path();
+                let name = e.file_name();
+                let s = name.to_str().ok_or_else(invalid)?;
+                let imported = s.starts_with("archive-");
+                let (stamp, id) = s
+                    .strip_prefix("archive-")
+                    .or_else(|| s.strip_prefix("failure-"))
+                    .and_then(|s| s.strip_suffix(".jsonl"))
+                    .and_then(|s| s.split_once('-'))
+                    .ok_or_else(invalid)?;
+                let t: u64 = stamp.parse().map_err(|_| invalid())?;
+                if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(invalid());
+                }
+                let m = segment_meta(&p)?;
+                // Reads may improve recency, but never extend the segment deadline.
+                let used = m.accessed().ok().filter(|a| m.modified().is_ok_and(|w| *a > w))
+                    .and_then(|a| a.duration_since(UNIX_EPOCH).ok())
+                    .map_or(t, |a| t.max(a.as_nanos() as u64));
+                total = total.checked_add(m.len()).ok_or_else(invalid)?;
+                entries.push((now.saturating_sub(t) < WEEK, used, t, p, k, m.len(), imported));
+            }
+        }
+        let goal = if total > cap - add {
+            entries.sort_unstable(); // Expired first, then least recently accessed.
+            (cap - cap.div_ceil(5)).saturating_sub(add)
+        } else { total };
+        let mut index = Inventory {
+            directories: stamps, until: now.saturating_add(30_000_000_000),
+            sealed: 0, tails: [None, None],
+        };
+        for (live, _, t, p, k, size, imported) in entries {
+            if !live || total > goal {
+                fs::remove_file(&p)?;
+                total -= size;
+                continue;
+            }
+            index.until = index.until.min(t.saturating_add(WEEK));
+            if !imported && index.tails[k].as_ref().is_none_or(|(stamp, path, _)| (t, &p) > (*stamp, path)) {
+                index.tails[k] = Some((t, p, size));
+            }
+        }
+        index.sealed = total - index.tails.iter().flatten().map(|x| x.2).sum::<u64>();
+        let last = index.tails[slot].clone();
+        // A directory can change twice in one filesystem clock tick. Keep only a
+        // settled snapshot; the next writer rescans after rotation or deletion.
+        if stamps.iter().all(|t| t.elapsed().is_ok_and(|age| age.as_millis() >= 20))
+            && dirs[0].metadata()?.modified()? == stamps[0]
+            && dirs[1].metadata()?.modified()? == stamps[1]
+        {
+            self.inventory.replace(Some(index));
+        }
+        Ok((total, last))
     }
 }
 
@@ -340,13 +386,13 @@ mod tests {
         assert_eq!(items.len(), 160);
         assert_eq!(content.lines().count(), 160);
         let archives = d.path().join("reasons");
-        assert_eq!(fs::read_dir(&archives).unwrap().count(), 28);
+        assert_eq!(fs::read_dir(&archives).unwrap().count(), 25);
         for n in 0..32 {
             assert_eq!(
                 archives
                     .join(format!("archive-{}-{:032x}.jsonl", now - 100 + n, n))
                     .exists(),
-                n >= 4
+                n >= 7
             );
         }
     }
@@ -355,7 +401,6 @@ mod tests {
         let d = root();
         let mut p = Pool::open(d.path().into(), "reasons").unwrap();
         p.cap = 40;
-        p.batch = 16;
         p.seg = 8;
         let line = b"1234567\n";
         for n in 1..=5 {
@@ -373,6 +418,25 @@ mod tests {
         file(&last, false).unwrap().write_all(b"bad").unwrap();
         p.transaction(Some(b"1\n"), 7).unwrap();
         assert_eq!(fs::read(last).unwrap(), b"1234567\n1\n");
+    }
+
+    #[test]
+    fn reads_protect_cold_segments_only_until_their_retention_deadline() {
+        let d = root();
+        let mut pool = Pool::open(d.path().into(), "raw").unwrap();
+        pool.cap = 100;
+        pool.seg = 10;
+        let start = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64;
+        let path = |i| d.path().join("raw").join(format!("archive-{}-{i:032x}.jsonl", start + i));
+        for i in 0..10_u64 { file(&path(i), true).unwrap().set_len(10).unwrap(); }
+        let recent = SystemTime::now() + std::time::Duration::from_secs(1);
+        file(&path(0), false).unwrap().set_times(fs::FileTimes::new().set_accessed(recent)).unwrap();
+        pool.transaction(Some(b"123456789\n"), start+100).unwrap();
+        assert!(path(0).exists());
+        assert!(!path(1).exists() && !path(2).exists() && !path(3).exists());
+        assert!(path(4).exists());
+        pool.transaction(None, start + WEEK).unwrap();
+        assert!(!path(0).exists() && path(4).exists());
     }
 
     #[test]

@@ -24,7 +24,6 @@ fn only_reviewed_models_and_targets_are_eligible() {
         (DS, Target::Dynamo),
         ("deepseek-v4.1-flash-1214", Target::Dynamo),
         (K31, Target::Router),
-        ("glm-5.3", Target::Legacy),
         ("glm-5.3-flash", Target::Legacy),
     ] {
         for target in [Target::Dynamo, Target::Router, Target::Legacy] {
@@ -34,7 +33,10 @@ fn only_reviewed_models_and_targets_are_eligible() {
             );
         }
     }
-    assert!(!LegacyBindingCache::supports("kimi-k3", Target::Router));
+    for retired in ["kimi-k3", "glm-5.3"] {
+        assert!(!LegacyBindingCache::supports(retired, Target::Router));
+        assert!(!LegacyBindingCache::supports(retired, Target::Legacy));
+    }
     assert!(LegacyBindingCache::new("  ".into(), vec![1; 32]).is_err());
     assert!(LegacyBindingCache::new("old".into(), vec![1; 31]).is_err());
 }

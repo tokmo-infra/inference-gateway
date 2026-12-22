@@ -876,15 +876,12 @@ async fn run(
     if let Some(cluster) = app.history.as_ref().filter(|_| inline_history) {
         let cluster = Arc::downgrade(cluster);
         background.spawn(async move {
-            use tokmo_gateway::history::{MAINTENANCE_IDLE, MAINTENANCE_STEP};
+            use tokmo_gateway::history::MAINTENANCE_IDLE;
             let mut delay = MAINTENANCE_IDLE;
             loop {
                 tokio::time::sleep(delay).await;
                 let Some(cluster) = cluster.upgrade() else { break };
-                delay = match cluster.local_call("cleanup", vec![]).await {
-                    Ok(serde_json::Value::Bool(true)) => MAINTENANCE_STEP,
-                    _ => MAINTENANCE_IDLE,
-                };
+                delay = cluster.maintain_inline().await;
             }
         });
     }

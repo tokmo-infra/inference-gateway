@@ -13,13 +13,13 @@ use std::{
     io::{self, Read, Write},
     os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
-    sync::Semaphore,
+    sync::{Mutex, Semaphore},
     task::JoinSet,
     time::timeout,
 };
@@ -496,20 +496,16 @@ impl Authority {
             tokio::select! {
                 _ = &mut shutdown => break Ok(()),
                 done = tasks.join_next(), if !tasks.is_empty() => {
-                    if let Some(Ok(Some(more))) = done {
+                    if let Some(Ok(Some(delay))) = done {
                         cleaning = false;
-                        let delay = if more { super::MAINTENANCE_STEP } else { super::MAINTENANCE_IDLE };
                         tick.as_mut().reset(tokio::time::Instant::now() + delay);
                     }
                 }
                 _ = &mut tick, if !cleaning => {
-                    // No admission slot, no backlog of cleaners waiting on the store.
+                    // FIFO behind pending reads/writes, never more than one maintenance turn.
                     cleaning = true;
                     let store = self.store.clone();
-                    tasks.spawn_blocking(move || {
-                        let Ok(mut store) = store.try_lock() else { return Some(true) };
-                        Some(matches!(store.db.dispatch("cleanup", &[]), Ok(Value::Bool(true))))
-                    });
+                    tasks.spawn_blocking(move || Some(store.blocking_lock().db.maintenance_delay()));
                 }
                 (accepted, slot) = async {
                     let slot = slots.clone().acquire_owned().await.expect("authority slots stay open");
@@ -564,8 +560,7 @@ async fn serve_one(
                 let (result, _slot) = tokio::task::spawn_blocking(move || {
                     let result = begin_arguments(args).and_then(|(access, retry, _)| {
                         store
-                            .lock()
-                            .or_unavailable()?
+                            .blocking_lock()
                             .db
                             .check_conversation_conflict(&access, &retry)?;
                         Err(unavailable())
@@ -644,8 +639,7 @@ async fn serve_conversation(
     let db = store.clone();
     let prepared = tokio::task::spawn_blocking(move || {
         let result = begin_arguments(args).and_then(|(access, retry, items)| {
-            db.lock()
-                .or_unavailable()?
+            db.blocking_lock()
                 .db
                 .prepare_conversation_snapshot(access, items, None, Some(retry))
         });
@@ -668,8 +662,7 @@ async fn serve_conversation(
                     return Err(unavailable());
                 }
                 store
-                    .lock()
-                    .or_unavailable()?
+                    .blocking_lock()
                     .db
                     .commit_conversation(&pending, output)?;
                 Ok(Value::Null)
@@ -690,8 +683,7 @@ fn dispatch(store: &Mutex<Store>, owner: &str, request: Request) -> Result<Value
             let id = conversation_id(id)?;
             let principal = hex_arg(principal)?;
             return store
-                .lock()
-                .or_unavailable()?
+                .blocking_lock()
                 .db
                 .conversation_summary(id, principal);
         }
@@ -700,7 +692,7 @@ fn dispatch(store: &Mutex<Store>, owner: &str, request: Request) -> Result<Value
             if !metadata.is_object() || (!retry.is_null() && !retry.as_str().is_some_and(|v| is_hex(v, 64))) {
                 return Err(unavailable());
             }
-            return store.lock().or_unavailable()?.db.insert_keyed(
+            return store.blocking_lock().db.insert_keyed(
                 principal,
                 metadata.clone(),
                 vec![],
@@ -734,5 +726,5 @@ fn dispatch(store: &Mutex<Store>, owner: &str, request: Request) -> Result<Value
     {
         return Err(missing());
     }
-    store.lock().or_unavailable()?.db.dispatch(&op, &args)
+    store.blocking_lock().db.dispatch(&op, &args)
 }

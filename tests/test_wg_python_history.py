@@ -14,7 +14,7 @@ PATH = '/v1/responses'
 DS = 'deepseek-v4.1-flash-1017'
 DS1214 = 'deepseek-v4.1-flash-1214'
 WG_MODELS = (DS, DS1214, 'kimi-k3.1-pro')
-GLM_MODELS = ('glm-5.3', 'glm-5.3-flash')
+GLM_MODELS = ('glm-5.3-flash',)
 A, B, UNCONFIGURED = ('127.0.0.1', '127.0.0.2', '127.0.0.3')
 
 

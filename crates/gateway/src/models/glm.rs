@@ -1,6 +1,6 @@
-//! Official GLM 5.3 controls over the existing native backend endpoints.
+//! Official GLM 5.3 Flash controls over the existing native backend endpoints.
 use crate::error::invalid;
-use crate::{error::ApiError, media, protocol::Api};
+use crate::{error::ApiError, protocol::Api};
 use serde_json::{Value, json};
 
 pub fn supports(model: &str) -> bool {
@@ -8,19 +8,6 @@ pub fn supports(model: &str) -> bool {
 }
 
 pub fn apply(body: &mut Value, api: Api) -> Result<Vec<String>, ApiError> {
-    let contract = super::Model::lookup(body["model"].as_str().unwrap_or_default());
-    apply_resolved(body, api, contract)
-}
-pub(crate) fn apply_resolved(
-    body: &mut Value,
-    api: Api,
-    contract: &super::Model,
-) -> Result<Vec<String>, ApiError> {
-    if contract.adapter == super::Adapter::GlmText
-        && let Some(slot) = media::slots_for(body, api, contract).first()
-    {
-        return invalid(&slot.location, "GLM-5.3 accepts text input only.");
-    }
     let obj = body
         .as_object_mut()
         .ok_or_else(|| ApiError::invalid("", "Expected an object."))?;
@@ -63,7 +50,7 @@ pub(crate) fn apply_resolved(
     let (map, key, path) = super::effort::public_grade(obj, api)?;
     let legacy_none = map.get(key).and_then(Value::as_str) == Some("none");
     let effort = match map.get(key) {
-        // Older clients send `none`. GLM 5.3 always thinks; use its lowest native effort.
+        // Older clients send `none`. GLM 5.3 Flash always thinks; use its lowest native effort.
         Some(_) if legacy_none => "low".into(),
         Some(value) => valid_effort(value, path)?,
         None => template_effort.clone().unwrap_or_else(|| "max".into()),

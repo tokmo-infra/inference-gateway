@@ -235,20 +235,13 @@ pub async fn discover(client: &reqwest::Client, origin: &str) -> Option<BTreeSet
     }
 }
 
-pub fn prepare(app: &App, rules: &super::Rules) {
+pub fn prepare(app: &Arc<App>, rules: &super::Rules) {
     for (model, binding) in &rules.backend_bindings {
         for (origin, policy) in &binding.prefill_admission {
             if matches!(policy.mode, Mode::Off) {
                 continue;
             }
-            if rules.hot_backend_origins.is_some()
-                && !app
-                    .selected_origin_check
-                    .as_ref()
-                    .is_some_and(|check| check(origin).is_ok())
-            {
-                continue;
-            }
+            let check = rules.hot_backend_origins.is_some().then(|| app.clone());
             let (client, model, origin, policy) = (
                 app.client.clone(),
                 model.clone(),
@@ -256,6 +249,11 @@ pub fn prepare(app: &App, rules: &super::Rules) {
                 policy.clone(),
             );
             tokio::spawn(async move {
+                if let Some(app) = check
+                    && app.verify_selected_origin(&origin).await.is_err()
+                {
+                    return;
+                }
                 let result =
                     tokio::time::timeout(Duration::from_secs(3), discover(&client, &origin)).await;
                 if let Ok(Some(ranks)) = result {

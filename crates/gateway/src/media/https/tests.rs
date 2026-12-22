@@ -1055,7 +1055,7 @@ async fn remote_images_follow_the_inline_worker_capability() {
     let budget = Budget::new(128 * 1024 * 1024);
     let scope = "a".repeat(64);
     let mut body = payload(Api::Chat, Some(&format!("https://{HOST}/png")), false);
-    body["model"] = json!("glm-5.3");
+    body["model"] = json!("unmanaged-text-fixture");
     let original = body.clone();
     let blocked = adapter
         .transform(
@@ -1087,7 +1087,7 @@ async fn remote_images_follow_the_inline_worker_capability() {
         body["messages"][0]["content"][0]["image_url"]["url"],
         format!("data:image/png;base64,{PNG}")
     );
-    let mut nested = json!({"model":"glm-5.3", "messages":[{"role":"user", "content":[{
+    let mut nested = json!({"model":"unmanaged-text-fixture", "messages":[{"role":"user", "content":[{
         "type":"tool_result", "tool_use_id":"t1", "content":[{"type":"document", "source":{"type":"content", "content":[{
         "type":"image", "source":{"type":"url", "url":format!("https://{HOST}/png")}}]}}]}]}]});
     assert_eq!(

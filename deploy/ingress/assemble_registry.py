@@ -62,7 +62,7 @@ def merge(wg, old, review):
         nets = row["src_cidrs"]
         need(len(nets) == 1 and nets[0] not in sources, "duplicate WG source")
         sources.add(nets[0])
-        need("kimi-k3" not in row["models"], "standalone K3 outside WG grant")
+        need(set(row["models"]).isdisjoint({"kimi-k3", "glm-5.3"}), "retired model in WG grant")
     need(
         sources == {"10.98.0.2/32", "10.98.0.3/32", "10.98.0.4/32"},
         "WG source set mismatch",

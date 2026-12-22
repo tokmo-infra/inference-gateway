@@ -5,7 +5,7 @@ import os
 
 import pytest
 
-from test_ingress_candidate import (CHAT, K3, PRO, ROOT, candidate_ingress, fixture, generated,
+from test_ingress_candidate import (CHAT, FLASH, PRO, ROOT, candidate_ingress, fixture, generated,
                                     request, run_cli, upstream)
 
 
@@ -104,13 +104,11 @@ def test_generated_source_and_old_tls_share_peer_only(tmp_path):
     with ExitStack() as stack:
         url, calls = upstream(stack)
         pro_url, pro_calls = upstream(stack)
-        data["review"][K3]["destination"] = data["legacy-rules"]["model_routes"][K3] = url
-        for m in data["base-rules"]["model_routes"]:
-            data["base-rules"]["model_routes"][m] = pro_url
+        data["base-rules"]["model_routes"].update({FLASH: url, PRO: pro_url})
         result = run_cli(tmp_path, data)
         assert result.returncode == 0, result.stderr
         plain, tls, trust = stack.enter_context(candidate_ingress(tmp_path))
-        body = {"model": K3, "messages": [{"role": "user", "content": "fixture"}]}
+        body = {"model": FLASH, "messages": [{"role": "user", "content": "fixture"}]}
         for _ in range(2):
             assert request(plain, CHAT, body=body)[0] == 200
         assert len(calls) == 2 and calls[0][1]["cache_salt"] != calls[1][1]["cache_salt"]

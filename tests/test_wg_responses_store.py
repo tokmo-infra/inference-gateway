@@ -15,7 +15,7 @@ DS = 'deepseek-v4.1-flash-1017'
 DS1214 = 'deepseek-v4.1-flash-1214'
 K = 'kimi-k3.1-pro'
 STORED_MODELS = (DS, DS1214, K)
-GLMS = ['glm-5.3', 'glm-5.3-flash']
+GLMS = ['glm-5.3-flash',]
 BIN = os.environ.get('RUST_SHIM_BINARY')
 pytestmark = pytest.mark.skipif(not BIN, reason='requires built gateway')
 

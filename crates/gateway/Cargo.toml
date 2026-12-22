@@ -8,7 +8,7 @@ license.workspace = true
 [dependencies]
 der = { version = "0.7.10", features = ["std"] }
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["unbounded_depth"] }
 http.workspace = true
 hmac.workspace = true
 sha2.workspace = true

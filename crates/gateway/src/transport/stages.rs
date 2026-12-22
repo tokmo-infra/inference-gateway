@@ -89,13 +89,7 @@ pub(super) async fn parse_request(
     obs.diagnostic.stage = "json_parse";
     obs.stage("validate_request");
     let (body, reservation) = cpu(app, move || {
-        let body: Value = serde_json::from_slice(&raw).map_err(|_| {
-            ApiError::bad_request(
-                "invalid_json",
-                None,
-                "Send a valid JSON request body within the supported nesting depth.",
-            )
-        })?;
+        let body = super::deep_tools::parse(&raw)?;
         Ok((body, reservation))
     })
     .await?;

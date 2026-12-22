@@ -890,9 +890,10 @@ async fn run(
             }
         });
     }
+    let finish_http1 = primary_standby::FinishHttp1::default();
     let guarded = |router| {
         if candidate.is_some() {
-            primary_standby::drain_gate(router, shutdown.subscribe())
+            primary_standby::drain_gate(router, shutdown.subscribe(), finish_http1.clone())
         } else {
             router
         }
@@ -1013,8 +1014,12 @@ async fn run(
         if let Some((candidate, plan)) = candidate.as_deref().zip(plan.as_ref())
             && candidate.monitors_running()
         {
+            let marker = primary_standby::FinishHttp1::marker();
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
+                if let Some(path) = &marker {
+                    finish_http1.refresh(path).await;
+                }
                 if let Err(err) = candidate.verify_running(plan, &app.rules.load()) {
                     break Err(format!(
                         "primary-standby ownership or listener locality lost: {err}"

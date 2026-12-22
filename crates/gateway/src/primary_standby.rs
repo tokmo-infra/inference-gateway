@@ -124,12 +124,36 @@ pub struct BoundListeners {
     pub management: tokio::net::TcpListener,
 }
 
+/// A release can ask clients to reconnect after the response, before shutdown.
+/// Scope the root-owned marker to one systemd run so a restart starts clean.
+#[derive(Clone, Default)]
+pub struct FinishHttp1(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl FinishHttp1 {
+    pub fn marker() -> Option<std::path::PathBuf> {
+        let id = env::var("INVOCATION_ID").ok()?;
+        (id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| format!("/run/shim-finish-http1-{id}").into())
+    }
+
+    pub async fn refresh(&self, marker: &Path) {
+        let enabled = tokio::fs::symlink_metadata(marker).await.is_ok_and(|m| {
+            m.is_file() && m.uid() == 0 && m.mode() & 0o022 == 0 && m.len() == 0
+        });
+        if self.0.swap(enabled, std::sync::atomic::Ordering::Relaxed) != enabled {
+            eprintln!("Shim finish HTTP/1 connections after response: {enabled}");
+        }
+    }
+}
+
 pub fn drain_gate(
     router: axum::Router,
     closing: tokio::sync::watch::Receiver<bool>,
+    finish: FinishHttp1,
 ) -> axum::Router {
+    type State = (tokio::sync::watch::Receiver<bool>, FinishHttp1);
     async fn admit(
-        axum::extract::State(closing): axum::extract::State<tokio::sync::watch::Receiver<bool>>,
+        axum::extract::State((closing, finish)): axum::extract::State<State>,
         request: axum::extract::Request,
         next: axum::middleware::Next,
     ) -> axum::response::Response {
@@ -137,9 +161,16 @@ pub fn drain_gate(
         if *closing.borrow() {
             return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
-        next.run(request).await
+        let http1 = matches!(request.version(), http::Version::HTTP_10 | http::Version::HTTP_11);
+        let mut response = next.run(request).await;
+        if http1 && finish.0.load(std::sync::atomic::Ordering::Relaxed)
+            && response.status() != http::StatusCode::SWITCHING_PROTOCOLS
+        {
+            response.headers_mut().insert(http::header::CONNECTION, http::HeaderValue::from_static("close"));
+        }
+        response
     }
-    router.layer(axum::middleware::from_fn_with_state(closing, admit))
+    router.layer(axum::middleware::from_fn_with_state((closing, finish), admit))
 }
 
 impl BindPlan {
@@ -833,6 +864,49 @@ fn local_addresses() -> Result<LocalAddresses, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn finish_http1_preserves_stream_and_allows_rollback() {
+        use axum::{Router, body::Body, routing::get};
+        use http::{Request, Version, header::CONNECTION};
+        use tower::ServiceExt;
+
+        let (shutdown, rx) = tokio::sync::watch::channel(false);
+        let finish = FinishHttp1::default();
+        let router = drain_gate(
+            Router::new().route("/", get(|| async {
+                Body::from_stream(async_stream::stream! {
+                    yield Ok::<_, std::io::Error>("data: first\n\n");
+                    tokio::task::yield_now().await;
+                    yield Ok("data: [DONE]\n\n");
+                })
+            })),
+            rx,
+            finish.clone(),
+        );
+        let request = |version| {
+            router.clone().oneshot(Request::builder().version(version).body(Body::empty()).unwrap())
+        };
+        let active = request(Version::HTTP_11).await.unwrap();
+        assert!(!active.headers().contains_key(CONNECTION));
+        finish.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        let last = request(Version::HTTP_11).await.unwrap();
+        assert_eq!(last.headers()[CONNECTION], "close");
+        let h2 = request(Version::HTTP_2).await.unwrap();
+        assert!(!h2.headers().contains_key(CONNECTION));
+        for response in [active, last, h2] {
+            assert_eq!(response.status(), 200);
+            let bytes = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+            assert_eq!(bytes, "data: first\n\ndata: [DONE]\n\n");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        finish.refresh(&dir.path().join("absent")).await;
+        let restored = request(Version::HTTP_11).await.unwrap();
+        assert!(!restored.headers().contains_key(CONNECTION));
+        shutdown.send_replace(true);
+        assert_eq!(request(Version::HTTP_11).await.unwrap().status(), 503);
+    }
+
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
     }

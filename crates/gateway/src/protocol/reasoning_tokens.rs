@@ -90,6 +90,7 @@ pub struct Counters {
     expired: AtomicU64,
     recovered: AtomicU64,
     missing_id: AtomicU64,
+    foreign_skipped: AtomicU64,
     item_ids: Mutex<ItemIds>,
 }
 impl Counters {
@@ -109,6 +110,7 @@ impl Counters {
             ("decrypt", "expired", &self.expired),
             ("item_id", "recovered", &self.recovered),
             ("item_id", "missing", &self.missing_id),
+            ("replay", "foreign_skipped", &self.foreign_skipped),
         ] {
             writeln!(out, r#"shim_reasoning_operations_total{{operation="{op}",result="{result}"}} {}"#, count.load(Relaxed)).unwrap();
         }
@@ -245,6 +247,17 @@ pub fn has_shim_input(body: &Value) -> bool {
     encrypted_items(body).any(|v| v.as_str().is_some_and(|s| s.starts_with(PREFIX)))
 }
 
+// A provider-local reference (hyphenated UUID + decimal index) carries no
+// reasoning we can restore. Only omit this recognized wire format.
+fn foreign_reference(token: &str) -> bool {
+    let Some((id, suffix)) = token.split_at_checked(36) else {
+        return false;
+    };
+    suffix.strip_prefix('-').is_some_and(|n| {
+        !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && uuid::Uuid::try_parse(id).is_ok()
+    })
+}
+
 fn seconds() -> Result<u64> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -279,6 +292,7 @@ impl Session {
                 continue;
             };
             let mut expired = false;
+            let mut foreign = 0;
             for (index, item) in xs.iter_mut().enumerate() {
                 if item["type"] != "reasoning" || item["encrypted_content"].is_null() {
                     continue;
@@ -288,6 +302,10 @@ impl Session {
                     .ok_or_else(|| reject(&self.counters.malformed))?;
                 if token.len() > 2 * MAX_ITEM {
                     return Err(ApiError::size_limit("input.encrypted_content", "reasoning_item_too_large", "Encrypted reasoning item exceeds the per-item size limit."));
+                }
+                if foreign_reference(token) {
+                    foreign += 1;
+                    continue;
                 }
                 reservation.grow(token.len().saturating_mul(2).saturating_add(256))?;
                 let hash = fingerprint(token);
@@ -320,11 +338,16 @@ impl Session {
                 map.insert("content".into(), content);
                 map.insert("summary".into(), json!([]));
             }
-            if expired {
-                // Only authenticated, expired legacy items still have ciphertext here.
+            if expired || foreign > 0 {
+                // Compact once, after validation, so errors refer to the original indices.
                 xs.retain(|x| x["type"] != "reasoning" || x["encrypted_content"].is_null());
-                if xs.is_empty() {
+                if xs.is_empty() || (foreign > 0 && !xs.iter().any(|x| {
+                    x["type"] != "reasoning" && (x["type"].is_string() || x["role"].is_string())
+                })) {
                     return Err(ApiError::invalid(k, "Resend the conversation messages in input."));
+                }
+                if foreign > 0 {
+                    self.counters.foreign_skipped.fetch_add(foreign, Relaxed);
                 }
             }
         }
@@ -517,17 +540,27 @@ mod tests {
         let budget = crate::transport::budget::Budget::new(1 << 20);
         let restore = |b: &mut Value| reader.restore(b, &mut budget.reservation(), true);
         let missing = json!({"type":"reasoning", "encrypted_content":issued["encrypted_content"]});
-        let mut cold = json!({"input":[{}, {}, {}, missing]});
+        let foreign = json!({"type":"reasoning", "encrypted_content":"65fc5367-892b-4875-ab33-826ff86d6d38-1"});
+        let next = json!({"role":"user","content":"continue"});
+        let mut cold = json!({"input":[foreign, next, foreign, missing]});
         let err = restore(&mut cold).unwrap_err();
         assert_eq!((err.status, err.param.as_deref()), (400, Some("input[3].id")));
         restore(&mut json!({"input":[issued]})).unwrap();
         restore(&mut cold).unwrap();
-        assert_eq!(cold["input"][3]["id"], "rs_1");
-        assert_eq!(cold["input"][3]["content"], issued["content"]);
+        assert_eq!(cold["input"].as_array().unwrap().len(), 2);
+        assert_eq!(cold["input"][0], next);
+        assert_eq!(cold["input"][1]["id"], "rs_1");
+        assert_eq!(cold["input"][1]["content"], issued["content"]);
+        assert_eq!(cold["chat_template_kwargs"]["drop_thinking"], false);
+        for token in ["shim-r1.corrupt", "not-a-token", "65fc5367-892b-4875-ab33-826ff86d6d38-x"] {
+            let bad = json!({"type":"reasoning", "id":"r1", "encrypted_content":token});
+            let err = restore(&mut json!({"input":[foreign, bad, next]})).unwrap_err();
+            assert_eq!((err.status, err.param.as_deref()), (400, Some("input.encrypted_content")));
+        }
         for id in [Value::Null, json!(""), json!("wrong")] {
             let mut item = missing.clone();
             item["id"] = id;
-            assert_eq!(restore(&mut json!({"input":[item]})).unwrap_err().status, 400);
+            assert_eq!(restore(&mut json!({"input":[foreign, item, next]})).unwrap_err().status, 400);
         }
     }
 

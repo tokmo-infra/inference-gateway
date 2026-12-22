@@ -553,9 +553,12 @@ async fn encrypted_reasoning_round_trips_without_storing_the_turn() {
             .header("x-shim-history-proof", proof(tenant))
             .json(&body)
     };
+    let foreign = json!({"type":"reasoning", "summary":[],
+        "encrypted_content":"c07d19a2-04dc-43c4-8def-90a1bc341204-0"});
     for body in [
         json!({"model":"blocked","input":"first","include":["reasoning.encrypted_content"]}),
         json!({"model":"blocked","store":false,"input":[{"type":"reasoning","id":"item","encrypted_content":"shim-r1.invalid"}]}),
+        json!({"model":"blocked","input":[foreign,{"role":"user","content":"next"}]}),
     ] {
         let reply = post("alpha", body).send().await.unwrap();
         assert_eq!(reply.status(), 400);
@@ -682,6 +685,36 @@ async fn encrypted_reasoning_round_trips_without_storing_the_turn() {
     assert!(metrics.contains(r#"operation="encrypt",result="success"} 4"#));
     assert!(metrics.contains(r#"operation="decrypt",result="success"} 4"#));
     assert!(metrics.contains(r#"operation="decrypt",result="authentication"} 12"#));
+    // Replay across providers retains the visible conversation and tool pairing.
+    let visible = json!([
+        {"role":"user","content":"check status"},
+        {"type":"function_call","name":"status","call_id":"c1","arguments":"{}"},
+        {"type":"function_call_output","call_id":"c1","output":"ready"},
+        {"role":"assistant","content":"ready"},
+        {"role":"user","content":"continue"}
+    ]);
+    let mut with_id = foreign.clone();
+    with_id["id"] = json!("foreign_item");
+    with_id["encrypted_content"] = json!("c07d19a2-04dc-43c4-8def-90a1bc341204-12");
+    let mut replay = json!({"model":MODEL,"input":[visible[0], foreign, visible[1], visible[2],
+        with_id, visible[3], foreign, visible[4]], "stream":true, "store":false,
+        "include":["reasoning.encrypted_content"]});
+    let reply = post("alpha", replay.clone()).send().await.unwrap().error_for_status().unwrap();
+    let sse = reply.text().await.unwrap();
+    assert!(sse.contains("response.completed") && sse.contains("shim-r1."));
+    let wire = upstream.try_recv().unwrap();
+    assert_eq!(wire["input"], visible);
+    assert_eq!(wire["store"], false);
+    assert!(wire["chat_template_kwargs"]["drop_thinking"].is_null());
+    let mut stats = String::new();
+    counters.render(&mut stats);
+    assert!(stats.contains(r#"operation="replay",result="foreign_skipped"} 3"#));
+    replay["store"] = json!(true);
+    assert_eq!(post("alpha", replay).send().await.unwrap().status(), 400);
+    let empty = post("alpha", json!({"model":MODEL,"input":[foreign]})).send().await.unwrap();
+    assert_eq!(empty.status(), 400);
+    assert_eq!(empty.json::<Value>().await.unwrap()["error"]["param"], "input");
+    assert!(upstream.try_recv().is_err());
     let passive = json!([
         {"type":"computer_call", "call_id":"c1", "status":"completed", "action":{"type":"screenshot"}},
         {"type":"computer_call_output", "call_id":"c1", "output":{"type":"computer_screenshot", "image_url":"data:image/png;base64,AAAA"}},

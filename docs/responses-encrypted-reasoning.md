@@ -12,6 +12,16 @@ the normal scope and authentication checks; an explicit id always takes priority
 After eviction, restart or switching replicas, a missing id may return 400 on
 input[i].id. Resend the original item, or rebuild from visible messages without it.
 
+When a conversation changes providers, a reasoning item can contain a provider-local
+reference instead of a replayable token. The gateway recognizes a hyphenated UUID
+followed by a hyphen and a decimal index, for example
+`c07d19a2-04dc-43c4-8def-90a1bc341204-0`. It skips the whole item with or without
+an item ID, keeping visible messages, tool calls and results in order. If no
+conversation input remains, send the visible conversation again (HTTP 400 on
+`input`). Local tokens still require authentication, and unrecognized formats
+still produce an error. Errors use the original input indices. The same request
+can ask for fresh encrypted reasoning via `include`.
+
 For a binding handling encrypted reasoning, the same policy applies to issuance (`include: ["reasoning.encrypted_content"]`), replay (a `reasoning` item with `encrypted_content` in `input`), and both together. Forward the original fields to the gateway. Keep the reasoning item ID and ciphertext together.
 
 | Incoming `store` | Gateway behavior |
@@ -37,6 +47,7 @@ Inspect the management /metrics or legacy /shim_metrics surface for shim_reasoni
 
 - reload: success or error after startup. Compare deltas on every replica; on failure fix and republish the file.
 - encrypt: success per newly sealed item (no double count for the terminal SSE copy), or error.
+- replay: foreign_skipped counts provider-local references omitted during restore, separately from successful decryption.
 - decrypt: success, malformed, unknown_key, authentication (including wrong caller/model/item scope), or expired. Divide the rate of successful decrypts by the rate of all decrypts over the same window, excluding windows without attempts. These count items, not HTTP requests.
 - access: denied or unavailable before cryptographic processing. Public errors remain intentionally generic.
 

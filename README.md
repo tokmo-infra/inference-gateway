@@ -7,7 +7,7 @@ Rust 网关接收 HTTP/TLS 请求，处理 Chat、Responses 和 Messages 协议�
 | crates/gateway/src/ | Rust 核心；config、models、backends、protocol、transport、history、media 分别负责配置、模型策略、后端、协议、传输、历史和媒体客户端 |
 | tests/conformance/ | 固定协议样本，供 Rust 回归使用 |
 | crates/gateway/src/bin/media_worker/ | 独立媒体 Worker，部署目录示例：`/opt/shim-media` |
-| configs/ | 安全起步配置和参数预设示例 |
+| configs/ | 安全起步配置和参数预设示例；[统一入口 25 Gb/s 容量与模型路由](configs/unified-25g/README.md) |
 | deploy/systemd/、scripts/ | llm-shim.service、llm-shim-canary.service 和 shim-media.service 的独立启动入口 |
 | tests/ | 网关单测、本地 HTTP/媒体测试、可选后端联调 |
 | docs/ | [部署及回滚](docs/deployment.md)、[构建与离线安装](docs/build.md)、[后端对接](docs/backend-contract.md)、[Responses 会话存储](docs/response-history.md) |

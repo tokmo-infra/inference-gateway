@@ -1,0 +1,264 @@
+{
+  "backend_bindings": {
+    "deepseek-v4.1-flash-1017": {
+      "endpoints": [
+        "chat/completions",
+        "responses",
+        "messages"
+      ],
+      "history_store": "shared",
+      "measured_usage": true,
+      "media_owner": "worker",
+      "namespace": "local-deepseek-v4.1-flash-1017",
+      "profile": "performance-default-v1",
+      "responses_history": "shim",
+      "session_affinity_header": "X-Session-ID",
+      "target": "dynamo-contract",
+      "version": "20261205-t01",
+      "default_thinking_off": false,
+      "responses_optional_hosted_text": true,
+      "deepseek_stateless_compat": true,
+      "media_inputs": {
+        "chat/completions": {
+          "image_inline": true,
+          "image_url": true
+        },
+        "responses": {
+          "image_inline": true,
+          "image_url": true
+        },
+        "messages": {
+          "image_inline": true,
+          "image_url": true
+        }
+      },
+      "default_temperature": 1.0,
+      "prefill_admission": {
+        "http://127.0.0.1:18000": {
+          "hardware": "B300",
+          "mode": "enforce",
+          "enforce_percent": 100,
+          "unc_tps_per_rank": 35329,
+          "block_size": 128,
+          "max_wait_s": 60,
+          "unc_bounds": [
+            2048,
+            8192,
+            65536
+          ],
+          "estimate": {
+            "concurrency": 384,
+            "lookup_concurrency": 64,
+            "timeout_ms": 1000
+          }
+        }
+      }
+    },
+    "glm-5.3-flash": {
+      "endpoints": [
+        "chat/completions",
+        "responses",
+        "messages"
+      ],
+      "media_owner": "remote-images-worker",
+      "namespace": "local-glm-5.3-flash",
+      "profile": "official-first-v1",
+      "responses_history": "stateless",
+      "target": "legacy",
+      "version": "72c0214",
+      "media_inputs": {
+        "chat/completions": {
+          "image_inline": true,
+          "image_url": true
+        },
+        "responses": {
+          "image_inline": true,
+          "image_url": true
+        },
+        "messages": {
+          "image_inline": true,
+          "image_url": true
+        }
+      },
+      "default_temperature": 0.1,
+      "prefill_admission": {
+        "http://127.0.0.1:18001": {
+          "hardware": "6000D",
+          "mode": "enforce",
+          "enforce_percent": 100,
+          "unc_tps_per_rank": 3120,
+          "block_size": 256,
+          "max_wait_s": 180,
+          "unc_bounds": [
+            2048,
+            8192,
+            65536
+          ],
+          "estimate": {
+            "concurrency": 256,
+            "lookup_concurrency": 32,
+            "timeout_ms": 1000
+          }
+        }
+      }
+    },
+    "kimi-k3.1-pro": {
+      "endpoints": [
+        "chat/completions",
+        "responses",
+        "messages",
+        "messages/count_tokens"
+      ],
+      "history_require_identity": true,
+      "history_store": "shared",
+      "kimi_stream_include_usage": false,
+      "max_stop_sequences": 4,
+      "media_owner": "worker",
+      "namespace": "local-kimi-k3.1-pro",
+      "profile": "official-first-v1",
+      "responses_history": "shim",
+      "router_media_disabled": true,
+      "target": "router-contract",
+      "version": "621b730-72c0214",
+      "media_inputs": {
+        "chat/completions": {
+          "image_inline": true,
+          "image_url": true,
+          "video_inline": "native",
+          "video_url": "native"
+        },
+        "responses": {
+          "image_inline": true,
+          "image_url": true,
+          "video_inline": "frames",
+          "video_url": "frames"
+        },
+        "messages": {
+          "image_inline": true,
+          "image_url": true,
+          "video_inline": "frames",
+          "video_url": "frames"
+        }
+      },
+      "prefill_admission": {
+        "http://127.0.0.1:18002": {
+          "hardware": "B300",
+          "mode": "enforce",
+          "enforce_percent": 100,
+          "unc_tps_per_rank": 27154,
+          "block_size": 512,
+          "max_wait_s": 60,
+          "unc_bounds": [
+            2048,
+            8192,
+            65536
+          ],
+          "estimate": {
+            "concurrency": 384,
+            "lookup_concurrency": 64,
+            "timeout_ms": 2000
+          }
+        }
+      }
+    },
+    "deepseek-v4.1-flash-1214": {
+      "endpoints": [
+        "chat/completions",
+        "responses",
+        "messages"
+      ],
+      "history_store": "shared",
+      "measured_usage": true,
+      "media_owner": "worker",
+      "namespace": "local-deepseek-v4.1-flash-1214",
+      "profile": "performance-default-v1",
+      "responses_history": "shim",
+      "session_affinity_header": "X-Session-ID",
+      "target": "dynamo-contract",
+      "version": "20261214-t01",
+      "default_thinking_off": false,
+      "responses_optional_hosted_text": true,
+      "deepseek_stateless_compat": true,
+      "media_inputs": {
+        "chat/completions": {
+          "image_inline": true,
+          "image_url": true
+        },
+        "responses": {
+          "image_inline": true,
+          "image_url": true
+        },
+        "messages": {
+          "image_inline": true,
+          "image_url": true
+        }
+      },
+      "model_family": "deepseek",
+      "default_temperature": 1.0,
+      "prefill_admission": {
+        "http://127.0.0.1:18003": {
+          "hardware": "B300",
+          "mode": "enforce",
+          "enforce_percent": 100,
+          "unc_tps_per_rank": 35329,
+          "block_size": 128,
+          "max_wait_s": 60,
+          "unc_bounds": [
+            2048,
+            8192,
+            65536
+          ],
+          "estimate": {
+            "concurrency": 384,
+            "lookup_concurrency": 64,
+            "timeout_ms": 1000
+          }
+        }
+      }
+    }
+  },
+  "canonical_models": [
+    "glm-5.3-flash",
+    "deepseek-v4.1-flash-1017",
+    "deepseek-4.1-flash",
+    "deepseek-v4.1-flash",
+    "kimi-k3.1-pro",
+    "deepseek-v4.1-flash-1214"
+  ],
+  "model_alias": {
+    "deepseek-4.1-flash": "deepseek-v4.1-flash-1017",
+    "deepseek-v4.1-flash": "deepseek-v4.1-flash-1017",
+    "kimi-k3.1-pro-highspeed": "kimi-k3.1-pro"
+  },
+  "model_routes": {
+    "deepseek-v4.1-flash-1017": "http://127.0.0.1:18000",
+    "glm-5.3-flash": "http://127.0.0.1:18001",
+    "kimi-k3.1-pro": "http://127.0.0.1:18002",
+    "deepseek-v4.1-flash-1214": "http://127.0.0.1:18003"
+  },
+  "hot_backend_origins": {
+    "generation": 1,
+    "models": {
+      "deepseek-v4.1-flash-1017": [
+        "http://127.0.0.1:18000",
+        "http://127.0.0.1:18004"
+      ],
+      "deepseek-v4.1-flash-1214": [
+        "http://127.0.0.1:18003",
+        "http://127.0.0.1:18004"
+      ],
+      "glm-5.3-flash": [
+        "http://127.0.0.1:18005"
+      ]
+    }
+  },
+  "moderation_routes": {},
+  "media_limits": {
+    "max_images": 600,
+    "max_videos": 1,
+    "image_mib": 128,
+    "video_mib": 150,
+    "total_mib": 150,
+    "body_mib": 256
+  }
+}

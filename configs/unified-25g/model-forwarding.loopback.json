@@ -1,0 +1,8 @@
+{
+  "model_forwarding": {
+    "model-test-1": {
+      "origin": "http://127.0.0.1:18005",
+      "upstream_model": "glm-5.3-flash"
+    }
+  }
+}

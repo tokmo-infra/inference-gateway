@@ -207,9 +207,11 @@ impl Fetcher {
         let (deadline, max_bytes) = limits;
         // Queueing, DNS, redirects, backoff and all attempts share one deadline.
         let mut phase = "waiting for a download slot";
+        let start = tokio::time::Instant::now();
+        let mut retry = Retry::default();
         let result = tokio::time::timeout(deadline, async {
             let _permit = self.downloads.acquire().await.map_err(|_| error("media_url_busy", 503, path))?;
-            let mut retry = Retry::default();
+            retry.queue = start.elapsed();
             loop {
                 retry.transient = false;
                 let result = self.download(url.clone(), path, max_bytes, video, &mut phase, &mut retry).await;
@@ -218,10 +220,32 @@ impl Fetcher {
                 }
                 retry.attempt += 1;
                 phase = "waiting to retry the image download";
+                let backoff = tokio::time::Instant::now();
                 tokio::time::sleep(Duration::from_millis(50 * retry.attempt as u64)).await;
+                retry.backoff += backoff.elapsed();
             }
         }).await;
-        result.unwrap_or_else(|_| Err(fetch_timeout(path, phase))).map_err(|mut e| {
+        let result = result.unwrap_or_else(|_| Err(fetch_timeout(path, phase)));
+        let elapsed = start.elapsed();
+        if result.is_err() {
+            let pending = elapsed.saturating_sub(retry.queue + retry.dns + retry.headers + retry.body + retry.backoff);
+            match phase {
+                "waiting for a download slot" => retry.queue += pending,
+                "resolving the image host" => retry.dns += pending,
+                "connecting or waiting for the image response headers" => retry.headers += pending,
+                "reading the image response body" | "waiting for gateway media bandwidth" => retry.body += pending,
+                _ => {}
+            }
+        }
+        if result.is_err() || elapsed >= Duration::from_secs(1) {
+            let _ = super::FETCH_REQUEST_ID.try_with(|rid| {
+                eprintln!("[shim remote] request_id={rid} video={video} status={} attempts={} queue_ms={} dns_ms={} connect_headers_ms={} body_ms={} total_ms={} last_phase={phase}",
+                    result.as_ref().err().map_or(200, |e| e.status), retry.started,
+                    retry.queue.as_millis(), retry.dns.as_millis(), retry.headers.as_millis(),
+                    retry.body.as_millis(), elapsed.as_millis());
+            });
+        }
+        result.map_err(|mut e| {
             if video { e.message = e.message.replace("image", "video"); }
             e
         })
@@ -236,8 +260,10 @@ impl Fetcher {
         phase: &mut &'static str,
         retry: &mut Retry,
     ) -> Result<(String, Vec<u8>)> {
+        retry.started += 1;
         for hop in 0..=MAX_REDIRECTS {
             *phase = "resolving the image host";
+            let dns_start = tokio::time::Instant::now();
             let host = url.host_str().unwrap(); // target() validated this hop.
             let client = reqwest::Client::builder()
                 .use_rustls_tls()
@@ -262,6 +288,7 @@ impl Fetcher {
             };
             #[cfg(not(test))]
             let client = self.pin(client, host, path, retry).await?;
+            retry.dns += dns_start.elapsed();
             let failed = || error("media_url_fetch_failed", 502, path);
             let transport = |e: reqwest::Error, step: &str, retry: &mut Retry| {
                 retry.transient = true;
@@ -273,14 +300,16 @@ impl Fetcher {
                 }
             };
             *phase = "connecting or waiting for the image response headers";
-            let mut response = client
+            let headers_start = tokio::time::Instant::now();
+            let response = client
                 .build()
                 .map_err(|_| failed())?
                 .get(url.clone())
                 .header(header::ACCEPT_ENCODING, "identity")
                 .send()
-                .await
-                .map_err(|e| transport(e, phase, retry))?;
+                .await;
+            retry.headers += headers_start.elapsed();
+            let mut response = response.map_err(|e| transport(e, phase, retry))?;
 
             let status = response.status();
             if matches!(
@@ -342,6 +371,7 @@ impl Fetcher {
             {
                 return Err(too_large());
             }
+            let body_start = tokio::time::Instant::now();
             let mut bytes = Vec::new();
             loop {
                 *phase = "reading the image response body";
@@ -357,6 +387,7 @@ impl Fetcher {
                 }
                 bytes.extend_from_slice(&chunk);
             }
+            retry.body += body_start.elapsed();
             if video {
                 // An opaque CDN label is accepted only for an ISO media container.
                 // The isolated codec must decode and re-encode it before forwarding.
@@ -407,6 +438,12 @@ impl Fetcher {
 
 #[derive(Default)]
 struct Retry {
+    started: usize,
+    queue: Duration,
+    backoff: Duration,
+    dns: Duration,
+    headers: Duration,
+    body: Duration,
     attempt: usize,
     transient: bool,
     // Only validated addresses, scoped to this fetch and hostname.

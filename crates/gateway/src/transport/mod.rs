@@ -1580,7 +1580,7 @@ async fn process_inner(
             }
         }
         if api==Api::Responses && !has_media && turn.is_some() { has_media=detect(&body); }
-        let mut labels = backends::prepare::request_scoped(
+        let prepare = backends::prepare::request_scoped(
             &mut body,
             &model,
             api,
@@ -1589,8 +1589,12 @@ async fn process_inner(
             &app.media,
             binding.history_owner(&model) == "shim",
             &mut reservation,
-        )
-        .await?;
+        );
+        let mut labels = if has_media {
+            crate::media::FETCH_REQUEST_ID.scope(obs.id.to_string(), prepare).await?
+        } else {
+            prepare.await?
+        };
         labels.extend(inline_labels);
         if low_temperature {
             backends::sampling::apply(&mut body, &mut labels);

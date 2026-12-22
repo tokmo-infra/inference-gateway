@@ -2,6 +2,10 @@
 mod https;
 mod pipeline;
 
+tokio::task_local! {
+    pub(crate) static FETCH_REQUEST_ID: String;
+}
+
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{borrow::Cow, sync::Arc, time::Duration};

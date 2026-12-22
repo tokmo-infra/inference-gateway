@@ -24,11 +24,18 @@ use tokio::{
     time::timeout,
 };
 
+mod reasoning;
+use reasoning::Hints;
+
 type StartupError = Box<dyn std::error::Error + Send + Sync>;
 const MAGIC: [u8; 4] = *b"THA1";
 const TIMEOUT: Duration = Duration::from_secs(12);
 const LIMIT: usize = MAX_HISTORY + 8192;
 const SLOTS: usize = 4;
+// Each gateway uses at most half the local index slots during blue/green overlap.
+const HINT_SLOTS: usize = 8;
+const HINT_TIMEOUT: Duration = Duration::from_millis(100);
+const HINT_LIMIT: usize = 32 * 1024;
 const CONVERSATION_INPUT: usize = MAX_HISTORY + 8192;
 pub(super) const CONVERSATION_TRANSCRIPT: usize = MAX_HISTORY;
 const CONVERSATION_REPLAY: usize = CONVERSATION_TRANSCRIPT + 8192;
@@ -37,7 +44,11 @@ const CONVERSATION_SLOTS: usize = 8;
 const CONVERSATION_LEASE: Duration = Duration::from_secs(1830);
 const SEAL: &str = ".history-authority-v1";
 
-/// CreateNew never adopts a directory. Existing never creates a database or seal.
+pub(super) fn is_reasoning(op: &str) -> bool {
+    matches!(op, "reasoning_cap" | "reasoning_get" | "reasoning_put")
+}
+
+/// CreateNew never adopts a directory. Existing requires the original history DB and seal.
 #[derive(Clone, Copy)]
 pub enum Init {
     CreateNew,
@@ -216,6 +227,7 @@ pub(super) struct Client {
     socket: PathBuf,
     auth: Auth,
     slots: Semaphore,
+    hint_slots: Semaphore,
     pub(super) conversations: bool,
 }
 
@@ -247,6 +259,7 @@ impl Client {
             socket,
             auth: Auth::new(&owner, key, identity)?,
             slots: Semaphore::new(SLOTS),
+            hint_slots: Semaphore::new(HINT_SLOTS / 2),
             conversations: false,
         })
     }
@@ -309,23 +322,26 @@ impl Client {
         }
     }
     pub(super) async fn call(&self, op: &str, args: Vec<Value>) -> Result<Value> {
-        let deadline = tokio::time::Instant::now() + TIMEOUT;
-        let _slot = tokio::time::timeout_at(deadline, self.slots.acquire())
+        let hint = is_reasoning(op);
+        let deadline = tokio::time::Instant::now() + if hint { HINT_TIMEOUT } else { TIMEOUT };
+        let slots = if hint { &self.hint_slots } else { &self.slots };
+        let _slot = tokio::time::timeout_at(deadline, slots.acquire())
             .await
             .or_unavailable()?
             .or_unavailable()?;
+        let limit = if hint { HINT_LIMIT } else { LIMIT };
         let request = Request {
             op: op.to_owned(),
             args,
         };
         let bytes = serde_json::to_vec(&request).or_unavailable()?;
-        if bytes.len() > LIMIT {
+        if bytes.len() > limit {
             return Err(too_large());
         }
         let result = tokio::time::timeout_at(deadline, async {
-            let mut io = self.connect().await?;
+            let mut io = if hint { self.dial().await? } else { self.connect().await? };
             send(&mut io, &bytes).await?;
-            recv(&mut io).await
+            recv_bounded(&mut io, limit).await
         })
         .await
         .or_unavailable()?
@@ -398,7 +414,7 @@ struct Store {
     _wg_owner: Option<File>,
 }
 impl Store {
-    fn open(config: Config, auth: &Auth) -> std::result::Result<Self, StartupError> {
+    fn open(config: Config, auth: &Auth) -> std::result::Result<(Self, Hints), StartupError> {
         let dir = private_path(&config.directory)?;
         let create = matches!(config.init, Init::CreateNew);
         let wg_owner = if config.owner.starts_with("wgnew") {
@@ -434,11 +450,13 @@ impl Store {
             File::open(&dir)?.sync_all()?;
             File::open(dir.parent().unwrap())?.sync_all()?;
         }
-        Ok(Self {
+        let hints = Hints::new(&db, config.capacity);
+        let store = Self {
             db,
             _seal: seal,
             _wg_owner: wg_owner,
-        })
+        };
+        Ok((store, hints))
     }
 }
 
@@ -448,6 +466,7 @@ impl Store {
 pub struct Authority {
     listener: UnixListener,
     _socket: Socket,
+    hints: Arc<Hints>,
     store: Arc<Mutex<Store>>,
     owner: Arc<str>,
     auth: Arc<Auth>,
@@ -471,13 +490,14 @@ impl Authority {
             config.identity_key.as_deref(),
         )?);
         let (socket, listener) = Socket::bind(&config.socket).await?;
-        let store = {
+        let (store, hints) = {
             let auth = auth.clone();
             tokio::task::spawn_blocking(move || Store::open(config, &auth)).await??
         };
         Ok(Self {
             listener,
             _socket: socket,
+            hints: Arc::new(hints),
             store: Arc::new(Mutex::new(store)),
             owner,
             auth,
@@ -519,8 +539,9 @@ impl Authority {
                     if peer_ok(&io) {
                         let (auth, store, owner) = (self.auth.clone(), self.store.clone(), self.owner.clone());
                         let conversation_slots = conversation_slots.clone();
+                        let hints = self.hints.clone();
                         tasks.spawn(async move {
-                            let _ = serve_one(io, auth, store, owner, slot, conversation_slots).await;
+                            let _ = serve_one(io, auth, store, owner, slot, conversation_slots, hints).await;
                             None
                         });
                     }
@@ -540,6 +561,7 @@ async fn serve_one(
     owner: Arc<str>,
     slot: tokio::sync::OwnedSemaphorePermit,
     conversation_slots: Arc<Semaphore>,
+    hints: Arc<Hints>,
 ) -> io::Result<()> {
     let bytes = timeout(TIMEOUT, async {
         auth.authenticate_client(&mut io).await?;
@@ -549,9 +571,18 @@ async fn serve_one(
     // Once received, dispatch owns the permit and the DB even if the client
     // disconnects or times out. Never try a second writer or replay the write.
     let (request, slot) = tokio::task::spawn_blocking(move || {
-        let request = serde_json::from_slice::<Request>(&bytes);
+        let request = serde_json::from_slice::<Request>(&bytes).or_unavailable().and_then(|req| {
+            if bytes.len() > HINT_LIMIT && is_reasoning(&req.op) {
+                return Err(too_large());
+            }
+            Ok(req)
+        });
         (request, slot)
     }).await?;
+    if request.as_ref().is_ok_and(|req| is_reasoning(&req.op)) {
+        drop(slot);
+        return hints.serve(&mut io, request.expect("validated request")).await;
+    }
     if request.as_ref().is_ok_and(|request| request.op == "conv_begin") {
         let args = request.expect("validated request").args;
         let lease_slot = match conversation_slots.try_acquire_owned() {
@@ -577,9 +608,7 @@ async fn serve_one(
         let is_conversation = request
             .as_ref()
             .is_ok_and(|req| req.op.starts_with("conv_"));
-        let result = request
-            .or_unavailable()
-            .and_then(|req| dispatch(&store, &owner, req));
+        let result = request.and_then(|req| dispatch(&store, &owner, req));
         let reply = if is_conversation {
             conv_reply(result)
         } else {

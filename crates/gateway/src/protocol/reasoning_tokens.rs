@@ -1,5 +1,7 @@
 //! Edge-owned, authenticated continuation tokens for bindings with inline reasoning history.
 use crate::{error::ApiError, transport::budget::Reservation};
+mod shared_ids;
+pub use shared_ids::IdWriter;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use ring::{
     aead, digest,
@@ -12,10 +14,10 @@ use std::{
     io::{Error as IoError, Read},
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 type Result<T> = std::result::Result<T, ApiError>;
@@ -51,22 +53,28 @@ fn explicit_callers<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Resu
 // original model/caller/id authentication. No wire change across a rollback.
 #[derive(Default)]
 struct ItemIds {
-    ids: HashMap<[u8; 32], String>,
+    ids: HashMap<[u8; 32], (String, Option<Instant>)>,
     order: VecDeque<[u8; 32]>,
 }
 
 impl ItemIds {
     const LIMIT: usize = 32768;
 
-    fn remember(&mut self, hash: [u8; 32], id: &str) {
-        if self.ids.contains_key(&hash) {
-            return;
+    fn remember(&mut self, hash: [u8; 32], id: &str, shared: bool) -> bool {
+        if let Some((_, touched)) = self.ids.get_mut(&hash) {
+            // Coalesce disk recency updates across long, frequently replayed transcripts.
+            if !shared || touched.is_some_and(|t| t.elapsed() < Duration::from_secs(300)) {
+                return false;
+            }
+            *touched = Some(Instant::now());
+            return true;
         }
         if self.ids.len() == Self::LIMIT {
             self.ids.remove(&self.order.pop_front().unwrap());
         }
         self.order.push_back(hash);
-        self.ids.insert(hash, id.to_owned());
+        self.ids.insert(hash, (id.to_owned(), shared.then(Instant::now)));
+        true
     }
 }
 
@@ -91,11 +99,15 @@ pub struct Counters {
     recovered: AtomicU64,
     missing_id: AtomicU64,
     foreign_skipped: AtomicU64,
+    unrestored_skipped: AtomicU64,
     item_ids: Mutex<ItemIds>,
+    shared: OnceLock<shared_ids::Index>,
+    shared_stats: Arc<shared_ids::Stats>,
 }
 impl Counters {
     pub fn render(&self, out: &mut String) {
         use std::fmt::Write;
+        writeln!(out, "shim_reasoning_shared_index_enabled {}", u8::from(self.shared.get().is_some())).unwrap();
         for (op, result, count) in [
             ("reload", "success", &self.reload_ok),
             ("reload", "error", &self.reload_error),
@@ -110,7 +122,13 @@ impl Counters {
             ("decrypt", "expired", &self.expired),
             ("item_id", "recovered", &self.recovered),
             ("item_id", "missing", &self.missing_id),
+            ("item_id", "shared_hit", &self.shared_stats.hit),
+            ("item_id", "shared_miss", &self.shared_stats.miss),
+            ("item_id", "shared_unavailable", &self.shared_stats.unavailable),
+            ("item_id", "shared_written", &self.shared_stats.written),
+            ("item_id", "shared_dropped", &self.shared_stats.dropped),
             ("replay", "foreign_skipped", &self.foreign_skipped),
+            ("replay", "unrestored_skipped", &self.unrestored_skipped),
         ] {
             writeln!(out, r#"shim_reasoning_operations_total{{operation="{op}",result="{result}"}} {}"#, count.load(Relaxed)).unwrap();
         }
@@ -247,15 +265,23 @@ pub fn has_shim_input(body: &Value) -> bool {
     encrypted_items(body).any(|v| v.as_str().is_some_and(|s| s.starts_with(PREFIX)))
 }
 
-// A provider-local reference (hyphenated UUID + decimal index) carries no
-// reasoning we can restore. Only omit this recognized wire format.
-fn foreign_reference(token: &str) -> bool {
-    let Some((id, suffix)) = token.split_at_checked(36) else {
-        return false;
-    };
-    suffix.strip_prefix('-').is_some_and(|n| {
-        !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && uuid::Uuid::try_parse(id).is_ok()
-    })
+// A reasoning item's own text, summary or id is never a substitute for visible input.
+fn visible_input(item: &Value) -> bool {
+    let text = |v: &Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
+    let parts = |v: &Value| text(v) || v.as_array().is_some_and(|xs| xs.iter().any(|p| {
+        match p["type"].as_str() {
+            Some("input_text" | "output_text" | "text") => text(&p["text"]),
+            Some("input_image") => text(&p["image_url"]),
+            Some("input_file") => text(&p["file_data"]) || text(&p["file_url"]),
+            _ => false,
+        }
+    }));
+    match item["type"].as_str() {
+        None | Some("message") => matches!(item["role"].as_str(), Some("user" | "assistant"))
+            && parts(&item["content"]),
+        Some("function_call_output" | "custom_tool_call_output") => parts(&item["output"]),
+        _ => false,
+    }
 }
 
 fn seconds() -> Result<u64> {
@@ -279,7 +305,7 @@ impl Session {
         json!([PREFIX, key_id, &self.scope, item_id]).to_string()
     }
 
-    pub fn restore(
+    pub async fn restore(
         &self,
         body: &mut Value,
         reservation: &mut Reservation,
@@ -287,13 +313,17 @@ impl Session {
     ) -> Result<()> {
         let mut count = 0;
         let now = seconds()?;
+        let mut lookup = shared_ids::Lookup::new();
         for k in ["input", "previous_input_messages"] {
             let Some(xs) = body.get_mut(k).and_then(Value::as_array_mut) else {
                 continue;
             };
             let mut expired = false;
             let mut foreign = 0;
-            for (index, item) in xs.iter_mut().enumerate() {
+            let mut skipped = 0;
+            let mut fallback_error = None;
+            for index in 0..xs.len() {
+                let item = &xs[index];
                 if item["type"] != "reasoning" || item["encrypted_content"].is_null() {
                     continue;
                 }
@@ -303,33 +333,58 @@ impl Session {
                 if token.len() > 2 * MAX_ITEM {
                     return Err(ApiError::size_limit("input.encrypted_content", "reasoning_item_too_large", "Encrypted reasoning item exceeds the per-item size limit."));
                 }
-                if foreign_reference(token) {
+                let bad_id = || {
+                    ApiError::invalid(format!("{k}[{index}].id"),
+                        "Resend the original reasoning item with its id and encrypted_content, or send the visible conversation without that item.")
+                };
+                // Only an omitted ID is eligible for recovery. Never replace an explicit one.
+                if item.get("id").is_some_and(|v| !v.as_str().is_some_and(|s| !s.trim().is_empty())) {
+                    return Err(bad_id());
+                }
+                if !token.starts_with(PREFIX) {
+                    if token.starts_with("shim-") || token.is_empty() || token.contains(char::is_whitespace) {
+                        return Err(reject(&self.counters.malformed));
+                    }
                     foreign += 1;
                     continue;
                 }
-                reservation.grow(token.len().saturating_mul(2).saturating_add(256))?;
                 let hash = fingerprint(token);
-                let recovered = if item.get("id").is_none() {
-                    self.counters.item_ids.lock().unwrap().ids.get(&hash).cloned()
-                } else {
-                    None
-                };
+                let mut recovered = None;
+                let mut shared_hit = false;
+                if item.get("id").is_none() {
+                    recovered = self.counters.cached_id(&hash);
+                    if recovered.is_none() {
+                        let lookup_result = lookup.recover(&self.counters, hash, &xs[index + 1..]).await;
+                        match lookup_result {
+                            Ok(Some(id)) => {
+                                recovered = Some(id);
+                                shared_hit = true;
+                            }
+                            other => {
+                                // No ID to authenticate against. Check the envelope, then discard
+                                // the entire item, including any untrusted cleartext alongside it.
+                                let mut scratch = reservation.sibling();
+                                scratch.grow(token.len())?;
+                                self.envelope(token)?;
+                                self.counters.missing_id.fetch_add(1, Relaxed);
+                                fallback_error.get_or_insert_with(|| other.err().unwrap_or_else(bad_id));
+                                skipped += 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
                 let id = item["id"].as_str().or(recovered.as_deref())
-                    .filter(|id| valid_id(id, 128))
-                    .ok_or_else(|| {
-                        self.counters.missing_id.fetch_add(1, Relaxed);
-                        ApiError::invalid(format!("{k}[{index}].id"),
-                            "Encrypted reasoning requires the original item id. Resend the complete reasoning item with id and encrypted_content, or resend the visible conversation without that item.")
-                    })?;
+                    .filter(|id| valid_id(id, 128)).ok_or_else(bad_id)?;
+                reservation.grow(token.len().saturating_mul(2).saturating_add(256))?;
                 let Some(content) = self.open(id, token, now)? else {
                     expired = true;
                     continue;
                 };
-                if recovered.is_none() {
-                    self.counters.item_ids.lock().unwrap().remember(hash, id);
-                }
+                self.counters.remember(hash, id);
+                if shared_hit { self.counters.shared_stats.hit.fetch_add(1, Relaxed); }
                 count += 1;
-                let map = item.as_object_mut().ok_or_else(|| reject(&self.counters.malformed))?;
+                let map = xs[index].as_object_mut().ok_or_else(|| reject(&self.counters.malformed))?;
                 if let Some(id) = recovered {
                     self.counters.recovered.fetch_add(1, Relaxed);
                     map.insert("id".into(), Value::String(id));
@@ -338,17 +393,15 @@ impl Session {
                 map.insert("content".into(), content);
                 map.insert("summary".into(), json!([]));
             }
-            if expired || foreign > 0 {
-                // Compact once, after validation, so errors refer to the original indices.
+            if expired || foreign > 0 || skipped > 0 {
+                // Compact once after validation so errors use the original input indices.
+                if !xs.iter().any(visible_input) {
+                    return Err(fallback_error.unwrap_or_else(||
+                        ApiError::invalid(k, "Resend the conversation messages in input.")));
+                }
                 xs.retain(|x| x["type"] != "reasoning" || x["encrypted_content"].is_null());
-                if xs.is_empty() || (foreign > 0 && !xs.iter().any(|x| {
-                    x["type"] != "reasoning" && (x["type"].is_string() || x["role"].is_string())
-                })) {
-                    return Err(ApiError::invalid(k, "Resend the conversation messages in input."));
-                }
-                if foreign > 0 {
-                    self.counters.foreign_skipped.fetch_add(foreign, Relaxed);
-                }
+                self.counters.foreign_skipped.fetch_add(foreign, Relaxed);
+                self.counters.unrestored_skipped.fetch_add(skipped, Relaxed);
             }
         }
         if count != 0 && ds41_renderer {
@@ -371,13 +424,21 @@ impl Session {
         Ok(())
     }
 
-    fn open(&self, id: &str, token: &str, now: u64) -> Result<Option<Value>> {
+    fn envelope<'a>(&self, token: &'a str) -> Result<(&'a str, &aead::LessSafeKey, Vec<u8>)> {
         let (key_id, encoded) = token
             .strip_prefix(PREFIX)
             .and_then(|s| s.rsplit_once('.'))
             .ok_or_else(|| reject(&self.counters.malformed))?;
         let key = self.keys.keys.get(key_id).ok_or_else(|| reject(&self.counters.unknown_key))?;
-        let mut data = B64.decode(encoded).map_err(|_| reject(&self.counters.malformed))?;
+        let data = B64.decode(encoded).map_err(|_| reject(&self.counters.malformed))?;
+        if data.len() <= NONCE + 8 + key.algorithm().tag_len() {
+            return Err(reject(&self.counters.malformed));
+        }
+        Ok((key_id, key, data))
+    }
+
+    fn open(&self, id: &str, token: &str, now: u64) -> Result<Option<Value>> {
+        let (key_id, key, mut data) = self.envelope(token)?;
         let (nonce, encrypted) = data.split_at_mut_checked(NONCE).ok_or_else(|| reject(&self.counters.malformed))?;
         let plaintext = key
             .open_in_place(
@@ -461,7 +522,7 @@ impl Session {
             }
             self.counters.issued.fetch_add(1, Relaxed);
             let hash = fingerprint(&token);
-            self.counters.item_ids.lock().unwrap().remember(hash, id);
+            self.counters.remember(hash, id);
             self.issued.insert(id.to_owned(), (checksum, token.clone()));
             token
         };
@@ -527,8 +588,8 @@ pub fn stored_output(output: &Value) -> Value {
 mod tests {
     use super::*;
 
-    #[test]
-    fn missing_id_uses_only_authenticated_hints_and_reports_the_exact_item_on_miss() {
+    #[tokio::test]
+    async fn missing_id_uses_only_authenticated_hints_and_reports_the_exact_item_on_miss() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let cfg = json!({"active":"a.1","keys":{"a.1":B64.encode([7;32])}});
         std::fs::write(file.path(), cfg.to_string()).unwrap();
@@ -538,34 +599,48 @@ mod tests {
         issuer.item(&mut issued, true).unwrap();
         let reader = keys.session("a", "m", "a", false, Arc::default()).unwrap();
         let budget = crate::transport::budget::Budget::new(1 << 20);
-        let restore = |b: &mut Value| reader.restore(b, &mut budget.reservation(), true);
+        let restore = async |b: &mut Value| reader.restore(b, &mut budget.reservation(), true).await;
         let missing = json!({"type":"reasoning", "encrypted_content":issued["encrypted_content"]});
         let foreign = json!({"type":"reasoning", "encrypted_content":"65fc5367-892b-4875-ab33-826ff86d6d38-1"});
         let next = json!({"role":"user","content":"continue"});
-        let mut cold = json!({"input":[foreign, next, foreign, missing]});
-        let err = restore(&mut cold).unwrap_err();
+        let mut old = missing.clone();
+        old["summary"] = json!([{"type":"summary_text","text":"do not trust"}]);
+        old["content"] = issued["content"].clone();
+        let mut cold = json!({"input":[foreign, next, foreign, old]});
+        let mut visible = cold.clone();
+        restore(&mut visible).await.unwrap();
+        assert_eq!(visible, json!({"input":[next]}));
+        assert_eq!(reader.counters.unrestored_skipped.load(Relaxed), 1);
+        assert_eq!(reader.counters.opened.load(Relaxed), 0);
+        let err = restore(&mut json!({"input":[foreign, {"role":"user", "content":" "}, foreign, old]})).await.unwrap_err();
         assert_eq!((err.status, err.param.as_deref()), (400, Some("input[3].id")));
-        restore(&mut json!({"input":[issued]})).unwrap();
-        restore(&mut cold).unwrap();
+        restore(&mut json!({"input":[issued]})).await.unwrap();
+        restore(&mut cold).await.unwrap();
         assert_eq!(cold["input"].as_array().unwrap().len(), 2);
         assert_eq!(cold["input"][0], next);
         assert_eq!(cold["input"][1]["id"], "rs_1");
         assert_eq!(cold["input"][1]["content"], issued["content"]);
         assert_eq!(cold["chat_template_kwargs"]["drop_thinking"], false);
-        for token in ["shim-r1.corrupt", "not-a-token", "65fc5367-892b-4875-ab33-826ff86d6d38-x"] {
-            let bad = json!({"type":"reasoning", "id":"r1", "encrypted_content":token});
-            let err = restore(&mut json!({"input":[foreign, bad, next]})).unwrap_err();
+        for token in ["shim-r1.corrupt", "shim-r1.a.1.AAAA", "shim-r2.future", "", " "] {
+            let bad = json!({"type":"reasoning", "encrypted_content":token});
+            let err = restore(&mut json!({"input":[foreign, bad, next]})).await.unwrap_err();
             assert_eq!((err.status, err.param.as_deref()), (400, Some("input.encrypted_content")));
         }
         for id in [Value::Null, json!(""), json!("wrong")] {
             let mut item = missing.clone();
             item["id"] = id;
-            assert_eq!(restore(&mut json!({"input":[foreign, item, next]})).unwrap_err().status, 400);
+            assert_eq!(restore(&mut json!({"input":[foreign, item, next]})).await.unwrap_err().status, 400);
         }
+        let mut mixed = json!({"input":[{"type":"reasoning","encrypted_content":"other-provider.envelope=","content":"discard"}, missing,
+            {"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}]}]});
+        restore(&mut mixed).await.unwrap();
+        assert_eq!(mixed["input"].as_array().unwrap().len(), 2);
+        assert_eq!(mixed["input"][0]["content"], issued["content"]);
+        assert_eq!(mixed["input"][1]["content"][0]["text"], "continue");
     }
 
-    #[test]
-    fn restore_long_encrypted_history_across_old_item_and_byte_limits() {
+    #[tokio::test]
+    async fn restore_long_encrypted_history_across_old_item_and_byte_limits() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let cfg = json!({"active":"a","keys":{"a":B64.encode([7;32])}});
         std::fs::write(file.path(), cfg.to_string()).unwrap();
@@ -581,13 +656,13 @@ mod tests {
         }
         let budget = crate::transport::budget::Budget::new(16 << 20);
         let mut body = json!({"input":inputs});
-        session.restore(&mut body, &mut budget.reservation(), true).unwrap();
+        session.restore(&mut body, &mut budget.reservation(), true).await.unwrap();
         assert_eq!(body["input"][64]["content"][0]["text"].as_str().unwrap().len(), 32768);
         assert_eq!(budget.used(), 0);
     }
 
-    #[test]
-    fn expired_legacy_item_is_omitted_only_after_authentication() {
+    #[tokio::test]
+    async fn expired_legacy_item_is_omitted_only_after_authentication() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let cfg = json!({"active":"a","keys":{"a":B64.encode([7;32])}});
         std::fs::write(file.path(), cfg.to_string()).unwrap();
@@ -599,15 +674,15 @@ mod tests {
         session.item(&mut live, true).unwrap();
         let msg = json!({"role":"user","content":"next"});
         let budget = crate::transport::budget::Budget::new(1 << 20);
-        let restore = |b: &mut Value| session.restore(b, &mut budget.reservation(), true);
+        let restore = async |b: &mut Value| session.restore(b, &mut budget.reservation(), true).await;
         let mut body = json!({"input":[old, msg, live]});
-        restore(&mut body).unwrap();
+        restore(&mut body).await.unwrap();
         assert_eq!(body["input"].as_array().unwrap().len(), 2);
         assert_eq!(body["input"][0], msg);
         assert_eq!(body["input"][1]["content"], live["content"]);
-        assert_eq!(restore(&mut json!({"input":[old]})).unwrap_err().status, 400);
+        assert_eq!(restore(&mut json!({"input":[old]})).await.unwrap_err().status, 400);
         old["id"] = json!("wrong");
-        assert_eq!(restore(&mut json!({"input":[old,msg]})).unwrap_err().status, 400);
+        assert_eq!(restore(&mut json!({"input":[old,msg]})).await.unwrap_err().status, 400);
     }
 
     #[test]

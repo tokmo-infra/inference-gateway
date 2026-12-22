@@ -812,6 +812,11 @@ async fn run(
     // Starting raw capture can create or expire files. Commit to it only after
     // the complete listener set and its ownership checks have succeeded.
     start_diagnostics(&mut app, unified, candidate.is_some())?;
+    let id_writer = if let Some(history) = app.history.as_ref().filter(|_| !inline_history && app.reasoning_keys.is_some()) {
+        Some(app.metrics.reasoning.start_shared_ids(history.clone()).await)
+    } else {
+        None
+    };
     let app = Arc::new(app);
     tokmo_gateway::config::prefill::prepare(&app, &app.rules.load());
     let reload = app.clone();
@@ -1056,6 +1061,9 @@ async fn run(
         let _ = tokio::time::timeout(grace, drain).await;
     } else {
         drain.await;
+    }
+    if let Some(writer) = id_writer {
+        writer.finish().await;
     }
     background.shutdown().await;
     drop(app);

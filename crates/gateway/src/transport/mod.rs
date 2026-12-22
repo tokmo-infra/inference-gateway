@@ -310,6 +310,7 @@ fn render_error(
                     error.code.as_str(),
                     "gateway_capacity_exceeded"
                         | "history_unavailable"
+                        | "reasoning_index_unavailable"
                         | "media_worker_unavailable"
                         | "media_queue_full"
                         | "media_queue_timeout"
@@ -1647,7 +1648,7 @@ async fn process_inner(
             None
         };
         if let Some(session) = &reasoning_session {
-            session.restore(&mut body, &mut reservation, ds41_responses)?;
+            session.restore(&mut body, &mut reservation, ds41_responses).await?;
         }
         if anonymous || legacy_cache {
             plain_compat::finish_wire(

@@ -227,11 +227,13 @@ impl LocalHistory {
         } else {
             Connection::open(path.join("responses.sqlite3"))
         }?;
-        let pages = (capacity - capacity.saturating_div(8).min(1024 * 1024 * 1024)) / 4096;
+        db.execute_batch("PRAGMA page_size=4096; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?;
+        // Setting page_size does not resize an existing database.
+        let size: u32 = db.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+        let pages = (capacity - capacity.saturating_div(8).min(1024 * 1024 * 1024)) / u64::from(size);
         if pages < 16 {
             return Err(unavailable());
         }
-        db.execute_batch("PRAGMA page_size=4096; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?;
         let actual: i64 =
             db.query_row(&format!("PRAGMA max_page_count={pages}"), [], |r| r.get(0))?;
         if actual != pages as i64 {
@@ -569,6 +571,7 @@ impl Cluster {
     pub async fn local_call(&self, op: &str, args: Vec<Value>) -> Result<Value> {
         let local = match &self.local {
             Storage::Unix(client) => return client.call(op, args).await,
+            Storage::Inline(_) if unix::is_reasoning(op) => return Err(unavailable()),
             Storage::Inline(local) => local.clone(),
         };
         let op = op.to_owned();
@@ -595,6 +598,9 @@ impl Cluster {
             .or_unavailable()?
     }
     pub async fn call(&self, op: &str, args: Vec<Value>) -> Result<Value> {
+        if unix::is_reasoning(op) {
+            return Err(unavailable());
+        }
         let id = args.first().and_then(Value::as_str).ok_or_else(missing)?;
         let (owner, _) = parse_id(id).ok_or_else(missing)?;
         // On a single writer, an imported ID still embeds its original

@@ -47,6 +47,7 @@ pub(super) struct Policy {
 const TURNS: usize = 32;
 const SLICE: Duration = Duration::from_micros(500);
 const BATCH_BYTES: u64 = 512 * 1024;
+pub(super) const HIGH_WATER_PERCENT: u64 = 80;
 
 impl LocalHistory {
     // One FIFO turn at a time. Sleep after releasing the writer, including under load.
@@ -76,7 +77,7 @@ impl LocalHistory {
         let tx = self.db.transaction()?;
         let (max, free) = free_pages(&tx)?;
         let used = (max - free) * 100 / max;
-        if self.retention.pass.is_none() && used >= 80 {
+        if self.retention.pass.is_none() && used >= HIGH_WATER_PERCENT {
             self.retention.pass = Some((stamp(), free + max.div_ceil(5)));
         }
         self.retention.interval = self.retention.pass.map(|_| match used {

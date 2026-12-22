@@ -23,17 +23,27 @@ the original token, model and configured scope before using it.
 With a keyring and a local Unix history authority, the gateway negotiates support
 at startup and retries every 30 seconds until available. An old authority or
 inline history configuration keeps the memory-only path. The authority stores
-only a SHA-256 digest and item ID in reasoning.sqlite3 beside responses.sqlite3.
-Both files share the existing history budget (default 36 GiB). The index takes
-at most 64 MiB **including** journal space, less when the ordinary database needs
-room. The 32 GiB diagnostics pool is separate. No extra gateway filesystem grants
-or new service are needed. Stored messages and encrypted reasoning remain separate.
+a SHA-256 digest and original item ID per mapping in reasoning.sqlite3, alongside
+one quota record. The client keeps the ciphertext. The two local stores split
+the default 36 GiB budget into 32 GiB for Responses (including 1 GiB for journal
+overhead) and 4 GiB for ID recovery (including 256 MiB for WAL and overhead on
+the standard 4 KiB page layout). Files grow on demand. The 32 GiB diagnostics
+pool is separate. With a custom total, the index receives up to one eighth of it,
+capped at 4 GiB. Small or nonstandard databases reserve more room for journals.
+On initial adoption a large legacy history can reduce or disable the index. The
+authority remembers the granted budget across restarts. Gateway workers use the
+local socket and need no direct filesystem access.
 
 Issuance and verified replay enqueue writes without waiting for disk. The queue
 holds 4,096 updates; the writer batches up to 128 and coalesces hot touches for
-five minutes. The index uses its own connection, lock and bounded local RPCs.
-At 80% page use the writer evicts up to 128 least recently refreshed mappings per
-batch. Lookup is read-only, with up to 128 IDs per RPC and 150 ms cumulative wait
+five minutes. The authority has separate index reader and writer connections.
+An independent task checks page counters once per second when idle. At 80% live
+data page use it aims to free 20% of the index data budget. Each transaction
+deletes at most 128 mappings in least recently refreshed order by rowid. Inserts
+and authenticated refreshes move to the tail, past the current pass boundary.
+If the writer is busy, cleanup yields. The task releases its lock before waiting
+40 ms between batches (10 ms at 90% use). Free pages stay available for reuse.
+Lookup is read-only, with up to 128 IDs per RPC and 150 ms cumulative wait
 budget per request. When another slot may still be publishing a new item, only
 missed keys are rechecked after 2, 5, 12 and 25 ms. All batches share this schedule
 within the same 150 ms. The explicit-ID, memory-hit and ordinary request paths do not

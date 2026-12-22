@@ -3,6 +3,7 @@ use super::{
     HINT_SLOTS, HINT_TIMEOUT, HistoryResult, LocalHistory, Request, Response, Result, hex_arg,
     private_file, send, unavailable,
 };
+use crate::history::{MAINTENANCE_IDLE, MAINTENANCE_STEP, retention::HIGH_WATER_PERCENT};
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{fs, io, path::PathBuf, sync::Arc, time::Duration};
@@ -15,6 +16,9 @@ use tokio::{
 const PAGE: u64 = 4096;
 const BATCH: usize = 128;
 const FILE: &str = "reasoning.sqlite3";
+// Charge the database and its journals to the existing authority quota.
+const MAX_INDEX_BYTES: u64 = 4 << 30;
+const MAX_PINNED_WAL: u64 = 8 << 20;
 
 #[cfg(test)]
 #[path = "reasoning_tests.rs"]
@@ -35,8 +39,13 @@ impl Hints {
             db: Mutex::new(None),
             reader: Mutex::new(None),
             dir: history.directory.clone(),
-            budget: reserve(&history.db, capacity).unwrap_or(0),
+            budget: 0,
         };
+        // A failed quota query must not be interpreted as a request to erase the index.
+        let Ok(budget) = reserve(history, capacity) else {
+            return hints;
+        };
+        hints.budget = budget;
         // A missing, unsafe or broken cache must never gate the history service.
         if let Ok((db, reader)) = hints.open() {
             *hints.db.get_mut() = Some(db);
@@ -78,7 +87,7 @@ impl Hints {
                 Ok(f) => {
                     let size = f.metadata().or_unavailable()?.len();
                     total += size;
-                    oversized |= name == FILE && size > self.budget * 2 / 5;
+                    oversized |= name == FILE && size > data_budget(self.budget, PAGE);
                 }
             }
         }
@@ -160,26 +169,8 @@ impl Hints {
             }
             entries.push((digest(key)?, id.as_str()));
         }
-        // An external backup may pin the WAL despite autocheckpoint. Leave room for
-        // an entire dirty database plus frame headers before starting another batch.
-        let wal = self.dir.join("reasoning.sqlite3-wal");
-        match wal.metadata() {
-            Ok(m) if m.len() > self.budget / 8 => {
-                if pragma(db, "PRAGMA wal_checkpoint(TRUNCATE)")? != 0 {
-                    return Err(unavailable());
-                }
-            }
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(unavailable()),
-            _ => (),
-        }
-        let result = put(db, &entries).or_else(|e| {
-            if e.sqlite_error_code() != Some(ErrorCode::DiskFull) {
-                return Err(e);
-            }
-            // A full transaction rolls back. Free one slice separately and retry once.
-            evict(db)?;
-            put(db, &entries)
-        });
+        self.check_wal(db)?;
+        let result = put(db, &entries);
         if result.as_ref().is_err_and(corrupt) {
             // Rebuild only under the writer then reader locks, with both files closed.
             let mut reader = self.reader.blocking_lock();
@@ -193,7 +184,101 @@ impl Hints {
         result?;
         Ok(Value::Bool(true))
     }
+    // Backup readers can pin old WAL frames. Refuse further cache writes while pinned;
+    // an increased database quota must not turn this into a huge checkpoint.
+    fn check_wal(&self, db: &Connection) -> Result<()> {
+        let wal = self.dir.join("reasoning.sqlite3-wal");
+        match wal.metadata() {
+            Ok(m) if m.len() > (self.budget / 8).min(MAX_PINNED_WAL) => {
+                if pragma(db, "PRAGMA wal_checkpoint(TRUNCATE)")? != 0 {
+                    return Err(unavailable());
+                }
+            }
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(unavailable()),
+            _ => (),
+        }
+        Ok(())
+    }
+
+    pub(super) async fn maintain(self: Arc<Self>, mut stop: tokio::sync::oneshot::Receiver<()>) {
+        let mut pass = None;
+        let mut delay = MAINTENANCE_IDLE;
+        loop {
+            tokio::select! {
+                _ = &mut stop => break,
+                _ = tokio::time::sleep(delay) => (),
+            }
+            let hints = self.clone();
+            let Ok(next) = tokio::task::spawn_blocking(move || {
+                let next = hints.reclaim(&mut pass).unwrap_or(MAINTENANCE_IDLE);
+                (pass, next)
+            })
+            .await
+            else {
+                break;
+            };
+            (pass, delay) = next;
+        }
+    }
+
+    fn reclaim(&self, pass: &mut Option<Pass>) -> Result<Duration> {
+        // The reader and the ordinary history writer are independent of this lock.
+        let Ok(mut writer) = self.db.try_lock() else {
+            return Ok(MAINTENANCE_STEP);
+        };
+        let Some(db) = writer.as_mut() else {
+            return Ok(MAINTENANCE_IDLE);
+        };
+        let max = pragma(db, "PRAGMA max_page_count")?;
+        let used =
+            pragma(db, "PRAGMA page_count")?.saturating_sub(pragma(db, "PRAGMA freelist_count")?);
+        if pass.is_none() && used * 100 >= max * HIGH_WATER_PERCENT {
+            let Some(last) = db
+                .query_row(
+                    "SELECT rowid FROM hints ORDER BY rowid DESC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?
+            else {
+                return Ok(MAINTENANCE_IDLE);
+            };
+            *pass = Some(Pass {
+                last,
+                target: used.saturating_sub(max.div_ceil(5)),
+            });
+        }
+        let Some(active) = pass else {
+            return Ok(MAINTENANCE_IDLE);
+        };
+        if used <= active.target {
+            *pass = None;
+            return Ok(MAINTENANCE_IDLE);
+        }
+        self.check_wal(db)?;
+        // The rowid range excludes all verified inserts and refreshes since this pass began.
+        let removed = db
+            .prepare_cached(DELETE_COLD)?
+            .execute(params![active.last, BATCH as i64])?;
+        if removed < BATCH {
+            *pass = None;
+            return Ok(MAINTENANCE_IDLE);
+        }
+        Ok(if used * 100 >= max * 90 {
+            MAINTENANCE_STEP
+        } else {
+            Duration::from_millis(40)
+        })
+    }
 }
+
+struct Pass {
+    last: i64,
+    target: u64,
+}
+
+const DELETE_COLD: &str = "DELETE FROM hints WHERE rowid IN
+    (SELECT rowid FROM hints WHERE rowid <= ? ORDER BY rowid LIMIT ?)";
 
 fn digest(key: &Value) -> Result<[u8; 32]> {
     let mut digest = [0; 32];
@@ -210,20 +295,51 @@ fn valid_id(id: &str) -> bool {
 
 // Set the ordinary limit only after legacy startup and schema adoption. Preserve its
 // journal allowance and every allocated page, even if the old file is nearly full.
-fn reserve(db: &Connection, capacity: u64) -> rusqlite::Result<u64> {
+fn reserve(history: &LocalHistory, capacity: u64) -> rusqlite::Result<u64> {
+    let db = &history.db;
     let size = pragma(db, "PRAGMA page_size")?;
     let max = pragma(db, "PRAGMA max_page_count")?;
-    let room = max.saturating_sub(pragma(db, "PRAGMA page_count")?);
+    let allocated = pragma(db, "PRAGMA page_count")?;
+    let live = allocated.saturating_sub(pragma(db, "PRAGMA freelist_count")?);
     // Keep at least the ordinary allocation floor and up to 256 MiB of growth.
     let headroom = (max / 16).clamp(8, (256 << 20) / size);
-    let pages = room
-        .saturating_sub(headroom)
-        .min((capacity / 8).min(64 << 20) / size);
+    // Reducing max_page_count must never trigger a history reclamation pass.
+    // Live pages drive the high-water mark; allocated pages also include reusable space.
+    let below_watermark = (live + headroom) * 100 / HIGH_WATER_PERCENT + 1;
+    let history_floor = (allocated + headroom).max(below_watermark);
+    let ceiling = (capacity / 8).min(MAX_INDEX_BYTES) / size;
+    let mut pages = max.saturating_sub(history_floor).min(ceiling);
+    // Keep an established partition stable over restarts, even when the history
+    // writer is mid-reclamation. A legacy database keeps its allocated pages.
+    if pages < ceiling {
+        let prior = previous_budget(&history.directory.join(FILE)).unwrap_or(0);
+        pages = pages.max(
+            (prior / size)
+                .min(ceiling)
+                .min(max.saturating_sub(allocated)),
+        );
+    }
     if pages * size < 32 * PAGE {
         return Ok(0);
     }
     let actual = pragma(db, &format!("PRAGMA max_page_count={}", max - pages))?;
     Ok(max.saturating_sub(actual) * size)
+}
+
+fn previous_budget(path: &std::path::Path) -> Option<u64> {
+    private_file(path, false, false, false).ok()?;
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .ok()?;
+    db.busy_timeout(Duration::ZERO).ok()?;
+    let value = db
+        .query_row("SELECT bytes FROM quota WHERE rowid=1", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .ok()?;
+    value.try_into().ok()
 }
 
 fn pragma(db: &Connection, sql: &str) -> rusqlite::Result<u64> {
@@ -238,6 +354,20 @@ fn corrupt(e: &rusqlite::Error) -> bool {
     )
 }
 
+const WAL_ALLOWANCE: u64 = 256 << 20;
+
+fn data_budget(budget: u64, page_size: u64) -> u64 {
+    // Standard WAL writes touch at most 128 small mappings per transaction. Reserve
+    // 256 MiB for the pinned tail, one transaction, frame headers and shared memory.
+    // Small stores and rollback journals retain room for a full copy of the database.
+    let conservative = budget * 2 / 5;
+    if page_size == PAGE {
+        conservative.max(budget.saturating_sub(WAL_ALLOWANCE))
+    } else {
+        conservative
+    }
+}
+
 fn connect(path: &std::path::Path, budget: u64) -> rusqlite::Result<Connection> {
     let db = Connection::open_with_flags(
         path,
@@ -246,9 +376,7 @@ fn connect(path: &std::path::Path, budget: u64) -> rusqlite::Result<Connection> 
     db.busy_timeout(Duration::ZERO)?;
     db.execute_batch("PRAGMA page_size=4096; PRAGMA cache_spill=OFF;")?;
     let size = pragma(&db, "PRAGMA page_size")?;
-    let pages = budget * 2 / 5 / size;
-    // A single connection owns the sidecar. Keep a full batch of dirty pages
-    // plus the checkpoint threshold inside its allowance, including WAL headers.
+    let pages = data_budget(budget, size) / size;
     if budget >= 4 << 20 && size == PAGE {
         db.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
@@ -257,31 +385,24 @@ fn connect(path: &std::path::Path, budget: u64) -> rusqlite::Result<Connection> 
     } else {
         db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;")?;
     }
-    if pages < 3 || pragma(&db, &format!("PRAGMA max_page_count={pages}"))? != pages {
+    if pages < 4 || pragma(&db, &format!("PRAGMA max_page_count={pages}"))? != pages {
         return Err(rusqlite::Error::InvalidQuery);
     }
     db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS hints(digest BLOB NOT NULL UNIQUE, id TEXT NOT NULL);",
+        "CREATE TABLE IF NOT EXISTS hints(digest BLOB NOT NULL UNIQUE, id TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS quota(bytes INTEGER NOT NULL);",
+    )?;
+    db.execute(
+        "INSERT INTO quota(rowid,bytes) VALUES (1,?1)
+                ON CONFLICT(rowid) DO UPDATE SET bytes=?1 WHERE bytes<>?1",
+        [budget as i64],
     )?;
     Ok(db)
-}
-
-fn evict(db: &Connection) -> rusqlite::Result<()> {
-    db.execute(
-        "DELETE FROM hints WHERE rowid IN (SELECT rowid FROM hints ORDER BY rowid LIMIT ?)",
-        [BATCH as i64],
-    )?;
-    Ok(())
 }
 
 // Only a verified put moves a digest to the tail. REPLACE assigns a fresh rowid.
 fn put(db: &mut Connection, entries: &[([u8; 32], &str)]) -> rusqlite::Result<()> {
     let tx = db.transaction()?;
-    let used =
-        pragma(&tx, "PRAGMA page_count")?.saturating_sub(pragma(&tx, "PRAGMA freelist_count")?);
-    if used * 5 >= pragma(&tx, "PRAGMA max_page_count")? * 4 {
-        evict(&tx)?;
-    }
     {
         let mut stmt = tx.prepare_cached("INSERT OR REPLACE INTO hints(digest,id) VALUES (?,?)")?;
         for (key, id) in entries {

@@ -508,6 +508,8 @@ impl Authority {
         let slots = Arc::new(Semaphore::new(SLOTS));
         let conversation_slots = Arc::new(Semaphore::new(CONVERSATION_SLOTS));
         let mut tasks = JoinSet::new();
+        let (stop_hints, stopped) = tokio::sync::oneshot::channel();
+        let hint_maintenance = tokio::spawn(self.hints.clone().maintain(stopped));
         let tick = tokio::time::sleep(super::MAINTENANCE_IDLE);
         tokio::pin!(tick);
         let mut cleaning = false;
@@ -549,7 +551,9 @@ impl Authority {
             }
         };
         drop(self.listener);
+        let _ = stop_hints.send(());
         while tasks.join_next().await.is_some() {}
+        let _ = hint_maintenance.await;
         outcome
     }
 }

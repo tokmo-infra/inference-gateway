@@ -1,5 +1,7 @@
 # 远程图片 URL
 
+图片遇到临时故障最多尝试三次，每次建立 HTTPS 连接的预算依次为 2、3、4 秒。重试优先轮换本次请求中已校验的公网地址。排队、解析、重定向、下载和重试共用每张图片的总时限。视频仍为单次连接、3 秒连接预算。
+
 Chat Completions 使用 `image_url.url`，Responses 使用 `input_image.image_url`，Anthropic Messages 使用 `image.source` 的 `type: "url"` 和 `url`。这些是 API 输入格式。URL 与内联图片共用 Shim worker 现有的图片输入能力判断；不另设 URL 模型名单。
 
 网关默认关闭远程图片。启用已隔离的 16 或 64 槽媒体 worker 后，在网关设置 `SHIM_MEDIA_ENABLE=1` 和 `SHIM_MEDIA_REMOTE_IMAGES=1`，若绑定配置了 `media_inputs`，还要为对应接口设置 `image_url: true`。Worker 需显式传入 `--allow-remote-images`；仓库的独立身份 unit 已传入该参数。网关在下载前通过 Unix socket 检查 `/image/health` 的 `X-Media-Remote-Images: 1`；未声明能力的旧 worker 会被拒绝。共享 UID 的旧 64 槽 Worker 不得开启此能力；独立低权限 UID 的 64 槽 Worker 可用同一套队列、内存预算和缓存处理 URL 与内嵌图片。后端自管媒体的旧绑定不走此功能，纯文本模型和 Messages 的 token 计数接口也不会下载远程图片。

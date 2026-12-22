@@ -280,6 +280,26 @@ fn validates_url_targets_and_the_entire_dns_answer_before_connecting() {
 }
 
 #[tokio::test]
+async fn image_recovers_from_stalled_tls_without_downgrading_or_leaking_slots() {
+    let (mut fixture, _server) = fixture_origin(Duration::from_secs(7), 512).await;
+    let target_port = fixture.port;
+    let front = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    fixture.port = front.local_addr().unwrap().port();
+    let proxy = tokio::spawn(async move {
+        let (_stalled, _) = front.accept().await.unwrap();
+        let (mut live, _) = front.accept().await.unwrap();
+        let mut origin = tokio::net::TcpStream::connect(("127.0.0.1", target_port)).await.unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut live, &mut origin).await;
+    });
+    let fetcher = Fetcher { fixture: Some(fixture), ..Fetcher::new() };
+    let url = target(&format!("https://{HOST}/png"), None, "image_url").unwrap();
+    let (_, bytes) = fetcher.fetch(url, "image_url").await.unwrap();
+    assert_eq!(STANDARD.encode(bytes), PNG);
+    assert_eq!(fetcher.downloads.available_permits(), PARALLEL_DOWNLOADS);
+    proxy.abort();
+}
+
+#[tokio::test]
 async fn queued_download_retries_only_transient_errors_and_releases_slots() {
     let (fixture, _server) = fixture_origin(Duration::from_secs(2), 512).await;
     let fetcher = Fetcher { fixture: Some(fixture), ..Fetcher::new() };

@@ -4,6 +4,14 @@ With a keyring mounted, all authorized Responses bindings support inline reasoni
 
 ## Request contract
 
+Return the complete reasoning item on every turn. If only the id is omitted,
+the process can recover it for the last 32,768 distinct tokens it issued or
+successfully opened with an id. This in-memory FIFO stores a SHA-256 digest
+and the item id. It retains no reasoning text or token. A hit still requires
+the normal scope and authentication checks; an explicit id always takes priority.
+After eviction, restart or switching replicas, a missing id may return 400 on
+input[i].id. Resend the original item, or rebuild from visible messages without it.
+
 For a binding handling encrypted reasoning, the same policy applies to issuance (`include: ["reasoning.encrypted_content"]`), replay (a `reasoning` item with `encrypted_content` in `input`), and both together. Forward the original fields to the gateway. Keep the reasoning item ID and ciphertext together.
 
 | Incoming `store` | Gateway behavior |

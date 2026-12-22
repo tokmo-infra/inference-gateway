@@ -615,6 +615,7 @@ async fn encrypted_reasoning_round_trips_without_storing_the_turn() {
             {"role":"user", "content":"next turn"}]});
         if stream {
             next["store"] = json!(false);
+            next["input"][0].as_object_mut().unwrap().remove("id");
         }
         assert_eq!(
             post("beta", next.clone()).send().await.unwrap().status(),
@@ -631,7 +632,11 @@ async fn encrypted_reasoning_round_trips_without_storing_the_turn() {
             post("alpha", next.clone()).send().await.unwrap().status(),
             400
         );
-        next["input"][0]["id"] = item["id"].clone();
+        if stream {
+            next["input"][0].as_object_mut().unwrap().remove("id");
+        } else {
+            next["input"][0]["id"] = item["id"].clone();
+        }
         if !stream {
             for (field, value) in [
                 ("store", json!(true)),
@@ -660,6 +665,7 @@ async fn encrypted_reasoning_round_trips_without_storing_the_turn() {
             .unwrap();
         let second_wire = upstream.try_recv().unwrap();
         assert_eq!(second_wire["store"], false);
+        assert_eq!(second_wire["input"][0]["id"], item["id"]);
         assert_eq!(second_wire["input"][0]["content"], item["content"]);
         assert!(second_wire["input"][0].get("encrypted_content").is_none());
         if model == "ported" {

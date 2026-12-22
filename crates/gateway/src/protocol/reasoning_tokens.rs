@@ -8,11 +8,11 @@ use ring::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::{Error as IoError, Read},
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
     time::{SystemTime, UNIX_EPOCH},
@@ -46,7 +46,35 @@ fn explicit_callers<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Resu
     Ok(grants)
 }
 
-/// Fixed, process-lifetime counters. Never label with request or key data.
+// Some clients omit the id on inline replay. Keep only a bounded hint, never
+// plaintext or a bearer token. Every lookup still goes through open() and its
+// original model/caller/id authentication. No wire change across a rollback.
+#[derive(Default)]
+struct ItemIds {
+    ids: HashMap<[u8; 32], String>,
+    order: VecDeque<[u8; 32]>,
+}
+
+impl ItemIds {
+    const LIMIT: usize = 32768;
+
+    fn remember(&mut self, hash: [u8; 32], id: &str) {
+        if self.ids.contains_key(&hash) {
+            return;
+        }
+        if self.ids.len() == Self::LIMIT {
+            self.ids.remove(&self.order.pop_front().unwrap());
+        }
+        self.order.push_back(hash);
+        self.ids.insert(hash, id.to_owned());
+    }
+}
+
+fn fingerprint(token: &str) -> [u8; 32] {
+    digest::digest(&digest::SHA256, token.as_bytes()).as_ref().try_into().unwrap()
+}
+
+/// Process-lifetime state shared across keyring reloads. Never label metrics with request or key data.
 #[derive(Default)]
 pub struct Counters {
     pub reload_ok: AtomicU64,
@@ -60,6 +88,9 @@ pub struct Counters {
     unknown_key: AtomicU64,
     authentication: AtomicU64,
     expired: AtomicU64,
+    recovered: AtomicU64,
+    missing_id: AtomicU64,
+    item_ids: Mutex<ItemIds>,
 }
 impl Counters {
     pub fn render(&self, out: &mut String) {
@@ -76,6 +107,8 @@ impl Counters {
             ("decrypt", "unknown_key", &self.unknown_key),
             ("decrypt", "authentication", &self.authentication),
             ("decrypt", "expired", &self.expired),
+            ("item_id", "recovered", &self.recovered),
+            ("item_id", "missing", &self.missing_id),
         ] {
             writeln!(out, r#"shim_reasoning_operations_total{{operation="{op}",result="{result}"}} {}"#, count.load(Relaxed)).unwrap();
         }
@@ -246,24 +279,43 @@ impl Session {
                 continue;
             };
             let mut expired = false;
-            for item in xs
-                .iter_mut()
-                .filter(|x| x["type"] == "reasoning" && !x["encrypted_content"].is_null())
-            {
+            for (index, item) in xs.iter_mut().enumerate() {
+                if item["type"] != "reasoning" || item["encrypted_content"].is_null() {
+                    continue;
+                }
                 let token = item["encrypted_content"]
                     .as_str()
                     .ok_or_else(|| reject(&self.counters.malformed))?;
-                let id = item["id"]
-                    .as_str()
-                    .filter(|id| valid_id(id, 128))
-                    .ok_or_else(|| reject(&self.counters.malformed))?;
+                if token.len() > 2 * MAX_ITEM {
+                    return Err(ApiError::size_limit("input.encrypted_content", "reasoning_item_too_large", "Encrypted reasoning item exceeds the per-item size limit."));
+                }
                 reservation.grow(token.len().saturating_mul(2).saturating_add(256))?;
+                let hash = fingerprint(token);
+                let recovered = if item.get("id").is_none() {
+                    self.counters.item_ids.lock().unwrap().ids.get(&hash).cloned()
+                } else {
+                    None
+                };
+                let id = item["id"].as_str().or(recovered.as_deref())
+                    .filter(|id| valid_id(id, 128))
+                    .ok_or_else(|| {
+                        self.counters.missing_id.fetch_add(1, Relaxed);
+                        ApiError::invalid(format!("{k}[{index}].id"),
+                            "Encrypted reasoning requires the original item id. Resend the complete reasoning item with id and encrypted_content, or resend the visible conversation without that item.")
+                    })?;
                 let Some(content) = self.open(id, token, now)? else {
                     expired = true;
                     continue;
                 };
+                if recovered.is_none() {
+                    self.counters.item_ids.lock().unwrap().remember(hash, id);
+                }
                 count += 1;
                 let map = item.as_object_mut().ok_or_else(|| reject(&self.counters.malformed))?;
+                if let Some(id) = recovered {
+                    self.counters.recovered.fetch_add(1, Relaxed);
+                    map.insert("id".into(), Value::String(id));
+                }
                 map.remove("encrypted_content");
                 map.insert("content".into(), content);
                 map.insert("summary".into(), json!([]));
@@ -297,9 +349,6 @@ impl Session {
     }
 
     fn open(&self, id: &str, token: &str, now: u64) -> Result<Option<Value>> {
-        if token.len() > 2 * MAX_ITEM {
-            return Err(ApiError::size_limit("input.encrypted_content", "reasoning_item_too_large", "Encrypted reasoning item exceeds the per-item size limit."));
-        }
         let (key_id, encoded) = token
             .strip_prefix(PREFIX)
             .and_then(|s| s.rsplit_once('.'))
@@ -388,6 +437,8 @@ impl Session {
                 return Err(ApiError::backend());
             }
             self.counters.issued.fetch_add(1, Relaxed);
+            let hash = fingerprint(&token);
+            self.counters.item_ids.lock().unwrap().remember(hash, id);
             self.issued.insert(id.to_owned(), (checksum, token.clone()));
             token
         };
@@ -452,6 +503,33 @@ pub fn stored_output(output: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_id_uses_only_authenticated_hints_and_reports_the_exact_item_on_miss() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let cfg = json!({"active":"a.1","keys":{"a.1":B64.encode([7;32])}});
+        std::fs::write(file.path(), cfg.to_string()).unwrap();
+        let keys = Arc::new(Keys::load(file.path()).unwrap());
+        let mut issuer = keys.session("a", "m", "a", true, Arc::default()).unwrap();
+        let mut issued = json!({"id":"rs_1","type":"reasoning","content":[{"type":"reasoning_text","text":"example"}]});
+        issuer.item(&mut issued, true).unwrap();
+        let reader = keys.session("a", "m", "a", false, Arc::default()).unwrap();
+        let budget = crate::transport::budget::Budget::new(1 << 20);
+        let restore = |b: &mut Value| reader.restore(b, &mut budget.reservation(), true);
+        let missing = json!({"type":"reasoning", "encrypted_content":issued["encrypted_content"]});
+        let mut cold = json!({"input":[{}, {}, {}, missing]});
+        let err = restore(&mut cold).unwrap_err();
+        assert_eq!((err.status, err.param.as_deref()), (400, Some("input[3].id")));
+        restore(&mut json!({"input":[issued]})).unwrap();
+        restore(&mut cold).unwrap();
+        assert_eq!(cold["input"][3]["id"], "rs_1");
+        assert_eq!(cold["input"][3]["content"], issued["content"]);
+        for id in [Value::Null, json!(""), json!("wrong")] {
+            let mut item = missing.clone();
+            item["id"] = id;
+            assert_eq!(restore(&mut json!({"input":[item]})).unwrap_err().status, 400);
+        }
+    }
 
     #[test]
     fn restore_long_encrypted_history_across_old_item_and_byte_limits() {

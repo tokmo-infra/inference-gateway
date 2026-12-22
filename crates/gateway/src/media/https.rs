@@ -18,7 +18,9 @@ pub(super) const VIDEO_SCRATCH: usize = 2 * MAX_VIDEO_BYTES + 4 * MAX_VIDEO_BYTE
 const MAX_REDIRECTS: usize = 2;
 const DEADLINE: Duration = Duration::from_secs(8);
 const PARALLEL_DOWNLOADS: usize = 8;
-const IMAGE_ATTEMPTS: usize = 3;
+// Preserve three attempts and the 9 s connect budget. Move one second from
+// the first IP to the last attempt so a slow TLS handshake can complete.
+const IMAGE_CONNECT_SECONDS: [u64; 3] = [2, 3, 4];
 pub(super) const MAX_IMAGES: usize = 8;
 // Only one download is processed at a time per request. Cover the raw
 // buffer's growth and the base64 input (also used for the worker upload).
@@ -211,10 +213,11 @@ impl Fetcher {
             loop {
                 retry.transient = false;
                 let result = self.download(url.clone(), path, max_bytes, video, &mut phase, &mut retry).await;
-                if result.is_ok() || video || !retry.transient || retry.attempt + 1 >= IMAGE_ATTEMPTS {
+                if result.is_ok() || video || !retry.transient || retry.attempt + 1 >= IMAGE_CONNECT_SECONDS.len() {
                     return result;
                 }
                 retry.attempt += 1;
+                phase = "waiting to retry the image download";
                 tokio::time::sleep(Duration::from_millis(50 * retry.attempt as u64)).await;
             }
         }).await;
@@ -247,7 +250,7 @@ impl Fetcher {
                 .no_brotli()
                 .no_deflate()
                 .no_zstd()
-                .connect_timeout(Duration::from_secs(3))
+                .connect_timeout(Duration::from_secs(if video { 3 } else { IMAGE_CONNECT_SECONDS[retry.attempt] }))
                 .pool_max_idle_per_host(0);
             // Only the checked addresses are given to the connector, while the
             // original hostname is still used for SNI, TLS verification and Host.
@@ -263,7 +266,8 @@ impl Fetcher {
             let transport = |e: reqwest::Error, step: &str, retry: &mut Retry| {
                 retry.transient = true;
                 if e.is_timeout() {
-                    fetch_timeout(path, step)
+                    let phase = if e.is_connect() { "establishing the HTTPS connection to the image host" } else { step };
+                    fetch_timeout(path, phase)
                 } else {
                     failed()
                 }

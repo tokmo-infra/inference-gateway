@@ -166,16 +166,6 @@ fn messages_reason(body: Option<&Value>, text: &str) -> Option<Classified> {
             r"(?:must be|should be) (?:greater than|less than|at least|at most) [0-9]{1,10})[.]?$"
         )).unwrap()
     });
-    static CONTENT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-            r"^Failed to deserialize the JSON body into the target type: ",
-            r"data did not match any variant of untagged enum AnthropicMessageContent",
-            r"(?: at line [0-9]{1,10} column [0-9]{1,12})?$"
-        )).unwrap()
-    });
-    if CONTENT.is_match(text) {
-        return Some(at("invalid_request_schema", "messages", text));
-    }
     let source = body?;
     let error = source.get("error").unwrap_or(source);
     if error["type"] != "invalid_request_error" {

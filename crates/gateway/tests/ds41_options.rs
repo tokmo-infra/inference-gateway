@@ -998,7 +998,12 @@ async fn flash_messages_keeps_public_reasons_for_http_and_streaming_clients() {
             assert_eq!(e["error"]["type"], "invalid_request_error");
             assert!(!e.to_string().contains("private-origin"));
             if max == 11 {
-                assert_eq!(e["error"]["message"], SERDE);
+                assert_eq!(e["error"]["param"], "messages");
+                assert_eq!(
+                    e["error"]["message"],
+                    "Check each message's role, content type and required content block fields."
+                );
+                assert!(!e.to_string().contains("AnthropicMessageContent"));
             }
             if max == 12 {
                 assert_eq!(e["error"]["message"], REASON);

@@ -15,6 +15,8 @@ pub const HEADER: &str = "x-dynamo-meta-tokmo-prefill-v1";
 #[serde(deny_unknown_fields)]
 pub struct Policy {
     hardware: Hardware,
+    #[serde(default)]
+    pub(crate) kimi_media: bool,
     estimate: Option<Estimate>,
     #[serde(default)]
     mode: Mode,
@@ -60,6 +62,41 @@ fn full() -> u8 {
 pub fn cohort(key: &[u8], tenant: &str, namespace: &str, session: &str) -> u8 {
     let id = crate::backends::opaque_id(key, "prefill-rollout/v1", &[tenant, namespace, session]);
     (u32::from_str_radix(&id[3..11], 16).expect("opaque id starts with v1. and hex") % 100) as u8
+}
+
+/// Estimate only when native rendering cannot finish. Count non-media wire
+/// bytes conservatively and reserve a fixed image budget, never base64 tokens.
+pub(crate) fn media_budget(body: &Value, api: crate::protocol::Api) -> (usize, usize) {
+    let slots = crate::media::slots(body, api);
+    let encoded = slots.iter().filter_map(|s| body.pointer(&s.pointer)).map(|part| {
+        let image = &part["image_url"];
+        image.as_str().or_else(|| image["url"].as_str())
+            .or_else(|| part["source"]["data"].as_str())
+            .map_or(0, str::len)
+    }).sum();
+    (encoded, slots.len())
+}
+
+pub(crate) fn kimi_header(
+    base: &HeaderValue,
+    bytes: usize,
+    (encoded, count): (usize, usize),
+) -> Option<HeaderValue> {
+    let mut policy: Value = serde_json::from_slice(base.as_bytes()).ok()?;
+    let budget = bytes.saturating_sub(encoded)
+        .saturating_add(count.max(1).saturating_mul(4096));
+    policy["media_unc"] = json!(budget.min(1_048_576));
+    if bytes > 8 * 1024 * 1024 {
+        // Avoid sending very large images to both render and generation.
+        policy["budget_only"] = json!(true);
+    }
+    let bytes = serde_json::to_vec(&policy).ok()?;
+    if bytes.len() > 4096 {
+        return None;
+    }
+    let mut header = HeaderValue::from_bytes(&bytes).ok()?;
+    header.set_sensitive(true);
+    Some(header)
 }
 
 fn bounds() -> [u32; 3] {
@@ -276,6 +313,36 @@ pub fn prepare(app: &Arc<App>, rules: &super::Rules) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kimi_media_excludes_inline_content_from_text_cost() {
+        use crate::protocol::Api;
+        let config = json!({"hardware":"B300","unc_tps_per_rank":27154,"block_size":512});
+        let policy: Policy = serde_json::from_value(config).unwrap();
+        assert!(!policy.kimi_media);
+        let base = policy.encode(BTreeSet::from(["p@0".into()])).unwrap().shadow;
+        let media = "data:image/png;base64,AAAA";
+        for (api, body, bytes) in [
+            (Api::Chat, json!({"messages":[{"content":[{"type":"image_url",
+                "image_url":{"url":media}}]}]}), media.len()),
+            (Api::Messages, json!({"messages":[{"content":[{"type":"tool_result",
+                "content":[{"type":"image","source":{"type":"base64","data":"AAAA"}}]}]}]}), 4),
+            (Api::Responses, json!({"input":[{"content":[{"type":"input_image",
+                "image_url":media}]}]}), media.len()),
+        ] {
+            let count = media_budget(&body, api);
+            assert_eq!(count, (bytes, 1));
+            let value = kimi_header(&base, 300 + bytes, count).unwrap();
+            let h: Value = serde_json::from_slice(value.as_bytes()).unwrap();
+            assert_eq!(h["media_unc"], 4396);
+            assert_eq!(h["enforce"], false);
+        }
+        let h = kimi_header(&base, 12 << 20, (10 << 20, 2)).unwrap();
+        assert!(h.is_sensitive());
+        let v: Value = serde_json::from_slice(h.as_bytes()).unwrap();
+        assert_eq!(v["budget_only"], true);
+        assert_eq!(v["media_unc"], 1_048_576);
+    }
 
     #[test]
     fn default_shadow_wait_by_hardware_and_explicit_override() {

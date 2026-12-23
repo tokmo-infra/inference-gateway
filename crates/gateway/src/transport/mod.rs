@@ -1732,7 +1732,10 @@ async fn process_inner(
             .insert("accept", HeaderValue::from_static("application/json"));
     }
     let has_media = has_media || (app.bandwidth.is_some() && api==Api::Responses && media::has_payload(binding.contract(&model),&body,api,ds41_responses));
-    if !has_media && let Some(policy) = binding.prefill_admission.get(&up) {
+    let mut media_api = None;
+    if let Some(policy) = binding.prefill_admission.get(&up)
+        && (!has_media || (family == Family::Kimi && binding.target == Target::Router && policy.kimi_media))
+    {
         let value = policy.header(|| {
             let name = binding.session_affinity_header.as_deref().unwrap_or("x-session-id");
             let session = backends::logical_session_key(&parts.headers, Some(name)).ok().flatten();
@@ -1741,6 +1744,7 @@ async fn process_inner(
             )
         });
         if let Some(value) = value {
+            media_api = has_media.then_some(api);
             bound.headers.insert(crate::config::prefill::HEADER, value);
         }
     }
@@ -1749,6 +1753,7 @@ async fn process_inner(
         path,
         beta_chat,
         has_media,
+        media_api,
         check_origin: rules.hot_backend_origins.is_some(),
         preparation_deadline,
     }

@@ -313,6 +313,7 @@ pub(super) struct Dispatch<'a> {
     pub path: &'a str,
     pub beta_chat: bool,
     pub has_media: bool,
+    pub media_api: Option<crate::protocol::Api>,
     pub check_origin: bool,
     pub preparation_deadline: Option<Instant>,
 }
@@ -324,22 +325,34 @@ impl Dispatch<'_> {
         body: Value,
         reservation: Reservation,
         turn: Option<&Turn>,
-        headers: http::HeaderMap,
+        mut headers: http::HeaderMap,
     ) -> Result<reqwest::Response> {
         let Self {
             up,
             path,
             beta_chat,
             has_media,
+            media_api,
             check_origin,
             preparation_deadline,
         } = self;
         let replay_guard = turn.and_then(Turn::serialization_guard);
-        let payload = cpu(app, move || {
+        let (payload, media) = cpu(app, move || {
             let _replay_guard = replay_guard;
-            budget::serialize_request(body, reservation)
+            let media = media_api.map(|api| crate::config::prefill::media_budget(&body, api));
+            let payload = budget::serialize_request(body, reservation)?;
+            Ok((payload, media))
         })
         .await?;
+        if let Some(media) = media {
+            let name = crate::config::prefill::HEADER;
+            let base = headers.get(name).ok_or_else(ApiError::backend)?;
+            if let Some(value) = crate::config::prefill::kimi_header(base, payload.len(), media) {
+                headers.insert(name, value);
+            } else {
+                headers.remove(name);
+            }
+        }
         app.metrics.observe(2, obs.start.elapsed());
         let sent = Instant::now();
         let upstream = up.trim_end_matches('/');

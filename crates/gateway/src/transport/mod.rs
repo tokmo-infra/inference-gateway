@@ -1733,18 +1733,27 @@ async fn process_inner(
     }
     let has_media = has_media || (app.bandwidth.is_some() && api==Api::Responses && media::has_payload(binding.contract(&model),&body,api,ds41_responses));
     let mut media_api = None;
-    if let Some(policy) = binding.prefill_admission.get(&up)
-        && (!has_media || (family == Family::Kimi && binding.target == Target::Router && policy.kimi_media))
-    {
-        let value = policy.header(|| {
-            let name = binding.session_affinity_header.as_deref().unwrap_or("x-session-id");
-            let session = backends::logical_session_key(&parts.headers, Some(name)).ok().flatten();
-            crate::config::prefill::cohort(
-                &app.key, tenant, &binding.namespace, session.as_deref().unwrap_or(&obs.id),
-            )
-        });
-        if let Some(value) = value {
-            media_api = has_media.then_some(api);
+    if let Some(policy) = binding.prefill_admission.get(&up) {
+        use crate::config::prefill::MediaPolicy;
+        let media_policy = if !has_media {
+            None
+        } else if family == Family::Kimi && binding.target == Target::Router && policy.kimi_media {
+            Some(MediaPolicy::Kimi)
+        } else if family == Family::DeepSeek && binding.target == Target::Dynamo && policy.ds_media {
+            Some(MediaPolicy::DeepSeek)
+        } else {
+            None
+        };
+        if (!has_media || media_policy.is_some())
+            && let Some(value) = policy.header(|| {
+                let name = binding.session_affinity_header.as_deref().unwrap_or("x-session-id");
+                let session = backends::logical_session_key(&parts.headers, Some(name)).ok().flatten();
+                crate::config::prefill::cohort(
+                    &app.key, tenant, &binding.namespace, session.as_deref().unwrap_or(&obs.id),
+                )
+            })
+        {
+            media_api = media_policy.map(|kind| (api, kind));
             bound.headers.insert(crate::config::prefill::HEADER, value);
         }
     }

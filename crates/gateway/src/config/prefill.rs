@@ -17,6 +17,8 @@ pub struct Policy {
     hardware: Hardware,
     #[serde(default)]
     pub(crate) kimi_media: bool,
+    #[serde(default)]
+    pub(crate) ds_media: bool,
     estimate: Option<Estimate>,
     #[serde(default)]
     mode: Mode,
@@ -77,6 +79,43 @@ pub(crate) fn media_budget(body: &Value, api: crate::protocol::Api) -> (usize, u
     (encoded, slots.len())
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum MediaPolicy {
+    Kimi,
+    DeepSeek,
+}
+
+mod deepseek_image;
+
+pub(crate) enum MediaEstimate {
+    Kimi((usize, usize)),
+    DeepSeek(usize),
+}
+
+impl MediaPolicy {
+    pub(crate) fn measure(self, body: &Value, api: crate::protocol::Api) -> MediaEstimate {
+        match self {
+            Self::Kimi => MediaEstimate::Kimi(media_budget(body, api)),
+            Self::DeepSeek => MediaEstimate::DeepSeek(deepseek_image::extra(body, api)),
+        }
+    }
+}
+
+impl MediaEstimate {
+    pub(crate) fn header(self, base: &HeaderValue, bytes: usize) -> Option<HeaderValue> {
+        match self {
+            Self::Kimi(media) => kimi_header(base, bytes, media),
+            Self::DeepSeek(extra) => {
+                // Dynamo already tokenized the text. Attach only the bounded
+                // extra tokens if its native MM layout is unavailable.
+                let mut policy: Value = serde_json::from_slice(base.as_bytes()).ok()?;
+                policy["ds_media_tokens"] = json!(extra.clamp(1, 1_048_576));
+                encode_media(&policy)
+            }
+        }
+    }
+}
+
 pub(crate) fn kimi_header(
     base: &HeaderValue,
     bytes: usize,
@@ -90,7 +129,11 @@ pub(crate) fn kimi_header(
         // Avoid sending very large images to both render and generation.
         policy["budget_only"] = json!(true);
     }
-    let bytes = serde_json::to_vec(&policy).ok()?;
+    encode_media(&policy)
+}
+
+fn encode_media(policy: &Value) -> Option<HeaderValue> {
+    let bytes = serde_json::to_vec(policy).ok()?;
     if bytes.len() > 4096 {
         return None;
     }
@@ -313,6 +356,25 @@ pub fn prepare(app: &Arc<App>, rules: &super::Rules) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deepseek_media_header_is_opt_in_and_never_counts_wire_bytes() {
+        let config = json!({"hardware":"B300","unc_tps_per_rank":35329,"block_size":128});
+        let policy: Policy = serde_json::from_value(config.clone()).unwrap();
+        assert!(!policy.ds_media);
+        let mut enabled = config;
+        enabled["ds_media"] = json!(true);
+        let policy: Policy = serde_json::from_value(enabled).unwrap();
+        assert!(policy.ds_media);
+        let base = policy.encode(BTreeSet::from(["p@0".into()])).unwrap().enforce;
+        for (count, want) in [(0, 1), (183, 183), (366, 366), (usize::MAX, 1_048_576)] {
+            let header = MediaEstimate::DeepSeek(count).header(&base, usize::MAX).unwrap();
+            assert!(header.is_sensitive());
+            let mut v: Value = serde_json::from_slice(header.as_bytes()).unwrap();
+            assert_eq!(v.as_object_mut().unwrap().remove("ds_media_tokens"), Some(json!(want)));
+            assert_eq!(v, serde_json::from_slice::<Value>(base.as_bytes()).unwrap());
+        }
+    }
 
     #[test]
     fn kimi_media_excludes_inline_content_from_text_cost() {

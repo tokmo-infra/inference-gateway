@@ -313,7 +313,7 @@ pub(super) struct Dispatch<'a> {
     pub path: &'a str,
     pub beta_chat: bool,
     pub has_media: bool,
-    pub media_api: Option<crate::protocol::Api>,
+    pub media_api: Option<(crate::protocol::Api, crate::config::prefill::MediaPolicy)>,
     pub check_origin: bool,
     pub preparation_deadline: Option<Instant>,
 }
@@ -339,7 +339,9 @@ impl Dispatch<'_> {
         let replay_guard = turn.and_then(Turn::serialization_guard);
         let (payload, media) = cpu(app, move || {
             let _replay_guard = replay_guard;
-            let media = media_api.map(|api| crate::config::prefill::media_budget(&body, api));
+            let media = media_api.map(|(api, kind)| {
+                kind.measure(&body, api)
+            });
             let payload = budget::serialize_request(body, reservation)?;
             Ok((payload, media))
         })
@@ -347,7 +349,7 @@ impl Dispatch<'_> {
         if let Some(media) = media {
             let name = crate::config::prefill::HEADER;
             let base = headers.get(name).ok_or_else(ApiError::backend)?;
-            if let Some(value) = crate::config::prefill::kimi_header(base, payload.len(), media) {
+            if let Some(value) = media.header(base, payload.len()) {
                 headers.insert(name, value);
             } else {
                 headers.remove(name);

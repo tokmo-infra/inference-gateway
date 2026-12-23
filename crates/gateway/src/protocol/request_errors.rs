@@ -129,11 +129,16 @@ fn chat_error(text: &str) -> Option<Classified> {
             "The selected tool must be defined in tools.",
         ));
     }
+    None
+}
+
+fn output_limit(api: Api, text: &str) -> Option<Classified> {
     let c = OUTPUT_LIMIT.captures(text)?;
-    let field = if c.get(1).is_some() {
-        "max_completion_tokens"
-    } else {
-        "max_tokens"
+    let field = match api {
+        Api::Responses => "max_output_tokens",
+        Api::Chat if c.get(1).is_some() => "max_completion_tokens",
+        Api::Chat | Api::Messages => "max_tokens",
+        Api::CountTokens => return None,
     };
     let message = if let Some(limit) = c.get(2) {
         let limit: u32 = limit.as_str().parse().ok()?;
@@ -141,7 +146,7 @@ fn chat_error(text: &str) -> Option<Classified> {
         if limit == 0 || actual <= limit {
             return None;
         }
-        format!("{field} must be at most {limit}; received {actual}.")
+        format!("{field} must be at most {limit}; received {actual} (over the limit by {}).", actual - limit)
     } else {
         format!("{field} must be greater than 0.")
     };
@@ -208,6 +213,9 @@ pub(super) fn classify(api: Api, body: Option<&Value>, text: &str, fields: &Clie
     let text = text.trim();
     let text = text.strip_prefix("Validation: ").unwrap_or(text);
     if let Some(error) = validation::classify(api, text, fields) {
+        return Some(error);
+    }
+    if let Some(error) = output_limit(api, text) {
         return Some(error);
     }
     if api == Api::Chat
@@ -279,6 +287,10 @@ fn context_error(api: Api, limit: u64, actual: Option<u64>, input_only: bool) ->
     let message = match actual {
         Some(n) if input_only && n > limit => format!(
             "The input contains {n} tokens, exceeding the model's context limit of {limit} tokens by {}. Shorten the input and leave room for the output.",
+            n - limit
+        ),
+        Some(n) if n > limit => format!(
+            "The request requires {n} tokens, exceeding the model's context limit of {limit} tokens by {}. Shorten the input or reduce the requested output length.",
             n - limit
         ),
         Some(n) => format!(
@@ -372,7 +384,7 @@ fn schema_error(api: Api, detail: &str, fields: &ClientFields) -> Classified {
         return reject(
             "invalid_tool_choice",
             path,
-            "Use auto, none, required, or a correctly formed tool selection allowed by the route.",
+            validation::CHAT_TOOL_CHOICE,
         );
     }
     if api == Api::Chat && rest.starts_with("invalid user message content:") {

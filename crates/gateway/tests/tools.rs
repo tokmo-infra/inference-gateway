@@ -94,7 +94,21 @@ SOURCE: /[\s\S]+/";
 }
 
 #[test]
+fn unsupported_hosted_tools_report_the_declaration_and_capability() {
+    for (kind, hint) in [("web_search", "web search"), ("tool_search", "tool discovery")] {
+        let mut request = json!({"tools":[{"type":"function","name":"do_it"},{"type":kind}]});
+        let error = prepare(&mut request).err().unwrap();
+        assert_eq!(error.param.as_deref(), Some("tools[1].type"));
+        assert!(error.message.contains(hint));
+    }
+}
+
+#[test]
 fn invalid_additional_tools_report_the_original_field() {
+    let mut nested = json!({"input":[{"role":"user","content":"hello"},
+        {"type":"additional_tools","tools":[{"type":"function","name":"a","function":{"name":"b"}}]}]});
+    let error = prepare(&mut nested).err().unwrap();
+    assert_eq!(error.param.as_deref(), Some("input[1].tools[0].name"));
     for invalid in [
         json!({"type":"custom","name":"unknown","format":{"type":"grammar","syntax":"lark","definition":"start: OTHER"}}),
         json!({"type":"function","name":"duplicate"}),

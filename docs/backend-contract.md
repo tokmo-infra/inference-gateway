@@ -36,6 +36,12 @@ Rust 共用 HTTP 客户端在 Linux 显式关闭 reqwest 0.12.28 默认设置的
 
 Router 的原生流另经 `NativeSSEGuard`：Chat 必须在各已出现的 choice 完成后收到 `[DONE]`；Responses 完成事件须与 response.status 一致；Messages 必须先有 message_start 和带 stop_reason 的 message_delta，再有 message_stop。提前 EOF、非法终态或解析错误会产生公开错误事件，不制造成功结束。它保留 Router 的字段、增量和用量位置，不要求 Kimi 缺省关闭的 usage-only 块，也不套用 Dynamo 的计量投影。额外的事件解析开销尚未做 GPU/吞吐压测。
 
+## 跨协议参数与校验错误
+
+启用协议兼容的 DeepSeek Flash Dynamo Chat 绑定将 `output_config.effort` 和 `reasoning.effort` 归入 `reasoning_effort`，`reasoning.enabled` 沿用 `enable_thinking` 的优先级，`thinking_budget` 映射到 `thinking_token_budget` 并保留 0。等效档位合并，冲突的同类字段返回 400，显式思考开关优先于档位。仅指定工具名时，在顶层及 system 消息的函数声明中匹配唯一名称；auto、none、required 保留模式含义。
+
+上下文超长沿用 `context_length_exceeded`，区分输入和请求总量。有实际数和上限时提示差额。输出上限错误沿用 `max_tokens_out_of_range`，Chat 指向对应的 max_tokens 或 max_completion_tokens，Responses 指向 max_output_tokens，Messages 指向 max_tokens。明确无法执行的工具返回原始声明位置。兼容逻辑只处理实际送达的字段；中转层已删去的参数无法由网关推断。
+
 ## Responses 内联工具声明
 
 启用 `responses_tools_compat`（默认开启）时，Shim 在校验历史引用前提取 `input` 中的 `additional_tools`。声明可以携带自己的 `id`，`role` 可省略或为 `developer`。非空的 `tools` 列表按出现顺序追加到顶层工具列表，消息和工具结果保持原序。真正的 `item_reference` 仍走历史权限检查。

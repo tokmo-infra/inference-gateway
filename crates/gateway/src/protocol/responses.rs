@@ -125,7 +125,7 @@ pub(crate) fn omit_builtin_tool_limit_for_client_functions(
     Ok(())
 }
 
-fn unwrap_function(value: &mut Value, path: &str) -> Result<(), ApiError> {
+pub(super) fn unwrap_function(value: &mut Value, path: &str) -> Result<(), ApiError> {
     let Some(obj) = value.as_object_mut() else {
         return Ok(());
     };

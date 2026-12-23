@@ -110,6 +110,141 @@ async fn deployed_binding_handles_chat_options_and_rejects_templates_before_hist
         assert!(wire.get("thinking").is_none());
         assert_eq!(response.contains("[DONE]"), stream);
 
+        for model in [MODEL, LATEST] {
+            for (extra, grade, enabled) in [
+                (
+                    json!({"thinking":{"type":"adaptive","display":"summarized"},"output_config":{"effort":"high"}}),
+                    "high",
+                    true,
+                ),
+                (
+                    json!({"thinking":{"type":"enabled"},"reasoning_effort":"high","thinking_budget":0}),
+                    "high",
+                    true,
+                ),
+                (
+                    json!({"reasoning":{"effort":"max","enabled":true},"thinking_budget":128}),
+                    "max",
+                    true,
+                ),
+                (
+                    json!({"reasoning":{"enabled":false},"reasoning_effort":"high"}),
+                    "none",
+                    false,
+                ),
+                (
+                    json!({"reasoning":{"effort":"none","enabled":false},"reasoning_effort":"none"}),
+                    "none",
+                    false,
+                ),
+                (
+                    json!({"output_config":{"effort":"medium"},"reasoning_effort":"high"}),
+                    "high",
+                    true,
+                ),
+            ] {
+                let mut req = body.clone();
+                req["model"] = json!(model);
+                req.as_object_mut()
+                    .unwrap()
+                    .extend(extra.as_object().unwrap().clone());
+                let reply = client
+                    .post(&chat)
+                    .json(&req)
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap();
+                assert_eq!(reply.contains("[DONE]"), stream);
+                let wire = upstream.try_recv().unwrap();
+                for key in ["output_config", "reasoning", "thinking_budget"] {
+                    assert!(wire.get(key).is_none());
+                }
+                assert_eq!(wire["chat_template_kwargs"]["enable_thinking"], enabled);
+                assert_eq!(wire["reasoning_effort"].as_str(), enabled.then_some(grade));
+                assert_eq!(
+                    wire.get("thinking_token_budget"),
+                    extra.get("thinking_budget")
+                );
+                assert_eq!(wire["prompt_cache_key"], "preserved");
+            }
+        }
+        for (extra, field, code) in [
+            (
+                json!({"output_config":{"effort":"low"},"reasoning_effort":"high"}),
+                "output_config.effort",
+                "conflicting_parameters",
+            ),
+            (
+                json!({"reasoning":{"enabled":false},"thinking":{"type":"enabled"}}),
+                "reasoning.enabled",
+                "conflicting_parameters",
+            ),
+            (
+                json!({"reasoning":{"effort":"none"},"reasoning_effort":"high"}),
+                "reasoning.effort",
+                "conflicting_parameters",
+            ),
+            (
+                json!({"thinking_budget":0,"thinking_token_budget":3}),
+                "thinking_budget",
+                "conflicting_parameters",
+            ),
+            (
+                json!({"thinking_budget":-1}),
+                "thinking_budget",
+                "invalid_value",
+            ),
+            (
+                json!({"output_config":{"format":{"type":"json_schema"}}}),
+                "output_config.format",
+                "unsupported_parameter",
+            ),
+            (
+                json!({"reasoning":{"exclude":true}}),
+                "reasoning.exclude",
+                "unsupported_parameter",
+            ),
+        ] {
+            let mut req = body.clone();
+            req.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let result = client.post(&chat).json(&req).send().await.unwrap();
+            assert_eq!(result.status(), 400);
+            let error = result.json::<Value>().await.unwrap();
+            assert_eq!(error["error"]["param"], field);
+            assert_eq!(error["error"]["code"], code);
+            assert!(upstream.try_recv().is_err());
+        }
+
+        for name in ["lookup", "auto", "none", "required"] {
+            let mut req = body.clone();
+            req["tools"] = json!([{"type":"function","function":{"name":name,"parameters":{"type":"object"}}}]);
+            req["tool_choice"] = json!(name);
+            client.post(&chat).json(&req).send().await.unwrap().error_for_status().unwrap().text().await.unwrap();
+            let choice = upstream.try_recv().unwrap()["tool_choice"].clone();
+            if name == "lookup" {
+                assert_eq!(choice, json!({"type":"function","function":{"name":"lookup"}}));
+            } else {
+                assert_eq!(choice, name);
+            }
+        }
+
+        let mut duplicate = body.clone();
+        duplicate["messages"] = json!([{"role":"system","content":"","tools":[{"name":"lookup"}]},
+                                      {"role":"user","content":"ok"}]);
+        duplicate["tool_choice"] = json!("lookup");
+        duplicate["tools"] = json!([{"type":"function","function":{"name":"lookup"}}]);
+        let reply = client.post(&chat).json(&duplicate).send().await.unwrap();
+        assert_eq!(reply.status(), 400);
+        assert_eq!(reply.json::<Value>().await.unwrap()["error"]["param"], "tool_choice");
+        assert!(upstream.try_recv().is_err());
+
         let mut latest = body.clone();
         latest["model"] = json!(LATEST);
         latest["verbosity"] = json!("medium");

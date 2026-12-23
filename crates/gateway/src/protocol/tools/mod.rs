@@ -332,7 +332,14 @@ impl ToolAdapter {
                     "user":{"type":["string","null"]},"working_directory":{"type":["string","null"]}},"required":["type","command","env"],"additionalProperties":false}},
                     "required":["action"],"additionalProperties":false},"strict":false})
             }
-            _ => return Err(unsupported()),
+            _ => {
+                let msg = match kind {
+                    "web_search" | "web_search_preview" => "Hosted web search is unavailable in this request. Remove the search tool or provide a client function.",
+                    "tool_search" => "Hosted tool discovery is unavailable in this request. Provide the selected functions directly.",
+                    _ => "Unsupported tool type. Use a function, namespace, custom or client-executed local_shell tool.",
+                };
+                return Err(error(msg, "tools.type", "unsupported_parameter"));
+            }
         };
         let original_name = if kind == "local_shell" {
             "local_shell".into()
@@ -566,6 +573,10 @@ pub(crate) fn lift_additional(body: &mut Value) -> Result<AdditionalTools> {
         }) {
             return Err(unsupported().at(format!("input[{i}].tools[{j}]")));
         }
+        // Validate nested function wrappers before lifting changes their path.
+        for (j, tool) in tools.iter_mut().enumerate().filter(|(_, t)| t.get("function").is_some()) {
+            super::responses::unwrap_function(tool, &format!("input[{i}].tools[{j}]"))?;
+        }
         origins.0.push((offset, i));
         offset += tools.len();
         extra.append(tools);
@@ -618,12 +629,13 @@ pub(crate) fn prepare_with_history(
         let mut converted = Vec::new();
         for (index, tool) in tools.iter().enumerate() {
             converted.extend(adapter.convert_tool(tool, None, None).map_err(|mut err| {
-                if err.status == 400
-                    && err.param.as_deref() == Some("tools")
-                    && let Some(&(start, input)) =
-                        origins.0.iter().rev().find(|(start, _)| *start <= index)
+                if err.status == 400 && let Some(suffix) = err.param.as_deref().and_then(|p| p.strip_prefix("tools"))
                 {
-                    err.param = Some(format!("input[{input}].tools[{}]", index - start));
+                    let path = match origins.0.iter().rev().find(|(start, _)| *start <= index) {
+                        Some(&(start, input)) => format!("input[{input}].tools[{}]", index - start),
+                        None => format!("tools[{index}]"),
+                    };
+                    err.param = Some(format!("{path}{suffix}"));
                 }
                 err
             })?);

@@ -61,6 +61,31 @@ fn normalize_unsigned_thinking(body: &mut Value) -> Result<bool> {
 
 fn chat_compat_options(body: &mut Value, reviewed: bool, labels: &mut Vec<String>) -> Result<()> {
     let obj = body.as_object_mut().expect("validated request object");
+    if reviewed && models::deepseek_controls::chat_aliases(obj)? {
+        labels.push("chat:thinking-aliases".into());
+    }
+    // Some clients use the bare name of a declared function. A mode or an
+    // ambiguous name must never be turned into a different tool selection.
+    if reviewed
+        && let Some(name) = obj.get("tool_choice").and_then(Value::as_str)
+        && !matches!(name, "auto" | "none" | "required" | "")
+    {
+        let top = obj.get("tools").and_then(Value::as_array).into_iter().flatten();
+        let dynamic = obj.get("messages").and_then(Value::as_array).into_iter().flatten()
+            .filter(|m| m["role"] == "system")
+            .filter_map(|m| m["tools"].as_array()).flatten();
+        let matches = top.filter(|t| t["type"] == "function" && t["function"]["name"] == name)
+            .chain(dynamic.filter(|t| t["function"]["name"] == name || t["name"] == name))
+            .take(2).count();
+        if matches == 1 {
+            let choice = json!({"type":"function", "function":{"name":name}});
+            obj.insert("tool_choice".into(), choice);
+            labels.push("tool_choice:declared-name".into());
+        } else if matches > 1 {
+            return Err(ApiError::bad_request("conflicting_parameters", Some("tool_choice".into()),
+                "Multiple tools have this name. Use a unique function name in tools and system messages."));
+        }
+    }
     // The V4.1 renderer embeds any response_format as a mandatory schema.
     // Plain text is the default. Forward all other shapes for backend validation.
     if reviewed

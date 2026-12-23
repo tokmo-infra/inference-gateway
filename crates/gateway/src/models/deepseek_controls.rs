@@ -39,6 +39,119 @@ fn effort(v: Option<&Value>, key: &str) -> Result<Option<&'static str>, ApiError
         },
     }
 }
+// Some Chat clients mix Messages/Responses controls into a Chat request.
+// Lift only equivalent options; never drop a requested output constraint.
+pub(crate) fn chat_aliases(obj: &mut Map<String, Value>) -> Result<bool, ApiError> {
+    let conflict = |path: &str, other: &str| {
+        ApiError::bad_request(
+            "conflicting_parameters",
+            Some(path.into()),
+            format!("{path} conflicts with {other}. Send one value or make them agree."),
+        )
+    };
+    let mut changed = false;
+    for (parent, path) in [
+        ("output_config", "output_config.effort"),
+        ("reasoning", "reasoning.effort"),
+    ] {
+        let Some(container) = obj.shift_remove(parent) else {
+            continue;
+        };
+        changed = true;
+        if container.is_null() {
+            continue;
+        }
+        let Some(options) = container.as_object() else {
+            return invalid(
+                parent,
+                "Expected an object. Use reasoning_effort for Chat Completions.",
+            );
+        };
+        if let Some(key) = options
+            .keys()
+            .find(|k| k.as_str() != "effort" && !(parent == "reasoning" && k.as_str() == "enabled"))
+        {
+            let (field, hint) = match (parent, key.as_str()) {
+                ("output_config", "format") => (
+                    "output_config.format",
+                    "Use response_format for Chat Completions.",
+                ),
+                ("reasoning", "summary") => (
+                    "reasoning.summary",
+                    "Use Responses for a reasoning summary.",
+                ),
+                ("reasoning", "exclude") => (
+                    "reasoning.exclude",
+                    "Remove reasoning.exclude. Chat cannot apply this output filter.",
+                ),
+                ("reasoning", "max_tokens") => (
+                    "reasoning.max_tokens",
+                    "Use thinking_token_budget for Chat Completions.",
+                ),
+                _ => (
+                    parent,
+                    "Use reasoning_effort for Chat Completions and remove unsupported options.",
+                ),
+            };
+            return Err(ApiError::bad_request(
+                "unsupported_parameter",
+                Some(field.into()),
+                format!("Unsupported option in {field}. {hint}"),
+            ));
+        }
+        if let Some(v) = options.get("effort").filter(|v| !v.is_null()) {
+            if !v.is_string() {
+                return invalid(path, "Expected a reasoning effort string.");
+            }
+            if let Some(old) = obj.get("reasoning_effort") {
+                let same_grade = matches!((effort(Some(old), "reasoning_effort"), effort(Some(v), path)), (Ok(Some(a)), Ok(Some(b))) if a == b);
+                if old != v && !same_grade {
+                    return Err(conflict(path, "reasoning_effort"));
+                }
+            } else {
+                obj.insert("reasoning_effort".into(), v.clone());
+            }
+        }
+        if let Some(v) = options.get("enabled") {
+            let enabled = v
+                .as_bool()
+                .ok_or_else(|| ApiError::invalid("reasoning.enabled", "Expected a boolean."))?;
+            if let Some(mode) = obj
+                .get("thinking")
+                .and_then(|t| t.get("type"))
+                .and_then(Value::as_str)
+                && enabled != (mode != "disabled")
+            {
+                return Err(conflict("reasoning.enabled", "thinking.type"));
+            }
+            if obj.get("enable_thinking").is_some_and(|old| old != v) {
+                return Err(conflict("reasoning.enabled", "enable_thinking"));
+            }
+            // Match enable_thinking: explicit mode takes precedence over a grade.
+            obj.insert("enable_thinking".into(), Value::Bool(enabled));
+        }
+    }
+    if let Some(budget) = obj.shift_remove("thinking_budget") {
+        changed = true;
+        if !budget.is_null() {
+            if !budget.as_u64().is_some_and(|n| u32::try_from(n).is_ok()) {
+                return invalid(
+                    "thinking_budget",
+                    "Expected an integer from 0 to 4294967295.",
+                );
+            }
+            if obj
+                .get("thinking_token_budget")
+                .is_some_and(|v| !v.is_null() && v != &budget)
+            {
+                return Err(conflict("thinking_budget", "thinking_token_budget"));
+            }
+            obj.insert("thinking_token_budget".into(), budget);
+        }
+    }
+    Ok(changed)
+}
+
 fn number(
     body: &Map<String, Value>,
     key: &str,

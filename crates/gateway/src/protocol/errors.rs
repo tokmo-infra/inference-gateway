@@ -573,6 +573,16 @@ mod tests {
     }
 
     #[test]
+    fn output_limits_refer_to_the_callers_protocol() {
+        for (api, field) in [(Api::Chat, "max_completion_tokens"), (Api::Responses, "max_output_tokens"), (Api::Messages, "max_tokens")] {
+            let error = classify_http(api, r#"{"message":"Validation: Max completion tokens must not exceed 393216, got 393217"}"#).error;
+            assert_eq!(error.code, "max_tokens_out_of_range");
+            assert_eq!(error.param.as_deref(), Some(field));
+            assert!(error.message.contains("393216") && error.message.contains("393217") && error.message.contains("over the limit by 1"));
+        }
+    }
+
+    #[test]
     fn prompt_overflow_keeps_counts_across_http_and_streams() {
         let details = json!({"type":"context_length", "limit":1048576, "actual":1178831,
                              "input_tokens":1178831, "private":"PRIVATE_SENTINEL"});
@@ -610,6 +620,7 @@ mod tests {
         assert_eq!(context.error.code, "context_length_exceeded");
         assert_eq!(context.error.param.as_deref(), Some("messages"));
         assert!(context.error.message.contains("1605601"));
+        assert!(context.error.message.contains("557025"));
         assert!(!context.error.message.contains("input contains"));
 
         let server_tool = classify_http(

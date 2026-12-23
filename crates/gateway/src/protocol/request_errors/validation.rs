@@ -65,6 +65,8 @@ fn unsupported(api: Api, names: &[&str], fields: &ClientFields) -> Classified {
     let message = match known.as_slice() {
         ["reasoning"] if all && api == Api::Chat =>
             "Unsupported parameter: 'reasoning'. Use 'reasoning_effort' for Chat Completions.".into(),
+        ["output_config"] if all && api == Api::Chat =>
+            "Unsupported parameter: 'output_config'. Use 'reasoning_effort' for thinking or 'response_format' for structured output.".into(),
         ["reasoning_effort"] if all && api == Api::Responses =>
             "Unsupported parameter: 'reasoning_effort'. Use 'reasoning.effort' for Responses.".into(),
         [key] if all => format!("Unsupported parameter: '{key}'. Remove it or check the field name for this endpoint."),
@@ -187,6 +189,8 @@ pub(super) fn classify(api: Api, text: &str, fields: &ClientFields) -> Option<Cl
     Some(at(code, &diagnostics::public_path(key, api)?, msg))
 }
 
+pub(super) const CHAT_TOOL_CHOICE: &str = "Use auto, none, required, or a function selection object with function.name matching a declared tool.";
+
 pub(super) fn schema(
     api: Api,
     path: Option<&str>,
@@ -261,7 +265,7 @@ pub(super) fn schema(
                 return Some(at(
                     "invalid_content",
                     &path,
-                    "Check system message content. Use plain text or supported text blocks.",
+                    "System messages accept text only. Move image blocks to a user message.",
                 ));
             }
             "ChatCompletionRequestUserMessageContent"
@@ -269,7 +273,8 @@ pub(super) fn schema(
             | "ChatCompletionRequestToolMessageContent"
             | "ChatCompletionRequestMessage"
             | "AnthropicMessageContent" => "messages",
-            "ChatCompletionToolChoiceOption" | "ToolChoice" => "tool_choice",
+            "ChatCompletionToolChoiceOption" | "ToolChoice" | "AnthropicToolChoice" => "tool_choice",
+            "InputItemWire" if api == Api::Responses => "input",
             "StopConfiguration" => "stop",
             _ => return None,
         };
@@ -281,6 +286,12 @@ pub(super) fn schema(
             &path,
             if key == "messages" {
                 "Check each message's role, content type and required content block fields."
+            } else if key == "tool_choice" && api == Api::Chat {
+                CHAT_TOOL_CHOICE
+            } else if key == "tool_choice" && api == Api::Messages {
+                "Use a tool_choice object with type auto, any, none, or tool. Include name for a specific tool."
+            } else if key == "input" {
+                "Check the type and required fields of each Responses input item."
             } else {
                 "Check this field's JSON structure and supported options."
             },

@@ -1,10 +1,26 @@
-//! Exact allowlisted Codex grammar; never evaluate a caller-provided grammar.
+//! Match known client grammars as data and validate outputs with native checks.
 //! Grammar sources are Apache-2.0; see the repository LICENSES directory.
 use serde_json::Value;
 pub const PATCH: &str = include_str!("apply_patch.lark");
 pub const ENV_PATCH: &str = include_str!("apply_patch_environment.lark");
 
-pub fn prepare(value: &Value) -> Result<Option<bool>, ()> {
+// Both alternatives accept nonempty source text, including newlines. The
+// optional prefix is part of the client's input, not a gateway instruction.
+const SOURCE: &str = r"start: pragma_source | plain_source
+pragma_source: PRAGMA_LINE NEWLINE SOURCE
+plain_source: SOURCE
+
+PRAGMA_LINE: /[ \t]*\/\/ @exec:[^\r\n]*/
+NEWLINE: /\r?\n/
+SOURCE: /[\s\S]+/";
+
+#[derive(Clone, Copy)]
+pub(super) enum Grammar {
+    Patch { environment: bool },
+    Source,
+}
+
+pub(super) fn prepare(value: &Value) -> Result<Option<Grammar>, ()> {
     if value.is_null() || value == &serde_json::json!({"type":"text"}) {
         return Ok(None);
     }
@@ -20,16 +36,18 @@ pub fn prepare(value: &Value) -> Result<Option<bool>, ()> {
         return Err(());
     }
     let normalized = definition.replace("\r\n", "\n");
-    if normalized.trim() == PATCH {
-        Ok(Some(false))
-    } else if normalized.trim() == ENV_PATCH {
-        Ok(Some(true))
-    } else {
-        Err(())
+    match normalized.trim() {
+        PATCH => Ok(Some(Grammar::Patch { environment: false })),
+        ENV_PATCH => Ok(Some(Grammar::Patch { environment: true })),
+        SOURCE => Ok(Some(Grammar::Source)),
+        _ => Err(()),
     }
 }
 
-pub fn validate(text: &str, environment: bool) -> Result<(), ()> {
+pub(super) fn validate(text: &str, grammar: Grammar) -> Result<(), ()> {
+    let Grammar::Patch { environment } = grammar else {
+        return (!text.is_empty()).then_some(()).ok_or(());
+    };
     if text.len() > 4 * 1024 * 1024 || text.bytes().filter(|b| *b == b'\n').count() > 100_000 {
         return Err(());
     }

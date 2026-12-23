@@ -338,6 +338,16 @@ def run(args, root, origin):
 
     with authority() as first, gateway(a, "a"), gateway(b, "b"):
         issued = issue()
+        # An inline developer declaration carries its own ID but needs no history lookup.
+        group = dict(type="additional_tools", role="developer", id="decl_1",
+                     tools=[dict(type="namespace", name="files", tools=[dict(type="function", name="list")])])
+        user = dict(role="user", content="continue")
+        _, wire, _, _ = post(a, dict(input=[group, user], include=ISSUE["include"]))
+        assert wire["input"] == [user] and len(wire["tools"]) == 1
+        assert wire["tools"][0]["type"] == "function" and "files.list" in wire["tools"][0]["description"]
+        post(a, dict(input=[group, dict(type="item_reference", id="msg_1")]), status=404, code="response_not_found")
+        post(a, dict(input=[dict(group, tools=[]), user]), status=400, param="input[0].tools")
+        print("PASS: inline tools with encrypted reasoning; unresolved references still rejected", flush=True)
         replay(b, issued)
         print("PASS: A issued, B restored original ID and reasoning without client ID", flush=True)
         replay(b, issued, explicit="rs_wrong", **invalid)

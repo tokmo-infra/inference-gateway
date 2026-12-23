@@ -1356,6 +1356,12 @@ async fn process_inner(
         ));
     }
     let mut inline_labels = Vec::new();
+    let adapt_tools = api == Api::Responses && binding.responses_tools_compat.unwrap_or(true);
+    let additional_tools = if adapt_tools {
+        tools::lift_additional(&mut body)?
+    } else {
+        tools::AdditionalTools::default()
+    };
     if api == Api::Responses
         && (binding.deepseek_stateless_compat || binding.parameter_policy.inline_enabled())
     {
@@ -1630,7 +1636,7 @@ async fn process_inner(
             };
             body["cache_salt"] = json!(salt);
         }
-        let restore = if api == Api::Responses && binding.responses_tools_compat.unwrap_or(true) {
+        let restore = if adapt_tools {
             let history =
                 if !binding.protocol_compat() || binding.responses_search_history == Some(false) {
                     tools::HistorySupport::None
@@ -1641,7 +1647,8 @@ async fn process_inner(
                 } else {
                     tools::HistorySupport::None
                 };
-            let (r, tool_labels) = tools::prepare_with_history(&mut body, history)?;
+            let (r, tool_labels) =
+                tools::prepare_with_history(&mut body, history, &additional_tools)?;
             labels.extend(tool_labels);
             r
         } else {

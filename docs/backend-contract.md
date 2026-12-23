@@ -36,6 +36,12 @@ Rust 共用 HTTP 客户端在 Linux 显式关闭 reqwest 0.12.28 默认设置的
 
 Router 的原生流另经 `NativeSSEGuard`：Chat 必须在各已出现的 choice 完成后收到 `[DONE]`；Responses 完成事件须与 response.status 一致；Messages 必须先有 message_start 和带 stop_reason 的 message_delta，再有 message_stop。提前 EOF、非法终态或解析错误会产生公开错误事件，不制造成功结束。它保留 Router 的字段、增量和用量位置，不要求 Kimi 缺省关闭的 usage-only 块，也不套用 Dynamo 的计量投影。额外的事件解析开销尚未做 GPU/吞吐压测。
 
+## Responses 内联工具声明
+
+启用 `responses_tools_compat`（默认开启）时，Shim 在校验历史引用前提取 `input` 中的 `additional_tools`。声明可以携带自己的 `id`，`role` 可省略或为 `developer`。非空的 `tools` 列表按出现顺序追加到顶层工具列表，消息和工具结果保持原序。真正的 `item_reference` 仍走历史权限检查。
+
+支持 `function`、`custom` 和 `namespace`。工具由客户端执行。自定义工具沿用文本和补丁语法校验，另识别带可选前缀的非空源码文本语法（`pragma_source | plain_source`）。JSON 和 SSE 都还原工具名、命名空间与输入。工具声明不合法时返回 400，例如 `input[0].tools[1]` 指向第一项声明中的第二个工具。
+
 ## Responses 历史 owner
 
 Dynamo 选择 `responses_history=shim`。内部请求只含展开后的完整输入和 `store=false`。

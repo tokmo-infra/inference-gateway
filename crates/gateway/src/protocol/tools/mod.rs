@@ -22,7 +22,7 @@ fn error(message: &str, param: &str, code: &str) -> ApiError {
 }
 fn unsupported() -> ApiError {
     error(
-        "This service supports function tools, namespace function/custom tools, text custom tools, the allowlisted apply_patch grammar and client-executed local_shell. The requested tool type or advanced tool constraint is not supported.",
+        "Unsupported tool type or constraint. Use function tools, namespace function/custom tools, text custom tools, a supported patch or source grammar, or client-executed local_shell.",
         "tools",
         "unsupported_parameter",
     )
@@ -139,7 +139,7 @@ pub struct ToolAdapter {
     specs: HashMap<String, Spec>,
     active: HashSet<String>,
     plain: HashSet<String>,
-    validators: HashMap<String, bool>,
+    validators: HashMap<String, grammar::Grammar>,
 }
 impl ToolAdapter {
     fn new(body: &Value) -> Self {
@@ -197,8 +197,8 @@ impl ToolAdapter {
         }
         if key == "input" {
             let text = obj[key].as_str().ok_or_else(bad_stream)?;
-            if let Some(environment) = self.validators.get(&spec.alias()) {
-                grammar::validate(text, *environment).map_err(|_| bad_stream())?;
+            if let Some(validator) = self.validators.get(&spec.alias()) {
+                grammar::validate(text, *validator).map_err(|_| bad_stream())?;
             }
         } else {
             shell_action(&obj[key], false)?;
@@ -348,8 +348,8 @@ impl ToolAdapter {
             true,
         )?;
         result["name"] = json!(alias);
-        if let Some(environment) = validator {
-            self.validators.insert(alias, environment);
+        if let Some(validator) = validator {
+            self.validators.insert(alias, validator);
         }
         let description = match tool.get("description") {
             None => "",
@@ -366,9 +366,13 @@ impl ToolAdapter {
         }
         if kind == "custom" {
             prefix.push_str(" Return the exact raw text for this custom tool in the input string.");
-            if validator.is_some() {
-                prefix.push_str(" The text must follow this apply_patch grammar. Invalid text will be rejected before it is delivered to the client:\n");
-                prefix.push_str(tool["format"]["definition"].as_str().unwrap());
+            match validator {
+                Some(grammar::Grammar::Patch { .. }) => {
+                    prefix.push_str(" The text must follow this apply_patch grammar. Invalid text will be rejected before it is delivered to the client:\n");
+                    prefix.push_str(tool["format"]["definition"].as_str().unwrap());
+                }
+                Some(grammar::Grammar::Source) => prefix.push_str(" Supply nonempty source text."),
+                None => {}
             }
         } else if kind == "local_shell" {
             prefix.push_str(
@@ -515,8 +519,74 @@ impl ToolAdapter {
     }
 }
 
+/// Each pair maps the start of an appended group in tools to its original input index.
+#[derive(Default)]
+pub(crate) struct AdditionalTools(Vec<(usize, usize)>);
+
+/// Lift inline declarations before checking for ID-only history references. Only
+/// client tools participate; hosted tools keep their existing admission path.
+pub(crate) fn lift_additional(body: &mut Value) -> Result<AdditionalTools> {
+    let mut origins = AdditionalTools::default();
+    let mut offset = body["tools"].as_array().map_or(0, Vec::len);
+    let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) else {
+        return Ok(origins);
+    };
+    let mut extra = Vec::new();
+    for (i, item) in items.iter_mut().enumerate() {
+        if item["type"] != "additional_tools" {
+            continue;
+        }
+        if item.get("role").is_some_and(|v| v != "developer") {
+            return invalid(
+                format!("input[{i}].role"),
+                "Expected the developer role for additional_tools.",
+            );
+        }
+        if fields(item, &["type", "id", "role", "tools"]).is_err() {
+            return invalid(
+                format!("input[{i}]"),
+                "Unexpected field in additional_tools.",
+            );
+        }
+        let tools = item
+            .get_mut("tools")
+            .and_then(Value::as_array_mut)
+            .filter(|ts| !ts.is_empty())
+            .ok_or_else(|| {
+                ApiError::invalid(
+                    format!("input[{i}].tools"),
+                    "Expected a nonempty array of tools.",
+                )
+            })?;
+        if let Some(j) = tools.iter().position(|t| {
+            !matches!(
+                t["type"].as_str(),
+                Some("function" | "custom" | "namespace")
+            )
+        }) {
+            return Err(unsupported().at(format!("input[{i}].tools[{j}]")));
+        }
+        origins.0.push((offset, i));
+        offset += tools.len();
+        extra.append(tools);
+    }
+    if !extra.is_empty() {
+        items.retain(|item| item["type"] != "additional_tools");
+        if body["tools"].is_null() {
+            body["tools"] = Value::Array(extra);
+        } else {
+            body["tools"]
+                .as_array_mut()
+                .ok_or_else(|| ApiError::invalid("tools", "Expected an array of tools."))?
+                .append(&mut extra);
+        }
+    }
+    Ok(origins)
+}
+
 pub fn prepare(body: &mut Value) -> Result<(Option<ToolAdapter>, Vec<String>)> {
-    prepare_with_history(body, HistorySupport::None)
+    let origins = lift_additional(body)?;
+    prepare_with_history(body, HistorySupport::None, &origins)
 }
 
 // Computer history has additional admission requirements on the media path.
@@ -530,6 +600,7 @@ pub(crate) enum HistorySupport {
 pub(crate) fn prepare_with_history(
     body: &mut Value,
     history: HistorySupport,
+    origins: &AdditionalTools,
 ) -> Result<(Option<ToolAdapter>, Vec<String>)> {
     if !body.is_object() {
         return invalid("", "Responses body must be an object.");
@@ -545,8 +616,17 @@ pub(crate) fn prepare_with_history(
         serde_json::to_writer(&mut size, tools).map_err(|_| tool_capacity())?;
         adapter.charge(size.0)?;
         let mut converted = Vec::new();
-        for tool in tools {
-            converted.extend(adapter.convert_tool(tool, None, None)?);
+        for (index, tool) in tools.iter().enumerate() {
+            converted.extend(adapter.convert_tool(tool, None, None).map_err(|mut err| {
+                if err.status == 400
+                    && err.param.as_deref() == Some("tools")
+                    && let Some(&(start, input)) =
+                        origins.0.iter().rev().find(|(start, _)| *start <= index)
+                {
+                    err.param = Some(format!("input[{input}].tools[{}]", index - start));
+                }
+                err
+            })?);
             if tool["type"] != "function" {
                 labels.insert(format!(
                     "responses-tools:{}",
@@ -647,8 +727,14 @@ pub(crate) fn prepare_with_history(
         changed |= *choice != converted;
         body["tool_choice"] = converted;
     }
-    if !adapter.validators.is_empty() {
-        labels.insert("responses-tools:apply-patch-grammar".into());
+    for validator in adapter.validators.values() {
+        labels.insert(
+            match validator {
+                grammar::Grammar::Patch { .. } => "responses-tools:apply-patch-grammar",
+                grammar::Grammar::Source => "responses-tools:source-grammar",
+            }
+            .into(),
+        );
     }
     if adapter.specs.is_empty() && !changed {
         Ok((None, vec![]))

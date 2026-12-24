@@ -126,19 +126,22 @@ fn frames(j: &Job, path: &Path, count: u64) -> Conversion {
     out.write_all(b"]").map_err(|_| VIDEO)?;
     Ok(("application/vnd.shim.frames+json", true))
 }
-fn native_kimi(info: &Info) -> bool {
-    let Info {
-        w, h, fps, frames, ..
-    } = *info;
+// Mirror plan_kimi_k3_video: 2x2 patch merge, groups of four frames.
+fn kimi_cells(info: &Info) -> u64 {
+    let Info { w, h, .. } = *info;
     let scale = 1.0f64
         .min((16384. / ((w / 14).max(1) * (h / 14).max(1)) as f64).sqrt())
         .min(7168. / w as f64)
         .min(7168. / h as f64);
-    let per = cells(
+    cells(
         ((w as f64 * scale) as u64).max(1),
         ((h as f64 * scale) as u64).max(1),
-    );
-    let n = frames
+    )
+}
+fn kimi_frames(info: &Info) -> u64 {
+    let Info { frames, fps, .. } = *info;
+    let per = kimi_cells(info);
+    frames
         .min(
             (frames as f64 * fps.min(8.) / fps)
                 .round_ties_even()
@@ -146,11 +149,128 @@ fn native_kimi(info: &Info) -> bool {
         )
         .min(768)
         .min(655360 / (4 * per))
-        .min(4 * (40960 / per));
+        .min(4 * (40960 / per))
+}
+fn native_kimi(info: &Info) -> bool {
+    let n = kimi_frames(info);
+    let per = kimi_cells(info);
+    let (w, h) = (info.w, info.h);
     n.div_ceil(4) * per <= 8192
         && n * w * h * 3 <= 256 * MIB
         && w.max(h) <= 1920
         && w.min(h) <= 1080
+}
+fn aligned(j: &Job, fmt: &str, info: &Info) -> Conversion {
+    let length_in = length(&j.src)?;
+    if length_in > 150 * MIB {
+        return Err(LARGE);
+    }
+    let Info {
+        w,
+        h,
+        duration,
+        frames,
+        ..
+    } = *info;
+
+    let scale = 1f64
+        .min(1920. / w.max(h) as f64)
+        .min(1080. / w.min(h) as f64);
+    let (x, y) = fit(w, h, 2, scale, |_, _| true);
+    let n = kimi_frames(&Info {
+        w: x,
+        h: y,
+        ..*info
+    });
+    // 40,960 tokens * four RGB frames * 28x28 pixels fits in 368 MiB.
+    if n == 0 || n * x * y * 3 > 384 * MIB {
+        return Err(VIDEO);
+    }
+    if j.profile == "kimi-live-v1"
+        && j.mime == "video/mp4"
+        && length_in <= 100 * MIB
+        && (native_kimi(info) || (info.h264 && w == x && h == y))
+    {
+        return native(j, "video/mp4");
+    }
+    let pick = select_expr(&sample_indices(frames, n));
+    let rate = n as f64 / duration;
+    let filter = format!(
+        "select={pick},scale={x}:{y}:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1,settb=AVTB,setpts=N/({rate:.12}*TB)"
+    );
+    let mut c = cmd("SHIM_MEDIA_FFMPEG", "ffmpeg");
+    c.args([
+        "-v",
+        "error",
+        "-nostdin",
+        "-y",
+        "-threads",
+        "2",
+        "-filter_threads",
+        "1",
+    ]);
+    source(&mut c, fmt, &j.src);
+    c.args([
+        "-map",
+        "0:v:0",
+        "-an",
+        "-sn",
+        "-dn",
+        "-map_metadata",
+        "-1",
+        "-map_chapters",
+        "-1",
+        "-vf",
+        &filter,
+        "-r",
+        &format!("{rate:.12}"),
+        "-fps_mode",
+        "cfr",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "23",
+        "-pix_fmt",
+        "yuv420p",
+        "-threads:v",
+        "1",
+        "-movflags",
+        "+faststart",
+        "-fs",
+        &(101 * MIB).to_string(),
+        "-f",
+        "mp4",
+    ])
+    .arg(&j.dst);
+    capture(&mut c, 256, VIDEO)?;
+    let out = probe("mov", &j.dst)?;
+    if length(&j.dst)? > 100 * MIB
+        || out.frames != n
+        || kimi_frames(&out) != n
+        || out.w.max(out.h) > 1920
+        || out.w.min(out.h) > 1080
+        || n * out.w * out.h * 3 > 384 * MIB
+        || (out.duration - duration).abs() > (1. / out.fps).max(0.001)
+    {
+        return Err(VIDEO);
+    }
+    Ok(("video/mp4", true))
+}
+// FFmpeg rejects a linear expression tree with hundreds of terms.
+fn select_expr(indices: &[u64]) -> String {
+    if indices.len() == 1 {
+        return format!("eq(n\\,{})", indices[0]);
+    }
+    let (left, right) = indices.split_at(indices.len() / 2);
+    format!("({}+{})", select_expr(left), select_expr(right))
+}
+fn sample_indices(total: u64, count: u64) -> Vec<u64> {
+    let step = (total - 1) as f64 / (count - 1).max(1) as f64;
+    (0..count)
+        .map(|i| (step * i as f64).round_ties_even() as u64)
+        .collect()
 }
 pub fn moving(j: &Job) -> Conversion {
     let profile = j.profile.as_str();
@@ -160,6 +280,18 @@ pub fn moving(j: &Job) -> Conversion {
     }
     let fmt = format(j)?;
     let info = probe(fmt, &j.src)?;
+    if info.w == 0 || info.h == 0 || info.frames == 0 {
+        return Err(VIDEO);
+    }
+    if matches!(profile, "kimi-live-v1" | "remote-kimi-video-v1")
+        && env::var("SHIM_CODEC_K31_SAMPLING").as_deref() == Ok("vllm-v1")
+    {
+        return aligned(j, fmt, &info);
+    }
+    legacy(j, fmt, info)
+}
+fn legacy(j: &Job, fmt: &str, info: Info) -> Conversion {
+    let profile = j.profile.as_str();
     let Info {
         w,
         h,
@@ -375,14 +507,50 @@ fn animation(j: &Job) -> Conversion {
     if live || remote {
         let input = j.scratch.join("anim.mp4");
         fs::rename(&j.dst, &input).map_err(|_| VIDEO)?;
-        moving(&Job {
-            src: input,
-            dst: j.dst.clone(),
-            scratch: j.scratch.join("normalize"),
-            profile: "kimi-live-v1".into(),
-            mime: "video/mp4".into(),
-            pixels: None,
-        })?;
+        let info = probe("mov", &input)?;
+        legacy(
+            &Job {
+                src: input,
+                dst: j.dst.clone(),
+                scratch: j.scratch.join("normalize"),
+                profile: "kimi-live-v1".into(),
+                mime: "video/mp4".into(),
+                pixels: None,
+            },
+            "mov",
+            info,
+        )?;
     }
     Ok(("video/mp4", true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn online_k31_reference_plans() {
+        for (w, h, n) in [
+            (1920, 1080, 60),
+            (1280, 720, 136),
+            (854, 480, 292),
+            (640, 360, 544),
+            (512, 288, 768),
+        ] {
+            let video = Info {
+                w,
+                h,
+                frames: 3600,
+                fps: 30.,
+                duration: 120.,
+                h264: true,
+            };
+            assert_eq!(kimi_frames(&video), n);
+            let sequence = sample_indices(3600, n);
+            assert_eq!(sequence[0], 0);
+            assert_eq!(sequence.last(), Some(&3599));
+            assert!(sequence.windows(2).all(|a| a[0] < a[1]));
+        }
+        assert_eq!(sample_indices(1, 1), [0]);
+        assert_eq!(sample_indices(6, 3), [0, 2, 5]);
+    }
 }

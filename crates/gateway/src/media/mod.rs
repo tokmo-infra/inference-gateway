@@ -644,6 +644,7 @@ struct MediaPlan<'a> {
 
 pub struct Adapter {
     client: Option<reqwest::Client>,
+    video_pool: Option<(std::path::PathBuf, reqwest::Client)>,
     video: bool,
     tokens: Arc<Semaphore>,
     video_tokens: Arc<Semaphore>,
@@ -658,8 +659,7 @@ impl Adapter {
         if remote_images && !enabled {
             return Err(error("media_url_requires_worker", 500, ""));
         }
-        let client = if enabled {
-            Some(
+        let connect = |socket: &str| {
                 reqwest::Client::builder()
                     .unix_socket(socket)
                     .no_proxy()
@@ -667,10 +667,18 @@ impl Adapter {
                     .pool_max_idle_per_host(64)
                     .read_timeout(Duration::from_secs(900))
                     .build()
-                    .map_err(|_| error("media_worker_unavailable", 503, ""))?,
-            )
-        } else {
-            None
+                    .map_err(|_| error("media_worker_unavailable", 503, ""))
+        };
+        let client = enabled.then(|| connect(socket)).transpose()?;
+        // Only opt-in gateways have a second socket. The root-owned selector is
+        // per generation so a rehearsal cannot redirect an existing gateway.
+        let video_pool = match std::env::var("SHIM_MEDIA_K31_VIDEO_SOCKET") {
+            Err(std::env::VarError::NotPresent) => None,
+            Ok(path) if enabled && video && path.starts_with('/') && path != socket => {
+                let rules = std::env::var_os("SHIM_RULES_PATH").ok_or_else(|| error("invalid_media_config",500,""))?;
+                Some((std::path::Path::new(&rules).with_file_name("video-policy.json"),connect(&path)?))
+            }
+            _ => return Err(error("invalid_media_config",500,"")),
         };
         let expanded = match std::env::var("SHIM_MEDIA_IMAGE_CAPACITY").as_deref() {
             Ok("64") => true,
@@ -723,6 +731,7 @@ impl Adapter {
         };
         Ok(Self {
             client,
+            video_pool,
             video,
             tokens,
             video_tokens,
@@ -740,12 +749,18 @@ impl Adapter {
         self
     }
 
-    async fn require_remote_worker(&self, path: &str, video: bool) -> Result<()> {
+    async fn select_video(&self) -> Option<&reqwest::Client> {
+        let (file, client) = self.video_pool.as_ref()?;
+        let bytes = tokio::fs::read(file).await.ok()?;
+        if serde_json::from_slice::<Value>(&bytes).ok()? != json!({"kimi_chat":"vllm-v1"}) {
+            return None;
+        }
+        Self::require_remote_worker(client, "", true).await.ok()?;
+        Some(client)
+    }
+    async fn require_remote_worker(client: &reqwest::Client, path: &str, video: bool) -> Result<()> {
         let unavailable = || error("media_worker_unavailable", 503, path);
-        let response = self
-            .client
-            .as_ref()
-            .ok_or_else(unavailable)?
+        let response = client
             .get(if video {
                 "http://media/video/health"
             } else {
@@ -936,10 +951,14 @@ impl Adapter {
         scratch: Option<&Arc<Reservation>>,
         dynamic: Option<Reservation>,
     ) -> Result<(String, String, bool, Option<Reservation>)> {
-        let client = self
-            .client
-            .as_ref()
-            .ok_or_else(|| error("media_conversion_not_enabled", 400, path))?;
+        let client = self.client.as_ref().ok_or_else(|| error("media_conversion_not_enabled", 400, path))?;
+        self.convert_at(client,kind,mime,url,offset,scope,path,wire_profile,bare,scratch,dynamic).await
+    }
+    async fn convert_at(
+        &self, client: &reqwest::Client, kind: &str, mime: &str, url: &str, offset: usize,
+        scope: &str, path: &str, wire_profile: &str, bare: bool, scratch: Option<&Arc<Reservation>>,
+        dynamic: Option<Reservation>,
+    ) -> Result<(String, String, bool, Option<Reservation>)> {
         if kind == "video" && !self.video {
             return Err(error("media_conversion_not_enabled", 400, path));
         }
@@ -1487,13 +1506,19 @@ impl Adapter {
             } else {
                 None
             };
+        // Pin one pool before any download. The worker owns all video jobs,
+        // including legacy frames and animations, even if a client disconnects.
+        let active_video = if kimi && candidates.iter().any(|c| c.kind == "video") {
+            self.select_video().await
+        } else { None };
         for kind in ["image", "video"] {
+            if kind == "video" && active_video.is_some() { continue; }
             if let Some((_, path)) = candidates
                 .iter()
                 .filter(|c| c.kind == kind)
                 .find_map(|c| c.download.as_ref())
             {
-                self.require_remote_worker(path, kind == "video").await?;
+                Self::require_remote_worker(self.client.as_ref().ok_or_else(|| error("media_worker_unavailable",503,path))?,path,kind == "video").await?;
             }
         }
         let mut replacements = Vec::new();
@@ -1562,7 +1587,19 @@ impl Adapter {
                 let route = if download.is_some() { &remote } else { &inline };
                 route.select(&mime, &url[offset..])
             };
-            let result = {
+            let result = if let Some(client) = active_video.filter(|_| kind == "video") {
+                let versioned = hex::encode(Sha256::digest(format!("k31-video-vllm-v1\0{scope}")));
+                let started = std::time::Instant::now();
+                let result = self.convert_at(client, kind, &mime, &url, offset, &versioned, path, profile, bare,
+                    scratch.as_ref(), scratch.is_none().then(|| reservation.sibling())).await;
+                // An explicit terminal codec rejection can use the original converter.
+                // A transport error is ambiguous: do not duplicate an in-flight job.
+                if api == Api::Chat && !frames && started.elapsed() < Duration::from_secs(60)
+                    && result.as_ref().is_err_and(|e| e.code == "invalid_or_oversized_video") {
+                    self.convert(kind, &mime, &url, offset, scope, path, profile, bare, scratch.as_ref(),
+                        scratch.is_none().then(|| reservation.sibling())).await
+                } else { result }
+            } else {
                 let primary = self.convert(
                     kind,
                     &mime,
@@ -1620,7 +1657,9 @@ impl Adapter {
                 } else {
                     None
                 };
-                self.convert(
+                let video_client = self.select_video().await.or(self.client.as_ref())
+                    .ok_or_else(|| error("media_worker_unavailable",503,&slot.location))?;
+                self.convert_at(video_client,
                     "video",
                     &mime,
                     &url,

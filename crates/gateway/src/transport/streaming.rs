@@ -95,6 +95,7 @@ pub(super) fn stream_response(
                 obs.complete = true;
             }
             if !data.is_empty() {
+                state.projector.delivered();
                 if !content && state.projector.has_content {
                     content = true;
                     obs.stats.observe(5, obs.start.elapsed());
@@ -120,11 +121,8 @@ pub(super) fn stream_response(
             obs.status = error.status;
             obs.failure_error(&error);
             obs.complete = true;
-            let api = state.projector.api;
             let code = obs.diagnostic.reason.as_ref().and_then(|r| r["code"].as_str()).unwrap_or(&error.code);
-            let event = errors::stream_failure(api, code);
-            let name = if api == Api::Chat { "" } else { "error" };
-            yield Ok(obs.output(crate::protocol::stream::encode_event(name, &event).into()));
+            yield Ok(obs.output(state.projector.stream_failure(code).into()));
         } else if !state.projector.failed {
             obs.status = http_status;
         }

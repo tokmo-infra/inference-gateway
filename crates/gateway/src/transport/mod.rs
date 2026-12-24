@@ -1648,7 +1648,7 @@ async fn process_inner(
                     tools::HistorySupport::None
                 };
             let (r, tool_labels) =
-                tools::prepare_with_history(&mut body, history, &additional_tools)?;
+                tools::prepare_with_history(&mut body, history, &additional_tools, ds41_responses)?;
             labels.extend(tool_labels);
             r
         } else {

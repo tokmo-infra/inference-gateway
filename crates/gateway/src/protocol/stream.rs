@@ -290,7 +290,19 @@ impl Signals {
     }
 }
 
+// Keep only public, bounded metadata. A chunk rejected after projection (or
+// buffered for persistence) has not advanced the client's sequence number.
+#[derive(Default)]
+struct ResponseProgress {
+    model: String,
+    id: Option<String>,
+    created_at: Option<i64>,
+    next: u64,
+    delivered: u64,
+}
+
 pub struct Projector {
+    response_progress: Option<ResponseProgress>,
     pub(crate) signals: Signals,
     pub(crate) history: Option<crate::history::events::Events>,
     pub(crate) history_error: Option<crate::error::ApiError>,
@@ -341,6 +353,7 @@ impl Projector {
             max_bytes: 64 * 1024 * 1024,
             response_metadata: Map::new(),
             response_echo: None,
+            response_progress: None,
             reasoning_session: None,
             legacy_chat: None,
             completed_response: None,
@@ -576,6 +589,55 @@ impl Projector {
         }
     }
 
+    pub(crate) fn enable_response_failed(&mut self, model: &str) {
+        self.response_progress = Some(ResponseProgress {
+            model: model.to_owned(),
+            ..Default::default()
+        });
+    }
+
+    pub(crate) fn delivered(&mut self) {
+        if let Some(progress) = &mut self.response_progress {
+            progress.delivered = progress.next;
+        }
+    }
+
+    pub(crate) fn stream_failure(&self, code: &str) -> Vec<u8> {
+        let error = super::errors::stream_failure(self.api, code);
+        let Some(p) = &self.response_progress else {
+            return encode_event(if self.api == Api::Chat { "" } else { "error" }, &error);
+        };
+        self.failed_response(p, p.delivered, error)
+    }
+
+    fn failed_response(&self, p: &ResponseProgress, sequence: u64, error: Value) -> Vec<u8> {
+        let id =
+            p.id.clone()
+                .unwrap_or_else(|| format!("resp_{}", uuid::Uuid::new_v4().simple()));
+        let created = p.created_at.unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64
+        });
+        let mut value = json!({
+            "type":"response.failed", "sequence_number":sequence,
+            "response":{
+                "object":"response", "id":id, "created_at":created, "model":p.model,
+                "status":"failed", "output":[], "usage":null, "incomplete_details":null,
+                "error":{"code":error["code"], "message":error["message"]},
+                "metadata":{}, "tools":[], "tool_choice":"auto", "parallel_tool_calls":true,
+                "instructions":null, "store":false
+            }
+        });
+        self.project_response_fields(&mut value);
+        if let Some(history) = &self.history {
+            // Use the already assigned public id. Never persist a failed turn.
+            let _ = history.turn.project(&mut value["response"]);
+        }
+        encode_event("response.failed", &value)
+    }
+
     fn fail_event(&mut self, event: &str, mut value: Value) -> Result<Vec<u8>> {
         self.failure_reason = Some(super::failure_reason::upstream(&value, self.api));
         if self.api == Api::Responses {
@@ -585,6 +647,15 @@ impl Projector {
         self.failed = true;
         self.terminal = true;
         self.history_event(&mut value)?;
+        if let Some(p) = &self.response_progress
+            && value["type"] != "response.failed"
+        {
+            return Ok(self.failed_response(
+                p,
+                p.next,
+                super::errors::neutral_stream_error(self.api),
+            ));
+        }
         Ok(encode_event(event, &value))
     }
 
@@ -724,6 +795,23 @@ impl Projector {
                     self.terminal = true;
                 }
                 self.history_event(&mut value)?;
+                if let Some(p) = &mut self.response_progress {
+                    p.next = value["sequence_number"]
+                        .as_u64()
+                        .unwrap_or(p.next)
+                        .saturating_add(1);
+                    if value["type"] == "response.created" {
+                        let response = &value["response"];
+                        p.id = response["id"]
+                            .as_str()
+                            .filter(|id| id.len() <= 256)
+                            .map(str::to_owned);
+                        p.created_at = response["created_at"].as_i64();
+                        if let Some(model) = response["model"].as_str().filter(|s| s.len() <= 256) {
+                            model.clone_into(&mut p.model);
+                        }
+                    }
+                }
                 return Ok(encode_event(event, &value));
             }
             Api::CountTokens => return fail("count_tokens cannot stream"),
@@ -832,6 +920,60 @@ impl Projector {
 mod tests {
     use super::*;
     use crate::protocol::responses::ResponseEcho;
+
+    #[test]
+    fn deepseek_stream_failure_uses_the_public_response_and_delivered_sequence() {
+        let mut projector = Projector::new(Api::Responses, false, true, false);
+        projector.enable_response_failed("deepseek-v4.1-flash-1214");
+        let created = json!({"type":"response.created","sequence_number":0,
+            "response":{"id":"resp_public","created_at":42.0,"model":"deepseek-v4.1-flash-1214"}});
+        projector
+            .feed(&encode_event("response.created", &created), false)
+            .unwrap();
+        projector.delivered();
+        let unsent = json!({"type":"response.in_progress","sequence_number":1});
+        projector
+            .feed(&encode_event("response.in_progress", &unsent), false)
+            .unwrap();
+        let wire =
+            String::from_utf8(projector.stream_failure("responses_compatibility_error")).unwrap();
+        assert!(wire.starts_with("event: response.failed\n"));
+        let event: Value =
+            serde_json::from_str(wire.lines().find_map(|s| s.strip_prefix("data: ")).unwrap())
+                .unwrap();
+        assert_eq!(event["sequence_number"], 1);
+        let response = &event["response"];
+        assert_eq!(response["status"], "failed");
+        assert_eq!(response["id"], "resp_public");
+        assert_eq!(response["created_at"], 42);
+        assert_eq!(response["model"], created["response"]["model"]);
+        assert_eq!(response["error"]["code"], "server_error");
+        assert_eq!(response["output"], json!([]));
+        assert!(projector.completed_response.is_none());
+        let legacy = Projector::new(Api::Responses, false, false, false);
+        assert!(
+            legacy
+                .stream_failure("upstream_timeout")
+                .starts_with(b"event: error\n")
+        );
+    }
+
+    #[test]
+    fn deepseek_converts_bare_upstream_error_to_one_sanitized_terminal() {
+        let mut projector = Projector::new(Api::Responses, false, true, false);
+        projector.enable_response_failed("deepseek-v4.1-flash-1017");
+        let event = json!({"type":"error","code":"server_error","message":"PRIVATE_DETAIL"});
+        let wire = String::from_utf8(
+            projector
+                .feed(&encode_event("error", &event), true)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(wire.starts_with("event: response.failed\n"));
+        assert!(!wire.contains("PRIVATE_DETAIL"));
+        assert!(!wire.contains("response.completed"));
+        assert!(projector.failed && projector.terminal);
+    }
 
     #[test]
     fn failed_responses_echo_request_controls_and_remain_failed() {

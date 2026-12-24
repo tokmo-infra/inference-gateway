@@ -1,4 +1,5 @@
 //! Request-local client-executed tools; no code or shell command is executed.
+mod deepseek;
 mod grammar;
 pub(crate) mod optional_hosted;
 mod streaming;
@@ -139,6 +140,7 @@ pub struct ToolAdapter {
     specs: HashMap<String, Spec>,
     active: HashSet<String>,
     plain: HashSet<String>,
+    native_patch_name: bool,
     validators: HashMap<String, grammar::Grammar>,
 }
 impl ToolAdapter {
@@ -150,6 +152,7 @@ impl ToolAdapter {
             specs: HashMap::new(),
             active: HashSet::new(),
             plain: HashSet::new(),
+            native_patch_name: false,
             validators: HashMap::new(),
         }
     }
@@ -157,12 +160,23 @@ impl ToolAdapter {
         self.remaining = self.remaining.checked_sub(bytes).ok_or_else(tool_capacity)?;
         Ok(())
     }
+    fn wire_name(&self, spec: &Spec) -> String {
+        if self.native_patch_name
+            && spec.kind == "custom"
+            && spec.namespace.is_none()
+            && spec.name == "apply_patch"
+        {
+            spec.name.clone()
+        } else {
+            spec.alias()
+        }
+    }
     fn register(&mut self, spec: Spec, active: bool) -> Result<String> {
         name(&json!(spec.name))?;
         if let Some(ns) = &spec.namespace {
             name(&json!(ns))?;
         }
-        let alias = spec.alias();
+        let alias = self.wire_name(&spec);
         if self.plain.contains(&alias) || self.specs.get(&alias).is_some_and(|old| old != &spec) {
             return invalid(
                 "tools",
@@ -197,7 +211,7 @@ impl ToolAdapter {
         }
         if key == "input" {
             let text = obj[key].as_str().ok_or_else(bad_stream)?;
-            if let Some(validator) = self.validators.get(&spec.alias()) {
+            if let Some(validator) = self.validators.get(&self.wire_name(spec)) {
                 grammar::validate(text, *validator).map_err(|_| bad_stream())?;
             }
         } else {
@@ -597,7 +611,7 @@ pub(crate) fn lift_additional(body: &mut Value) -> Result<AdditionalTools> {
 
 pub fn prepare(body: &mut Value) -> Result<(Option<ToolAdapter>, Vec<String>)> {
     let origins = lift_additional(body)?;
-    prepare_with_history(body, HistorySupport::None, &origins)
+    prepare_with_history(body, HistorySupport::None, &origins, false)
 }
 
 // Computer history has additional admission requirements on the media path.
@@ -612,11 +626,13 @@ pub(crate) fn prepare_with_history(
     body: &mut Value,
     history: HistorySupport,
     origins: &AdditionalTools,
+    ds41: bool,
 ) -> Result<(Option<ToolAdapter>, Vec<String>)> {
     if !body.is_object() {
         return invalid("", "Responses body must be an object.");
     }
     let mut adapter = ToolAdapter::new(body);
+    adapter.native_patch_name = ds41 && deepseek::can_use_patch_name(body);
     let mut labels = std::collections::BTreeSet::new();
     let mut changed = false;
     if let Some(tools) = body.get("tools").filter(|v| !v.is_null()) {
@@ -681,7 +697,7 @@ pub(crate) fn prepare_with_history(
         }
     }
     if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
-        for item in input {
+        for item in input.iter_mut() {
             let kind = item["type"].as_str();
             if (history != HistorySupport::None
                 && matches!(
@@ -708,6 +724,10 @@ pub(crate) fn prepare_with_history(
                 changed = true;
                 labels.insert("responses-tools:history".into());
             }
+        }
+        if ds41 && deepseek::normalize(&adapter, input) {
+            labels.insert("responses-tools:history".into());
+            changed = true;
         }
     }
     if let Some(choice) = body.get("tool_choice").filter(|v| !v.is_null()) {

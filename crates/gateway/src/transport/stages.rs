@@ -586,6 +586,9 @@ impl ResponsePlan<'_> {
                 self.include,
             );
             projector.history = self.turn.map(history::events::Events::new);
+            if api == Api::Responses && backends::prepare::ds41_dynamo_options(model, binding) {
+                projector.enable_response_failed(model);
+            }
             projector.kimi_router_chat = kimi_router_chat;
             if self.forced_tool_intro {
                 projector.enable_forced_tool_intro();

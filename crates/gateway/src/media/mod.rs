@@ -1506,9 +1506,10 @@ impl Adapter {
             } else {
                 None
             };
-        // Pin one pool before any download. The worker owns all video jobs,
-        // including legacy frames and animations, even if a client disconnects.
-        let active_video = if kimi && candidates.iter().any(|c| c.kind == "video") {
+        // Only native Kimi Chat videos use dynamic sampling. Extracted frames
+        // and image animations retain the original worker and cache scope.
+        let active_video = if kimi && api == Api::Chat && !frames && self.video
+            && candidates.iter().any(|c| c.kind == "video") {
             self.select_video().await
         } else { None };
         for kind in ["image", "video"] {
@@ -1594,7 +1595,7 @@ impl Adapter {
                     scratch.as_ref(), scratch.is_none().then(|| reservation.sibling())).await;
                 // An explicit terminal codec rejection can use the original converter.
                 // A transport error is ambiguous: do not duplicate an in-flight job.
-                if api == Api::Chat && !frames && started.elapsed() < Duration::from_secs(60)
+                if started.elapsed() < Duration::from_secs(60)
                     && result.as_ref().is_err_and(|e| e.code == "invalid_or_oversized_video") {
                     self.convert(kind, &mime, &url, offset, scope, path, profile, bare, scratch.as_ref(),
                         scratch.is_none().then(|| reservation.sibling())).await
@@ -1657,9 +1658,7 @@ impl Adapter {
                 } else {
                     None
                 };
-                let video_client = self.select_video().await.or(self.client.as_ref())
-                    .ok_or_else(|| error("media_worker_unavailable",503,&slot.location))?;
-                self.convert_at(video_client,
+                self.convert(
                     "video",
                     &mime,
                     &url,

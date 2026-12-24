@@ -50,10 +50,7 @@ pub(crate) fn chat_aliases(obj: &mut Map<String, Value>) -> Result<bool, ApiErro
         )
     };
     let mut changed = false;
-    for (parent, path) in [
-        ("output_config", "output_config.effort"),
-        ("reasoning", "reasoning.effort"),
-    ] {
+    for parent in ["output_config", "reasoning"] {
         let Some(container) = obj.shift_remove(parent) else {
             continue;
         };
@@ -99,7 +96,12 @@ pub(crate) fn chat_aliases(obj: &mut Map<String, Value>) -> Result<bool, ApiErro
                 format!("Unsupported option in {field}. {hint}"),
             ));
         }
-        if let Some(v) = options.get("effort").filter(|v| !v.is_null()) {
+        // DeepSeek Chat ignores the Responses-only reasoning.effort, even
+        // alongside reasoning_effort. The enabled switch is independent.
+        if parent == "output_config"
+            && let Some(v) = options.get("effort").filter(|v| !v.is_null())
+        {
+            let path = "output_config.effort";
             if !v.is_string() {
                 return invalid(path, "Expected a reasoning effort string.");
             }

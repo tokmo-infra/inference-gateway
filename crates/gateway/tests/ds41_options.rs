@@ -67,7 +67,7 @@ async fn deployed_binding_handles_chat_options_and_rejects_templates_before_hist
     let (origin_url, origin_task) = serve(
         Router::new()
             .route("/v1/chat/completions", post(origin))
-            .route("/v1/responses", post(origin))
+            .route("/v1/responses", post(responses_origin))
             .with_state(sent),
     )
     .await;
@@ -113,6 +113,17 @@ async fn deployed_binding_handles_chat_options_and_rejects_templates_before_hist
         for model in [MODEL, LATEST] {
             for (extra, grade, enabled) in [
                 (
+                    json!({"reasoning":{"effort":"none"},"reasoning_effort":"high"}),
+                    "high",
+                    true,
+                ),
+                (json!({"reasoning_effort":"none"}), "none", false),
+                (
+                    json!({"reasoning":{"effort":"high"},"reasoning_effort":"none"}),
+                    "none",
+                    false,
+                ),
+                (
                     json!({"thinking":{"type":"adaptive","display":"summarized"},"output_config":{"effort":"high"}}),
                     "high",
                     true,
@@ -124,7 +135,7 @@ async fn deployed_binding_handles_chat_options_and_rejects_templates_before_hist
                 ),
                 (
                     json!({"reasoning":{"effort":"max","enabled":true},"thinking_budget":128}),
-                    "max",
+                    "high",
                     true,
                 ),
                 (
@@ -182,11 +193,6 @@ async fn deployed_binding_handles_chat_options_and_rejects_templates_before_hist
             (
                 json!({"reasoning":{"enabled":false},"thinking":{"type":"enabled"}}),
                 "reasoning.enabled",
-                "conflicting_parameters",
-            ),
-            (
-                json!({"reasoning":{"effort":"none"},"reasoning_effort":"high"}),
-                "reasoning.effort",
                 "conflicting_parameters",
             ),
             (
@@ -263,6 +269,28 @@ async fn deployed_binding_handles_chat_options_and_rejects_templates_before_hist
             "name":"record","strict":true,"schema":{"type":"object",
             "properties":{},"additionalProperties":false}}});
         for (model, baseline) in [(MODEL, &baseline_wire), (LATEST, &wire)] {
+            let mut nested = body.clone();
+            nested["model"] = json!(model);
+            nested["reasoning"] = json!({"effort":"none"});
+            let reply = client.post(&chat).json(&nested).send().await.unwrap();
+            assert_eq!(reply.status(), 200);
+            assert_eq!(reply.text().await.unwrap().contains("[DONE]"), stream);
+            assert_eq!(&upstream.try_recv().unwrap(), baseline);
+
+            let reply = client
+                .post(format!("{url}/v1/responses"))
+                .json(&json!({"model":model,"input":"Reply OK.","store":false,
+                    "stream":stream,"reasoning":{"effort":"none"}}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(reply.status(), 200);
+            let response = reply.text().await.unwrap();
+            assert!(response.contains("\"effort\":\"none\""), "{response}");
+            let request = upstream.try_recv().unwrap();
+            assert_eq!(request["reasoning"]["effort"], "none");
+            assert_eq!(request["chat_template_kwargs"]["enable_thinking"], false);
+
             for (format, omit) in [
                 (json!({"type":"text"}), true),
                 (json!({"type":"json_object"}), false),
